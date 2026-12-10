@@ -192,6 +192,13 @@ public:
         profile_ = on;
     }
     void print_profile() const;
+    /// Every row of a window as alone (--window-exact, tests): each query's attention a launch of its own, so its
+    /// split of the cells does not depend on how many queries the window holds (the projections' part is
+    /// native_mmvq_il_tensor_cores').  Set before capture_all.
+    void set_exact_rows(bool on) {
+        before_capture("set_exact_rows");
+        exact_rows_ = on;
+    }
     /// Each layer's router also runs on an estimate of its FFN input from the previous layer's state, on a side branch
     /// of the graph: the layer's FFN read of that state, its gates their running average over the windows, and the
     /// router's logits corrected by a running average of their error.  Once the CPU's rows of a layer are in, `fn`
@@ -259,8 +266,10 @@ public:
     // groups (--spec-split).  A row layout's window and commit graphs are captured at their first use and kept (the
     // most recently used kLaneGraphs).  The single-session windows above are untouched by any of it.
 
-    /// The lanes' sessions, carved as the verifier's own (same geometry, same cells); after capture_all.
-    bool init_lanes(const std::vector<SessionState*>& lanes, std::string& err);
+    /// The lanes' sessions, carved as the verifier's own (same geometry, same cells), and with the vision path each
+    /// lane's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after capture_all.
+    bool init_lanes(const std::vector<SessionState*>& lanes, const std::vector<const int32_t*>& positions,
+                    std::string& err);
     int lanes() const { return (int) lane_ss_.size(); }
     /// Lane `lane`'s sampling (as set_sampling's; no logit_bias), and its penalty history's length (0: none): its rows
     /// of a window are `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride, written by the
@@ -304,6 +313,8 @@ private:
     LaneGraphs* lane_graphs(const LaneRows* groups, int G, std::string& err);
     bool capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err);
     std::vector<SessionState*> lane_ss_;
+    std::vector<const int32_t*> lane_mrope_;   // each lane's positions table, or null
+    struct LaneTable;                          // a lane's table set while its rope kernels are recorded
     std::map<std::vector<int>, LaneGraphs> lane_graphs_;
     uint64_t lane_clock_ = 0;
     DeviceBuffer lane_buf_;   // per (lane, QSA layer) the indexer tail snapshot; per lane the commit's words
@@ -458,6 +469,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;        // opt-in (--spec-split): exact but slower, see the overlap study
+    bool exact_rows_ = false;   // (set_exact_rows)
     bool pcie_share_ = false;   // (set_pcie_share; off as the sink's, as --pcie-frac 0)
     /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
     bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }

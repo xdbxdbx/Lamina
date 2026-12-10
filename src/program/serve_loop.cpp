@@ -59,7 +59,7 @@ int ServeLoop::run() {
         // between requests meanwhile)
         if (lanes_active()) {
             if (!in->poll(line)) {
-                if (in->ready()) break;   // (the input's end)
+                if (in->ended()) break;
                 if (const int rc = lane_window(); rc != 0) return rc;
                 continue;
             }
@@ -234,16 +234,26 @@ int ServeLoop::start() {
         // the lanes: their sessions in the verifier (their windows' graphs captured as their row layouts come), their
         // drafters' graphs
         std::vector<lamina::core::SessionState*> lss;
-        for (auto& L : eng.lanes) lss.push_back(&L->ss);
-        if (!ver.init_lanes(lss, err)) {
+        std::vector<const int32_t*> lpos;   // (--vision: each lane's positions table)
+        for (auto& L : eng.lanes) {
+            lss.push_back(&L->ss);
+            lpos.push_back(L->positions.as<int32_t>());
+        }
+        if (!ver.init_lanes(lss, lpos, err)) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
-        for (auto& L : eng.lanes)
-            if (L->mtp != nullptr && !L->mtp->capture_all(err)) {
+        const int32_t* own = lamina::kernels::mrope_table();
+        for (auto& L : eng.lanes) {   // each drafter's graphs rotate by its lane's positions
+            if (L->mtp == nullptr) continue;
+            if (L->positions != nullptr) lamina::kernels::mrope_table_set(L->positions.as<int32_t>());
+            const bool ok = L->mtp->capture_all(err);
+            lamina::kernels::mrope_table_set(own);
+            if (!ok) {
                 std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
                 return 1;
             }
+        }
         std::fprintf(stderr, "lamina serve: the windows' graphs captured in %.0f ms\n",
                      std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
     }
@@ -1223,12 +1233,13 @@ void ServeLoop::poll_bstop() {
 void ServeLoop::lane_end(int lane, const char* finish) {
     LaneRun& ln = lanes[(size_t) lane];
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ln.t0).count();
-    serve_print("BDONE %d %lld %s %.1f\n", ln.slot, ln.produced, finish, ms);
     std::fprintf(stderr,
                  "lamina batch: slot %d (lane %d): %lld tokens in %.0f ms (%.1f tok/s), %s; drafts accepted %lld of "
                  "%lld\n",
                  ln.slot, lane, ln.produced, ms, ms > 0 ? 1000.0 * (double) ln.produced / ms : 0.0, finish, ln.accepted,
                  ln.offered);
+    // (its log line before its BDONE: a reader of both finds the line once the BDONE is in)
+    serve_print("BDONE %d %lld %s %.1f\n", ln.slot, ln.produced, finish, ms);
     // a lane whose logits were not finite holds a state nothing continues; one the pool could not back gives its K/V
     // back to the others
     if (std::strcmp(finish, proto::kFinishNonfinite) == 0) ln.held.clear();
@@ -1247,7 +1258,9 @@ void ServeLoop::lane_end(int lane, const char* finish) {
 
 int64_t ServeLoop::lane_match(int lane, const std::vector<int64_t>& ids) const {
     const std::vector<int64_t>& h = lanes[(size_t) lane].held;
-    if (h.empty() || h.size() >= ids.size() || !std::equal(h.begin(), h.end(), ids.begin())) return 0;
+    if (lanes[(size_t) lane].pictures || h.empty() || h.size() >= ids.size() ||
+        !std::equal(h.begin(), h.end(), ids.begin()))
+        return 0;
     return (int64_t) h.size();
 }
 
@@ -1285,7 +1298,7 @@ void ServeLoop::lane_gives_way(int lane) {
     std::fprintf(stderr, "lamina batch: the K/V pool is full: lane %d's conversation (%zu tokens) is dropped\n", lane,
                  ln.held.size());
     ln.held.clear();
-    ln.imgs = false;
+    ln.pictures = false;
     kvg.shrink(lane, 0);
 }
 
@@ -1360,7 +1373,7 @@ int ServeLoop::lane_back(Request& rq) {
     std::fprintf(stderr, "lamina batch: lane %d's conversation continues here with its K/V: %lld cells\n", from,
                  (long long) best);
     ln.held.clear();
-    ln.imgs = false;
+    ln.pictures = false;
     return 0;
 }
 
@@ -1398,6 +1411,14 @@ int ServeLoop::give_lane(Request& rq) {
     DecodeRound& dr = rq.dr;
     const int64_t cells = dr.p, draft_cells = std::min<int64_t>(cells + W, ss.max_cells);
     ln.held.clear();
+    // (--vision: the conversation's positions, which the engine's table holds for this request, the lane's from here)
+    const size_t pos_bytes = mrope_host.size() * sizeof(int32_t);
+    if (L.positions != nullptr && cudaMemcpyAsync(L.positions.get(), lamina::kernels::mrope_table(), pos_bytes,
+                                                  cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) != cudaSuccess) {
+        std::fprintf(stderr, "lamina batch: slot %d: its positions could not move into lane %d: the request ends\n",
+                     rq.slot, k);
+        return 0;
+    }
     // the conversation is copied where the pool holds it twice with no one giving way (this session keeps it for a
     // request that continues it); else this session's chunks go to the lane, nothing copied, and its conversation is
     // parked first (a lane can then take a prompt of the whole context)
@@ -1454,7 +1475,7 @@ int ServeLoop::give_lane(Request& rq) {
     ln.hist_n = rq.hist_n;
     ln.min_p = (float) rq.spec_min_p;
     ln.held = rq.ids;   // (the first window read the whole prompt: dr.p == n)
-    ln.imgs = !req_imgs.empty();
+    ln.pictures = !req_imgs.empty();
     if (ln.hist_n > 0)
         for (const int64_t id : rq.ids) ln.consumed.push_back((int32_t) id);
     ln.t0 = Clock::now();
@@ -1564,6 +1585,12 @@ int ServeLoop::lane_window() {
         return 1;
     }
     const int64_t HCN = g.hc * g.n_embd;
+    // the drafts a lane can have verified next window: its share of the rows the lanes still decoding leave beside one
+    // each (lane_plan's), none when they take every row
+    int going = 0;
+    for (const LaneRun& ln : lanes) going += ln.active && !ln.stop ? 1 : 0;
+    const int share = going == 0 || going >= W ? 0 : (W - going + going - 1) / going;
+    const int most = std::min(o.spec - 1, share);
     for (size_t gi = 0; gi < groups.size(); ++gi) {
         const lamina::core::LaneRows& r = groups[gi];
         LaneRun& ln = lanes[(size_t) r.lane];
@@ -1594,7 +1621,8 @@ int ServeLoop::lane_window() {
             lane_end(r.lane, fin);
             continue;
         }
-        // the lane's next drafts, from its rows of this window
+        // the lane's next drafts, from its rows of this window; where it can have none verified, the draft layer's
+        // cells of these rows alone (its K/V stays the conversation's for the windows that draft again)
         lamina::core::MtpDrafter* dm = eng.lanes[(size_t) r.lane]->mtp.get();
         if (dm == nullptr) continue;
         if (cudaMemcpyAsync(eng.lanes[(size_t) r.lane]->rows.get(), ver.final_R_all() + (size_t) r.row0 * HCN,
@@ -1605,8 +1633,15 @@ int ServeLoop::lane_window() {
             report(std::string("a lane's rows for its drafts: ") + cudaGetErrorString(cudaGetLastError()));
             return 1;
         }
-        const int k =
-            dm->draft({lane_out.data() + r.row0, p_old, a, o.spec - 1, ln.min_p}, ln.drafts.data(), nullptr, err);
+        if (most < 1) {
+            if (!dm->catch_up(lane_out.data() + r.row0, p_old, a + 1, err)) {
+                drive.join_adapt();
+                report(err);
+                return 1;
+            }
+            continue;
+        }
+        const int k = dm->draft({lane_out.data() + r.row0, p_old, a, most, ln.min_p}, ln.drafts.data(), nullptr, err);
         if (k < 0) {
             drive.join_adapt();
             report(err);

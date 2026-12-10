@@ -20,6 +20,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
@@ -586,6 +587,23 @@ bool Verifier::upload_tables(std::string& err) {
 // are recorded again every layer and each wait takes the latest record, every branch joins the main stream before
 // the capture ends, and nothing inside allocates or synchronizes.  WindowRecorder makes them for one window size
 // (capture): its methods are the window's steps, record() calls them in order.
+// A lane's positions table (the vision path, mrope.hpp) for the rope kernels launched while it lives, then the one
+// before it again: a lane window's and its commit's graphs read each lane's cells by its own table
+struct Verifier::LaneTable {
+    LaneTable(const Verifier& v, int lane)
+        : before(lamina::kernels::mrope_table()),
+          on(lane >= 0 && lane < (int) v.lane_mrope_.size() && v.lane_mrope_[(size_t) lane] != nullptr) {
+        if (on) lamina::kernels::mrope_table_set(v.lane_mrope_[(size_t) lane]);
+    }
+    ~LaneTable() {
+        if (on) lamina::kernels::mrope_table_set(before);
+    }
+    LaneTable(const LaneTable&) = delete;
+    LaneTable& operator=(const LaneTable&) = delete;
+    const int32_t* const before;
+    const bool on;
+};
+
 class Verifier::WindowRecorder : WindowDims {   // the window's widths as its own (init's)
 public:
     /// `lanes`: a lane window's groups (run_lanes), whose sequence state each lane's session holds; null: the
@@ -634,6 +652,8 @@ private:
     bool router(const FlashLayer& L, int grp, float* xm);
     // a lane window's (lanes_): the stateful steps per lane, over its rows
     bool ple_block_lanes(bool pending);
+    // the attention of `n` queries from row `t0` over `st`'s cells: one launch, or with set_exact_rows one a query
+    void attend(const QsaState& st, int t0, int n);
     bool gdn_lanes(const FlashLayer& L, float* xm);
     bool qsa_lanes(const FlashLayer& L, float* xm);
     bool ring_branches(int64_t l, int grp);
@@ -956,11 +976,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
                         ver.vcur_ + tb * NKV * HD, n, cs);
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    const QsaAttnPools pools = qsa_attn_pools(st);
-    qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
-                          ver.step_ + tb * kStepCount, ver.cap_, s,
-                          ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_, ver.attn32_ + tb * NH * HD, n, cs,
-                          ver.qfull_ + tb * NH * 2 * HD);
+    attend(st, tb, n);
     if (reads_q8(wo)) quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
     proj(wo, ver.attn32_ + tb * NH * HD, ver.bo_ + tb * N, NH * HD, N, n, cs);
     return true;
@@ -1035,10 +1051,16 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
     const int64_t qi = qsa_idx[(size_t) L.layer];
     const WeightRef *wik = L.idx_k, *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wiq = L.idx_q, *wqn = L.q_norm,
                     *wkn = L.k_norm, *wiqn = L.idx_q_norm, *wikn = L.idx_k_norm;
-    auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
-                         cudaStream_t ns) {
-        native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, T * heads, EPS, (int) s.n_rot,
-                                    rope_scaling(), ver.pos_, heads, (int) NH, ns);
+    // each lane's rows rotated at their cells by its own positions (LaneTable): rows of `in_row` floats in, `out_row`
+    // out
+    auto norm_rope = [&](const float* in, int64_t in_row, int stride, float* out, int64_t out_row,
+                         const WeightRef* norm, int heads, int cols, cudaStream_t ns) {
+        for (const LaneRows& r : *lanes_) {
+            const LaneTable lt(ver, r.lane);
+            native_qsa_norm_rope_tokens(in + (size_t) r.row0 * in_row, stride, (const float*) norm->data,
+                                        out + (size_t) r.row0 * out_row, cols, r.n * heads, EPS, (int) s.n_rot,
+                                        rope_scaling(), ver.pos_ + (size_t) r.row0 * NH, heads, (int) NH, ns);
+        }
     };
     if (!fork(ver.side_, ver.bfork_)) return false;
     float* idx_raw = ver.idx_raw_L_ + (size_t) qi * MT * ID;
@@ -1047,12 +1069,13 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
     if (!mark(ver.side_, ver.iproj_)) return false;
     for (const LaneRows& r : *lanes_) {
         const QsaState& st = lane(r).qsa_states[qi];
+        const LaneTable lt(ver, r.lane);
         native_qsa_indexer_append_multi(idx_raw + (size_t) r.row0 * ID, ver.step_ + r.row0 * kStepCount + kStepPos,
                                         (int) kStepCount, r.n, 0, (const float*) wikn->data, EPS,
                                         qsa_indexer_buffers(st), s, st.max_cells, rope_scaling(), ver.side_,
                                         ver.lane_tail(r.lane, qi));
     }
-    norm_rope(ver.qidx_, (int) ID, ver.qidx_, wiqn, (int) IQ, (int) ID, ver.side_);
+    norm_rope(ver.qidx_, IQ * ID, (int) ID, ver.qidx_, IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
     for (const LaneRows& r : *lanes_) {
         const QsaState& st = lane(r).qsa_states[qi];
         const size_t o = (size_t) r.row0;
@@ -1065,11 +1088,11 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
     if (reads_q8(wk) || reads_q8(wv) || reads_q8(wq)) quant(xm, N, T);
     if (!fork(ver.kst_, ver.pfork_) || !wait(ver.shs_, ver.pfork_) || !wait(ver.shs_, ver.iproj_)) return false;
     proj(wk, xm, ver.kcur_, N, NKV * HD, T, ver.kst_);
-    norm_rope(ver.kcur_, (int) HD, ver.kcur_, wkn, (int) NKV, (int) HD, ver.kst_);
+    norm_rope(ver.kcur_, NKV * HD, (int) HD, ver.kcur_, NKV * HD, wkn, (int) NKV, (int) HD, ver.kst_);
     if (!mark(ver.kst_, ver.kjoin_)) return false;
     proj(wv, xm, ver.vcur_, N, NKV * HD, T, cs);
     proj(wq, xm, ver.qfull_, N, NH * 2 * HD, T, ver.shs_);
-    norm_rope(ver.qfull_, (int) (2 * HD), ver.qcur_, wqn, (int) NH, (int) HD, ver.shs_);
+    norm_rope(ver.qfull_, NH * 2 * HD, (int) (2 * HD), ver.qcur_, NH * HD, wqn, (int) NH, (int) HD, ver.shs_);
     if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
     for (const LaneRows& r : *lanes_) {
         const size_t o = (size_t) r.row0;
@@ -1077,15 +1100,21 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
                             ver.kcur_ + o * NKV * HD, ver.vcur_ + o * NKV * HD, r.n, cs);
     }
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    for (const LaneRows& r : *lanes_) {
-        const size_t o = (size_t) r.row0;
-        qsa_decode_attn_batch(ver.qcur_ + o * NH * HD, qsa_attn_pools(lane(r).qsa_states[qi]), ver.sel_ + o * ver.cap_,
-                              ver.step_ + o * kStepCount, ver.cap_, s, ver.attn_scratch_ + o * ver.attn_scratch_floats_,
-                              ver.attn32_ + o * NH * HD, r.n, cs, ver.qfull_ + o * NH * 2 * HD);
-    }
+    for (const LaneRows& r : *lanes_) attend(lane(r).qsa_states[qi], r.row0, r.n);
     if (reads_q8(wo)) quant(ver.attn32_, NH * HD, T);
     proj(wo, ver.attn32_, ver.bo_, NH * HD, N, T, cs);
     return true;
+}
+
+void Verifier::WindowRecorder::attend(const QsaState& st, int t0, int n) {
+    const QsaAttnPools pools = qsa_attn_pools(st);
+    const int step = ver.exact_rows_ ? 1 : n;
+    for (int t = t0; t < t0 + n; t += step) {
+        const size_t o = (size_t) t;
+        qsa_decode_attn_batch(ver.qcur_ + o * NH * HD, pools, ver.sel_ + o * ver.cap_, ver.step_ + o * kStepCount,
+                              ver.cap_, s, ver.attn_scratch_ + o * ver.attn_scratch_floats_, ver.attn32_ + o * NH * HD,
+                              step, cs, ver.qfull_ + o * NH * 2 * HD);
+    }
 }
 
 // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are
@@ -2004,7 +2033,8 @@ bool Verifier::wait_commit(std::string& err) {
 
 // ================================ LANES ================================
 
-bool Verifier::init_lanes(const std::vector<SessionState*>& lanes, std::string& err) {
+bool Verifier::init_lanes(const std::vector<SessionState*>& lanes, const std::vector<const int32_t*>& positions,
+                          std::string& err) {
     if (lanes.empty()) return true;
     if (exec_[1] == nullptr) {
         err = "verify: the lanes come after capture_all";
@@ -2028,6 +2058,8 @@ bool Verifier::init_lanes(const std::vector<SessionState*>& lanes, std::string& 
     lane_commit_ = (int32_t*) ((uint8_t*) lane_buf_.get() + commit_at);
     for (size_t i = 0; i < n * words; ++i) lane_commit_io_.h[i] = -1;
     lane_ss_ = lanes;
+    lane_mrope_ = positions;
+    lane_mrope_.resize(lanes.size(), nullptr);
     lamina::kernels::SamplerParams greedy;
     greedy.greedy = true;
     greedy.temperature = 0.0f;
@@ -2067,6 +2099,7 @@ bool Verifier::capture_lane_commit(const std::vector<LaneRows>& groups, GraphExe
                     ++gdn_index;
                 } else {
                     const QsaState& st = ls.qsa_states[qsa_index];
+                    const LaneTable lt(*this, r.lane);
                     copy_from_mapped(st.idx_tail, lane_tail(r.lane, qsa_index), d.TS, cs_);
                     native_qsa_indexer_append_multi(
                         idx_raw_L_ + ((size_t) qsa_index * (size_t) d.MT + o) * (size_t) d.ID, cw + 2, 1, r.n, 0,

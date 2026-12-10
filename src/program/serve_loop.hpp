@@ -116,7 +116,7 @@ private:
         float min_p = 0;
         std::vector<int32_t> consumed;   // what its state has read (the penalties' history)
         std::vector<int64_t> held;       // the tokens whose cells its session holds (cell i: held[i])
-        bool imgs = false;               // ... and pictures among them (a conversation the cache does not take)
+        bool pictures = false;           // ... among them a picture's (its next request reads them again)
         unsigned long long used = 0;     // when it last decoded (the LRU pick)
         Clock::time_point t0{};
     };

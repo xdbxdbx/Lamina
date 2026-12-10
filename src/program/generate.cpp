@@ -152,6 +152,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                                {"serve", &o.serve, false},
                                {"vision", &o.vision, false},
                                {"batch-mtp", &o.batch_mtp, false},
+                               {"window-exact", &o.window_exact, false},
                                {"stats", &o.stats, false}};
     try {
         for (int i = 1; i < argc; ++i) {
