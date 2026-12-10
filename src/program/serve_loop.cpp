@@ -15,6 +15,7 @@
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
 #include "lamina/program/engine.hpp"
+#include "lamina/program/lane_plan.hpp"
 #include "lamina/program/sampling.hpp"
 
 #include <cuda_runtime.h>
@@ -52,11 +53,28 @@ ServeLoop::Request::Request(ServeLoop& s)
 int ServeLoop::run() {
     if (const int rc = start(); rc != 0) return rc;
     std::string line;
-    while (next_line(line)) {
+    for (;;) {
+        // while lanes decode a window runs whenever no line is queued; else the loop waits for one (next_line's work
+        // between requests meanwhile)
+        if (lanes_active()) {
+            if (!in->poll(line)) {
+                if (in->ready()) break;   // (the input's end)
+                if (const int rc = lane_window(); rc != 0) return rc;
+                continue;
+            }
+        } else if (!next_line(line)) {
+            break;
+        }
         if (line == proto::kQuit) break;
+        if (proto::has_fields(line, proto::kBStop)) {
+            lane_stop(std::atoi(line.c_str() + proto::kBStop.size() + 1));
+            continue;
+        }
         if (loan_line(line)) continue;
         if (const int rc = request(line); rc != 0) return rc;
     }
+    for (int k = 0; k < (int) lanes.size(); ++k)   // QUIT or the input's end: the lanes end where they are
+        if (lanes[(size_t) k].active) lane_end(k, proto::kFinishCancel);
     if (profile_dirty) save_profile("exit");   // QUIT, Ctrl+C, or the server closed stdin
     return 0;
 }
@@ -128,6 +146,11 @@ int ServeLoop::start() {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
         return 1;
     }
+    for (auto& L : eng.lanes)   // the lanes' drafters, each drafting from its copy of its rows
+        if (L->mtp != nullptr && !L->mtp->bind_lane((const float*) L->rows.get(), err)) {
+            std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
+            return 1;
+        }
     mem_mark("the verifier and the drafter's binding");
     eng.hook_verifier(ver);
     prefill.draft = use_mtp ? &mtp : nullptr;
@@ -199,6 +222,19 @@ int ServeLoop::start() {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
+        // the lanes: their sessions in the verifier (their windows' graphs captured as their row layouts come), their
+        // drafters' graphs
+        std::vector<lamina::core::SessionState*> lss;
+        for (auto& L : eng.lanes) lss.push_back(&L->ss);
+        if (!ver.init_lanes(lss, err)) {
+            std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
+            return 1;
+        }
+        for (auto& L : eng.lanes)
+            if (L->mtp != nullptr && !L->mtp->capture_all(err)) {
+                std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
+                return 1;
+            }
         std::fprintf(stderr, "lamina serve: the windows' graphs captured in %.0f ms\n",
                      std::chrono::duration<double, std::milli>(Clock::now() - c0).count());
     }
@@ -228,6 +264,11 @@ int ServeLoop::start() {
         return 1;
     }
     d_hist = (int32_t*) hist_buf.get();
+    ver.set_lane_history(hist_rows.d, d_hist, lamina::program::kPenaltyWindow);
+    lanes.assign(eng.lanes.size(), LaneRun{});
+    slot_lane.assign(eng.lanes.size(), -1);
+    lane_tok.assign((size_t) W, 0);
+    lane_out.assign((size_t) W, 0);
     {
         // what the server's Monitor tab shows; the experts in VRAM are every GPU's, as its VRAM figures
         size_t free_b = 0, total_b = 0;
@@ -244,6 +285,7 @@ int ServeLoop::start() {
                     o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
                     pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
     }
+    if (n_lanes() > 1) serve_print("INFO batch_slots=%d slot_cache=1\n", n_lanes());
     print_cache();
     // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
     // requests and the rows still come from the SSD: a first chat right after READY decoded at ~21 tok/s instead
@@ -455,10 +497,22 @@ int ServeLoop::request(const std::string& line) {
     }
     in->start_request();   // a STOP that arrived between requests is stale; one after the line is this request's
     err.clear();           // a stopped request's "cancelled" is stale
-    const bool geni = proto::has_fields(line, proto::kGenI);
-    if (!geni && !proto::has_fields(line, proto::kGen)) {
+    rq.admit = proto::has_fields(line, proto::kBGen) || proto::has_fields(line, proto::kBGenI);
+    const bool geni = proto::has_fields(line, rq.admit ? proto::kBGenI : proto::kGenI);
+    if (!rq.admit && !geni && !proto::has_fields(line, proto::kGen)) {
         serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
         return 0;
+    }
+    const char* fields = line.c_str() + (rq.admit ? (geni ? 6 : 5) : (geni ? 5 : 4));
+    if (rq.admit) {   // BGEN <slot>: a free slot of the lanes'
+        char* e = nullptr;
+        const long slot = std::strtol(fields, &e, 10);
+        if (e == fields || slot < 0 || slot >= (long) slot_lane.size() || slot_lane[(size_t) slot] >= 0) {
+            serve_print("ERR BGEN: no such free slot (--batch %d)\n", n_lanes() > 1 ? n_lanes() : 0);
+            return 0;
+        }
+        rq.slot = (int) slot;
+        fields = e;
     }
     // optional keys between max_new and the ids: the sampler's (temperature=F, top_p=F, top_k=N, min_p=F,
     // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N, bias=ID:F,...), img_keys (each
@@ -468,12 +522,13 @@ int ServeLoop::request(const std::string& line) {
     // prompt, before the first `T`); unknown keys are skipped.  Absent keys: greedy, no penalties.
     lamina::program::GenRequest gq;
     rq.spec_min_p = o.spec_min_p;
-    std::string bad =
-        lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
-            if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-        });
+    std::string bad = lamina::program::parse_gen(fields, geni, gq, [&](const std::string& key, const char* v) {
+        if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
+    });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
+    // a lane window's rows are drawn lane by lane, without a bias row of their own (the qwen35 path's rule)
+    if (bad.empty() && n_lanes() > 1 && !gq.smp.bias.empty()) bad = "logit_bias: not with batch slots (--batch)";
     if (!bad.empty()) {
         serve_print("ERR %s\n", bad.c_str());
         return 0;
@@ -535,11 +590,16 @@ int ServeLoop::request(const std::string& line) {
     }
     prefill.embd_rows = geni ? row_ptr.data() : nullptr;
     // the elastic K/V: room for this prompt (KvGrow::fit)
-    if (const char* no = kvg.fit(rq.n, pcache->live_cells())) {
+    // (never below what a lane holds: a lane's cells are its conversation's, decoding or kept for its next request)
+    int64_t live = pcache->live_cells();
+    for (const LaneRun& ln : lanes)
+        live = std::max<int64_t>(live, std::max<int64_t>((int64_t) ln.held.size(), ln.active ? ln.p : 0) + W + 64);
+    if (const char* no = kvg.fit(rq.n, live)) {
         serve_print("ERR %s\n", no);
         return 1;
     }
     lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
+    rq.sp = req_sp;
     if (const lamina::core::OnDevice on(rv.main_gpu);   // the head's GPU, the verifier's sampling
         !bias_row.set(req_smp.bias, n_vocab, req_sp.logit_bias, err)) {
         serve_print("ERR %s\n", err.c_str());
@@ -555,6 +615,33 @@ int ServeLoop::request(const std::string& line) {
     // GENI requests are cacheable too, but only after the parser has supplied embedding/grid identities.
     rq.track = pcache->enabled();
     rq.reuse = pcache->begin(rq.ids, req_imgs);
+    // a lane's conversation (a slot handed back, or its next turn) where it holds more of the prompt than the cache
+    // gave: its state into this session.  With the draft layer, only from lanes that draft (its cells too).
+    if (n_lanes() > 1 && req_imgs.empty() && (!use_mtp || eng.lanes[0]->mtp != nullptr)) {
+        int from = -1;
+        int64_t best = rq.reuse;
+        for (int k = 0; k < n_lanes(); ++k)
+            if (const int64_t m = lanes[(size_t) k].active ? 0 : lane_match(k, rq.ids); m > best) {
+                best = m;
+                from = k;
+            }
+        if (from >= 0 && !take_lane(from, rq)) return 1;
+    }
+    if (rq.admit) {   // its lane: the free one holding the most of the prompt, else the least recently used
+        std::vector<bool> busy;
+        std::vector<long long> held;
+        std::vector<unsigned long long> used;
+        for (int k = 0; k < n_lanes(); ++k) {
+            busy.push_back(lanes[(size_t) k].active);
+            held.push_back((long long) lane_match(k, rq.ids));
+            used.push_back(lanes[(size_t) k].used);
+        }
+        rq.lane = lamina::program::pick_lane(busy, held, used);
+        if (rq.lane < 0) {   // (the server's view of its slots and this one differ: it tries another)
+            serve_print("ERR BGEN: every lane decodes (--batch %d)\n", n_lanes());
+            return 0;
+        }
+    }
     tr("request", rq.n, rq.reuse);
     if (!ddump.dir.empty()) {
         if (!ddump.open(err)) {
@@ -582,6 +669,10 @@ int ServeLoop::request(const std::string& line) {
     if (const int rc = feed_prompt(rq); rc != 0) return rc;
     if (const int rc = decode(rq); rc != 0) return rc;
     answer(rq);
+    if (rq.admit) {   // BADM: whether its lane decodes it from here
+        const bool cont = rq.go && give_lane(rq);
+        serve_print("BADM %d %d\n", rq.slot, cont ? 1 : 0);
+    }
     return 0;
 }
 
@@ -598,6 +689,7 @@ int ServeLoop::prompt_part(Request& rq) {
             report(err);
             return 1;
         }
+        prompt_loan = true;   // (until give_back: the lanes' windows between its runs move no expert)
         const bool halves = pp.halves, split_on = pp.split_on();
         const int64_t chunk = pp.chunk;
         if (pp.split_try && !split_on) tr("prompt split: the stages' caches cannot lend its bytes");
@@ -654,8 +746,14 @@ int ServeLoop::prompt_part(Request& rq) {
         pp_from = rq.reuse;
         pp_total = rq.n - 1 - rq.reuse;
         pp_t0 = rq.r0;
+        // lanes decoding: a run a chunk, a lane window between two (not between a split prompt's stages, which work
+        // across the runs)
+        const bool beside = n_lanes() > 1 && !split_on;
         for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
+            if (beside && a0 > rq.reuse && lanes_active())
+                if (const int rc = lane_window(); rc != 0) return rc;
             int64_t b0 = rq.track ? std::min(rq.batched_end, a0 + step) : rq.batched_end;
+            if (beside && lanes_active()) b0 = std::min(b0, a0 + chunk);
             // the run fills the checkpoint at its end as it goes (Prefill::set_checkpoint), and the `wanted`
             // ones inside it (Prefill::set_marks; a split prompt's stages theirs), each into a pinned buffer of
             // its own: the run ends at one that gets none, or at the first if the marks' device buffers are
@@ -739,6 +837,7 @@ int ServeLoop::prompt_part(Request& rq) {
             tr("prompt split done");
         }
         // the tiers' moves (deterministic modes: refilled before the windows, as they were)
+        prompt_loan = false;
         if (!pp.give_back(err)) {
             report("refilling a lent slot failed: " + err);
             return 1;
@@ -955,7 +1054,15 @@ int ServeLoop::decode(Request& rq) {
             break;
         }   // the client went away
         const DecodeRound::Step s = dr.step(err);
-        if (s == DecodeRound::Step::Go) continue;
+        if (s == DecodeRound::Step::Go) {
+            if (rq.admit) {   // a BGEN's first window: its lane decodes the rest
+                rq.go = dr.produced < rq.max_new && !in->stop.load();
+                break;
+            }
+            if (lanes_active())   // the lanes go on between this request's windows
+                if (const int rc = lane_window(); rc != 0) return rc;
+            continue;
+        }
         if (s == DecodeRound::Step::Failed) {
             using Fail = DecodeRound::Fail;
             if (dr.fail == Fail::Adapt) report("an adaptive refill failed: " + drive.adapt_err);
@@ -1040,8 +1147,279 @@ void ServeLoop::answer(Request& rq) {
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
     check_stack_limit(rv.main_gpu);
     for (const int d : rv.tier_gpus) check_stack_limit(d);
-    if (replace) replan();
+    if (replace && !lanes_active()) replan();   // (the lanes' windows read the arena)
     profile_dirty = true;
+}
+
+// ================================ LANES ================================
+
+bool ServeLoop::lanes_active() const {
+    for (const LaneRun& ln : lanes)
+        if (ln.active) return true;
+    return false;
+}
+
+void ServeLoop::lane_stop(int slot) {
+    if (slot >= 0 && slot < (int) slot_lane.size() && slot_lane[(size_t) slot] >= 0)
+        lanes[(size_t) slot_lane[(size_t) slot]].stop = true;
+}
+
+void ServeLoop::poll_bstop() {
+    std::vector<int> stops;
+    in->locked([&](auto& q) {
+        for (auto it = q.lines.begin(); it != q.lines.end();) {
+            if (proto::has_fields(it->text, proto::kBStop)) {
+                stops.push_back(std::atoi(it->text.c_str() + proto::kBStop.size() + 1));
+                it = q.lines.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    });
+    for (const int slot : stops) lane_stop(slot);
+}
+
+void ServeLoop::lane_end(int lane, const char* finish) {
+    LaneRun& ln = lanes[(size_t) lane];
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ln.t0).count();
+    serve_print("BDONE %d %lld %s %.1f\n", ln.slot, ln.produced, finish, ms);
+    std::fprintf(stderr,
+                 "lamina batch: slot %d (lane %d): %lld tokens in %.0f ms (%.1f tok/s), %s; drafts accepted %lld of "
+                 "%lld\n",
+                 ln.slot, lane, ln.produced, ms, ms > 0 ? 1000.0 * (double) ln.produced / ms : 0.0, finish, ln.accepted,
+                 ln.offered);
+    // a lane whose logits were not finite holds a state nothing continues
+    if (std::strcmp(finish, proto::kFinishNonfinite) == 0) ln.held.clear();
+    slot_lane[(size_t) ln.slot] = -1;
+    ln.active = false;
+    ln.stop = false;
+    ln.slot = -1;
+    ln.used = ++lane_clock;
+    if (!lanes_active()) clocks.release_after(o.clocks_hold);
+}
+
+bool ServeLoop::lane_room(int64_t cells) {
+    if (cells > rv.max_context + 64) return false;
+    return !kvg.on || cells <= kvg.cells || kvg.ensure(cells);
+}
+
+int64_t ServeLoop::lane_match(int lane, const std::vector<int64_t>& ids) const {
+    const std::vector<int64_t>& h = lanes[(size_t) lane].held;
+    if (h.empty() || h.size() >= ids.size() || !std::equal(h.begin(), h.end(), ids.begin())) return 0;
+    return (int64_t) h.size();
+}
+
+bool ServeLoop::take_lane(int lane, Request& rq) {
+    FlashEngine::Lane& L = *eng.lanes[(size_t) lane];
+    const int64_t m = lane_match(lane, rq.ids);
+    const int64_t draft_cells = std::min<int64_t>(m + W, ss.max_cells);
+    if (!lane_room(draft_cells + 64) || !lamina::core::session_copy(ss, L.ss, g, m, main_cs) ||
+        (use_mtp && L.mtp != nullptr &&
+         !lamina::core::qsa_state_copy_cells(mtp.kv_state(), L.mtp->kv_state(), g, draft_cells, main_cs)) ||
+        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+        report("a lane's conversation could not be copied into the session");
+        return false;
+    }
+    if (rq.track) pcache->set(rq.reuse, rq.ids.data() + rq.reuse, m - rq.reuse);
+    std::fprintf(stderr, "lamina batch: lane %d's conversation continues here: %lld cells (the cache had %lld)\n", lane,
+                 (long long) m, (long long) rq.reuse);
+    rq.reuse = m;
+    return true;
+}
+
+bool ServeLoop::give_lane(Request& rq) {
+    const int k = rq.lane;
+    FlashEngine::Lane& L = *eng.lanes[(size_t) k];
+    LaneRun& ln = lanes[(size_t) k];
+    DecodeRound& dr = rq.dr;
+    const int64_t cells = dr.p, draft_cells = std::min<int64_t>(cells + W, ss.max_cells);
+    ln.held.clear();
+    if (!lane_room(draft_cells + 64) || !lamina::core::session_copy(L.ss, ss, g, cells, main_cs) ||
+        (use_mtp && L.mtp != nullptr &&
+         !lamina::core::qsa_state_copy_cells(L.mtp->kv_state(), mtp.kv_state(), g, draft_cells, main_cs)) ||
+        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+        std::fprintf(stderr, "lamina batch: slot %d: the state could not move into lane %d: the request ends\n",
+                     rq.slot, k);
+        return false;
+    }
+    ln = LaneRun{};
+    ln.active = true;
+    ln.slot = rq.slot;
+    ln.p = dr.p;
+    ln.x = dr.x;
+    ln.drafts.assign((size_t) W, 0);
+    // the first window's drafts (prompt lookup's, else the draft layer's) are the lane's first proposals
+    const std::vector<int32_t>& d = dr.lk > 0 ? dr.ldrafts : dr.drafts;
+    ln.kept = dr.lk > 0 ? dr.lk : use_mtp ? dr.kept : 0;
+    ln.kept = std::min(ln.kept, W - 1);
+    for (int i = 0; i < ln.kept; ++i) ln.drafts[(size_t) i] = d[(size_t) i];
+    ln.produced = dr.produced;
+    ln.max_new = rq.max_new;
+    ln.sp = rq.sp;
+    ln.sp.logit_bias = nullptr;
+    ln.hist_n = rq.hist_n;
+    ln.min_p = (float) rq.spec_min_p;
+    ln.held = rq.ids;   // (the first window read the whole prompt: dr.p == n)
+    if (ln.hist_n > 0)
+        for (const int64_t id : rq.ids) ln.consumed.push_back((int32_t) id);
+    ln.t0 = Clock::now();
+    ln.used = ++lane_clock;
+    slot_lane[(size_t) rq.slot] = k;
+    ver.set_lane_sampling(k, ln.sp, ln.hist_n);
+    if (L.mtp != nullptr) L.mtp->set_sampling(ln.sp);
+    std::fprintf(stderr, "lamina batch: slot %d decodes in lane %d from position %lld\n", rq.slot, k, (long long) ln.p);
+    return true;
+}
+
+int ServeLoop::lane_window() {
+    poll_bstop();
+    const auto is_eos = [&](int64_t id) {
+        return std::find(rv.eos_ids.begin(), rv.eos_ids.end(), id) != rv.eos_ids.end();
+    };
+    std::vector<lamina::program::LaneWant> wants;
+    for (int k = 0; k < (int) lanes.size(); ++k) {
+        LaneRun& ln = lanes[(size_t) k];
+        if (!ln.active) continue;
+        if (ln.stop) {
+            lane_end(k, proto::kFinishCancel);
+            continue;
+        }
+        if (ln.p >= rv.max_context) {
+            lane_end(k, proto::kFinishLength);
+            continue;
+        }
+        // as the solo decode cuts its windows: never past max_new nor a drafted end of turn, nor the context's end
+        int T = 1 + ln.kept;
+        T = (int) std::min<int64_t>(T, ln.max_new - ln.produced);
+        for (int i = 1; i < T; ++i)
+            if (is_eos(ln.drafts[(size_t) i - 1])) {
+                T = i + 1;
+                break;
+            }
+        T = (int) std::min<int64_t>(T, rv.max_context - ln.p);
+        wants.push_back({k, std::max(1, T)});
+    }
+    if (wants.empty()) return 0;
+    const std::vector<lamina::program::LaneShare> plan = lamina::program::plan_lanes(wants, W, lane_turn++);
+    // the K/V's room for every lane's window (the elastic K/V): where it cannot grow, the lanes past it end
+    int64_t need = 0;
+    for (const auto& s : plan) need = std::max<int64_t>(need, lanes[(size_t) s.lane].p + s.rows + 64);
+    if (!lane_room(need)) {
+        for (const auto& s : plan)
+            if (lanes[(size_t) s.lane].p + s.rows + 64 > (kvg.on ? kvg.cells : rv.max_context)) {
+                std::fprintf(stderr, "lamina batch: slot %d: the K/V cannot grow: the request ends\n",
+                             lanes[(size_t) s.lane].slot);
+                lane_end(s.lane, proto::kFinishLength);
+            }
+        return 0;
+    }
+    std::vector<lamina::core::LaneRows> groups;
+    std::vector<int64_t> pos0;
+    int T = 0;
+    for (const auto& s : plan) {
+        const LaneRun& ln = lanes[(size_t) s.lane];
+        groups.push_back({s.lane, s.row0, s.rows});
+        pos0.push_back(ln.p);
+        lane_tok[(size_t) s.row0] = ln.x;
+        for (int j = 1; j < s.rows; ++j) lane_tok[(size_t) (s.row0 + j)] = ln.drafts[(size_t) j - 1];
+        if (ln.hist_n > 0)   // row t counts the lane's state's tokens, then its rows before and at t
+            lamina::kernels::penalty_rows(ln.consumed.data(), (int64_t) ln.consumed.size(), &lane_tok[(size_t) s.row0],
+                                          s.rows, ln.hist_n, hist_rows.h + (size_t) s.row0 * kPenaltyWindow);
+        T += s.rows;
+    }
+    clocks.hold();
+    // the window through the drive: with a loan out (a prompt's, the image encoder's) no adaptive update
+    drive.d.failed = false;
+    drive.pos = pos0[0];
+    drive_window(&drive, T, false);
+    const bool adapt = !loans_out() && rv.adapt_every > 0 && !drive.d.usage.empty();
+    drive.adapt_next = adapt && ((rounds + 1) % rv.adapt_every) == 0;
+    drive.flush_next = adapt && ((rounds + 2) % rv.adapt_every) == 0;
+    tr("lane window", (long long) groups.size(), T);
+    if (!ver.run_lanes(groups.data(), (int) groups.size(), lane_tok.data(), pos0.data(), &drive_pool_multi, &drive,
+                       lane_out.data(), err) ||
+        drive.d.failed) {
+        drive.join_adapt();
+        report(drive.d.failed && drive.d.fail ? std::string(drive.d.fail) : err);
+        return 1;
+    }
+    // each lane's drafts the window confirms, then the commit of all of them
+    std::vector<int> keep(groups.size(), 1), bad(groups.size(), 0);
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const lamina::core::LaneRows& r = groups[gi];
+        if (ver.lane_nonfinite((int) gi) >= 0) {
+            bad[gi] = 1;
+            continue;
+        }
+        int a = 0;
+        while (a < r.n - 1 && lane_tok[(size_t) (r.row0 + a + 1)] == lane_out[(size_t) (r.row0 + a)]) ++a;
+        keep[gi] = a + 1;
+        lanes[(size_t) r.lane].offered += r.n - 1;
+        lanes[(size_t) r.lane].accepted += a;
+    }
+    if (!ver.commit_lanes(keep.data(), err)) {
+        drive.join_adapt();
+        report(err);
+        return 1;
+    }
+    const int64_t HCN = g.hc * g.n_embd;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const lamina::core::LaneRows& r = groups[gi];
+        LaneRun& ln = lanes[(size_t) r.lane];
+        if (bad[gi]) {
+            std::fprintf(stderr, "lamina batch: slot %d: non-finite logits at position %lld: the request ends\n",
+                         ln.slot, (long long) ln.p);
+            lane_end(r.lane, proto::kFinishNonfinite);
+            continue;
+        }
+        const int a = keep[gi] - 1;
+        const char* fin = nullptr;
+        for (int i = 0; i <= a && fin == nullptr; ++i) {
+            const int32_t t = lane_out[(size_t) (r.row0 + i)];
+            serve_print("BT %d %d\n", ln.slot, (int) t);
+            ++ln.produced;
+            fin = lamina::program::finish_of(is_eos(t), false, ln.produced >= ln.max_new);
+        }
+        for (int i = 0; i <= a; ++i) {
+            ln.held.push_back(lane_tok[(size_t) (r.row0 + i)]);
+            if (ln.hist_n > 0) ln.consumed.push_back(lane_tok[(size_t) (r.row0 + i)]);
+        }
+        const int64_t p_old = ln.p;
+        ln.p += a + 1;
+        ln.x = lane_out[(size_t) (r.row0 + a)];
+        ln.kept = 0;
+        if (fin == nullptr && ln.p >= rv.max_context) fin = proto::kFinishLength;
+        if (fin != nullptr) {
+            lane_end(r.lane, fin);
+            continue;
+        }
+        // the lane's next drafts, from its rows of this window
+        lamina::core::MtpDrafter* dm = eng.lanes[(size_t) r.lane]->mtp.get();
+        if (dm == nullptr) continue;
+        if (cudaMemcpyAsync(eng.lanes[(size_t) r.lane]->rows.get(), ver.final_R_all() + (size_t) r.row0 * HCN,
+                            (size_t) (a + 1) * (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+                            (cudaStream_t) main_cs) != cudaSuccess ||
+            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+            drive.join_adapt();
+            report(std::string("a lane's rows for its drafts: ") + cudaGetErrorString(cudaGetLastError()));
+            return 1;
+        }
+        const int k =
+            dm->draft({lane_out.data() + r.row0, p_old, a, o.spec - 1, ln.min_p}, ln.drafts.data(), nullptr, err);
+        if (k < 0) {
+            drive.join_adapt();
+            report(err);
+            return 1;
+        }
+        ln.kept = std::min(k, W - 1);
+    }
+    if (!drive.join_adapt()) {
+        report("an adaptive refill failed: " + drive.adapt_err);
+        return 1;
+    }
+    ++rounds;
+    profile_dirty = true;
+    return 0;
 }
 
 }   // namespace lamina::program

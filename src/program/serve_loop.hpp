@@ -42,6 +42,13 @@ namespace lamina::program {
 /// prefix the prompt cache holds, or from an empty sequence: the rest of its prompt goes through the batched prompt
 /// path, its last tokens through verify windows.  Decoding is greedy unless the request's keys sample.
 ///
+/// LANES (--batch N): `INFO batch_slots=N slot_cache=1` before READY, and `BGEN <slot> ...` / `BGENI <slot> ...`
+/// admit a request into a lane (serve_protocol.hpp): its prompt is read as a GEN's, in this session, through its first
+/// window (`T`, then DONE), then the session's state moves into a lane, `BADM <slot> 1` (0: it ended there), and the
+/// lane decodes beside the others, one verify window for all of them (Verifier::run_lanes): `BT <slot> <id>` lines to
+/// its `BDONE <slot> <produced> <finish> <ms>`; `BSTOP <slot>` ends it at its next window.  The lanes decode between a
+/// prompt's chunks and between a GEN's windows; a lane is an engine session, the server's slot its name for it.
+///
 /// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
 /// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
 /// were.  A request's state is a Request its steps share.
@@ -83,6 +90,28 @@ private:
         int64_t draft_offered = 0, draft_accepted = 0;
         // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
         int64_t hits0 = 0, look0 = 0, pcie0 = 0;
+        // a BGEN's: the slot, the lane it takes, the sampler it decodes with there; `go`: its first window left it
+        // going
+        bool admit = false, go = false;
+        int slot = -1, lane = -1;
+        lamina::kernels::SamplerParams sp{};
+    };
+    /// A lane (--batch): the session it decodes in is the engine's (FlashEngine::Lane); this is its request's state
+    struct LaneRun {
+        bool active = false, stop = false;
+        int slot = -1;   // the server's name for it while it decodes
+        int64_t p = 0;   // the next window's first position
+        int32_t x = 0;   // ... and token (emitted, not read yet)
+        std::vector<int32_t> drafts;
+        int kept = 0;   // the drafts the next window verifies
+        long long produced = 0, max_new = 0, offered = 0, accepted = 0;
+        lamina::kernels::SamplerParams sp{};
+        int hist_n = 0;
+        float min_p = 0;
+        std::vector<int32_t> consumed;   // what its state has read (the penalties' history)
+        std::vector<int64_t> held;       // the tokens whose cells its session holds (cell i: held[i])
+        unsigned long long used = 0;     // when it last decoded (the LRU pick)
+        Clock::time_point t0{};
     };
     /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
     /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first
@@ -119,6 +148,35 @@ private:
     void lead_tick(double all);   ///< `all`: the share of the part read
     TierCounters tier_counters();
     bool enc_unlend(std::string& why);
+    // ---- lanes
+    int n_lanes() const { return (int) eng.lanes.size(); }
+    bool lanes_active() const;
+    /// One window over the lanes that decode (lane_plan.hpp's rows): their tokens out, their ends said.  0, or the
+    /// run's exit code (its words said: the verifier failed)
+    int lane_window();
+    /// BSTOP lines queued (applied: the lanes end at their next window)
+    void poll_bstop();
+    void lane_stop(int slot);
+    /// A lane's end: BDONE, the lane free (its session keeps the conversation for a later request)
+    void lane_end(int lane, const char* finish);
+    /// Room for `cells` cells of every lane's K/V (the elastic K/V); false: none left
+    bool lane_room(int64_t cells);
+    /// A lane's held tokens that start `ids` (fewer than its count), else 0
+    int64_t lane_match(int lane, const std::vector<int64_t>& ids) const;
+    /// The lane a request's conversation continues from, copied into this session (begin()'s `reuse` raised to
+    /// what it holds); false: a copy failed (said)
+    bool take_lane(int lane, Request& rq);
+    /// After a BGEN's first window: this session's state into its lane, which decodes from there
+    bool give_lane(Request& rq);
+    /// Whether the prompt path holds its loans, or the image encoder one: the lanes' windows then leave the adaptive
+    /// tiers alone (no move may land in a lent slot)
+    bool loans_out() const { return prompt_loan || enc_loan.cache != nullptr; }
+    bool prompt_loan = false;
+    std::vector<LaneRun> lanes;
+    std::vector<int> slot_lane;   // the server's slot -> the lane decoding it, -1
+    long long lane_turn = 0;
+    unsigned long long lane_clock = 0;
+    std::vector<int32_t> lane_tok, lane_out;   // a lane window's rows and picks
 
     FlashEngine& eng;
     // what the loop reads of the start

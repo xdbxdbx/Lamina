@@ -188,6 +188,7 @@ int FlashEngine::start() {
     if (const int rc = open_ple(); rc != 0) return rc;
     if (const int rc = place_experts(); rc != 0) return rc;
     if (const int rc = load_drafter(); rc != 0) return rc;
+    if (const int rc = make_lanes(); rc != 0) return rc;
     if (const int rc = probe_tiers(); rc != 0) return rc;
     if (const int rc = make_host(); rc != 0) return rc;
     if (const int rc = size_cache(); rc != 0) return rc;
@@ -853,6 +854,83 @@ int FlashEngine::load_drafter() {
                      "FOLDER  (or from %s)\n",
                      kDraftLayerScript, kDraftLayerUrl);
     }
+    return 0;
+}
+
+// --batch: the lanes, each a session carved as `ss` (its own GDN, QSA, indexer and PLE state) and with --batch-mtp a
+// drafter of its own over the draft layer's weights; each made for its lane (the elastic K/V's owner) at the least
+// first mapping, the cells growing with the others'.  A count the engine cannot run is said and run as far as it can.
+int FlashEngine::make_lanes() {
+    int n = o.batch;
+    if (n <= 1) return 0;
+    if (!o.serve) {
+        std::fprintf(stderr, "lamina: --batch is --serve's: ignored\n");
+        return 0;
+    }
+    if (o.spec_split) {
+        std::fprintf(stderr, "lamina: --batch: not with --spec-split (a lane window has no token groups): one request "
+                             "at a time\n");
+        return 0;
+    }
+    const int most = std::min(lamina::kernels::kVerifyMaxT, o.max_window());
+    if (n > most) {
+        std::fprintf(stderr, "lamina: --batch %d: %d lanes at most here (a verify window's rows), %d run\n", n, most,
+                     most);
+        n = most;
+    }
+    if (n < 2) return 0;
+    const bool drafts = o.batch_mtp && !rv.mtp.empty();
+    if (o.batch_mtp && !drafts)
+        std::fprintf(stderr, "lamina: --batch-mtp needs the draft layer: each lane verifies its token alone\n");
+    size_t free0 = 0, total = 0;
+    lamina::core::device_mem_info(&free0, &total);
+    const int64_t init = lamina::core::qsa_kv_elastic_init();
+    lamina::core::qsa_set_kv_elastic(kv_elastic, 1);   // (a lane's states map their least at first)
+    bool ok = true;
+    for (int i = 0; i < n && ok; ++i) {
+        auto L = std::make_unique<Lane>();
+        lamina::core::qsa_set_kv_elastic_owner(i);
+        if (!L->buf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
+            std::fprintf(stderr, "lamina: lane %d's session does not fit\n", i);
+            ok = false;
+        } else if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, L->buf.get(), L->ss) == 0) {
+            std::fprintf(stderr, "lamina: lane %d's session_init failed\n", i);
+            L->free.emplace(SessionFree{L->ss});
+            ok = false;
+        } else {
+            L->free.emplace(SessionFree{L->ss});
+            L->ss.ple = ss.ple;
+            L->ss.ple.hist = L->ss.ple_hist;
+            lamina::core::session_zero(L->ss, g, main_cs);
+            if (!L->rows.alloc((size_t) o.max_window() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float))) {
+                std::fprintf(stderr, "lamina: lane %d's rows do not fit\n", i);
+                ok = false;
+            } else if (drafts) {
+                L->mtp = std::make_unique<lamina::core::MtpDrafter>();
+                if (!L->mtp->load_lane(mtp, L->ss, err)) {
+                    std::fprintf(stderr, "lamina: lane %d: %s\n", i, err.c_str());
+                    ok = false;
+                }
+            }
+        }
+        if (ok) lanes.push_back(std::move(L));
+    }
+    lamina::core::qsa_set_kv_elastic_owner(-1);
+    lamina::core::qsa_set_kv_elastic(kv_elastic, init);
+    (void) cudaGetLastError();   // (a refused allocation's)
+    if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) return 1;
+    if (!ok) {   // as many as fit (a lane's elastic ranges, once reserved, stay with the run)
+        n = (int) lanes.size();
+        if (n < 2) lanes.clear();
+        std::fprintf(stderr, "lamina: --batch: %s\n",
+                     n < 2 ? "no lanes fit, one request at a time"
+                           : ("only " + std::to_string(n) + " lanes fit").c_str());
+        if (n < 2) return 0;
+    }
+    size_t free1 = 0;
+    lamina::core::device_mem_info(&free1, &total);
+    std::fprintf(stderr, "lamina: %d lanes%s, %.0f MiB of VRAM (their sessions%s)\n", n, drafts ? " with drafters" : "",
+                 (double) (free0 > free1 ? free0 - free1 : 0) / kMiB, drafts ? ", the drafters' K/V and buffers" : "");
     return 0;
 }
 

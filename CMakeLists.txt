@@ -672,6 +672,10 @@ if(LAMINA_BUILD_TESTS)
   add_executable(prompt_plan_test tests/core/prompt_plan_test.cpp)
   target_include_directories(prompt_plan_test PRIVATE include)
   add_test(NAME prompt_plan_test COMMAND prompt_plan_test)
+  # Flash-Next's lanes (--batch): a window's rows among the lanes, the lane a BGEN takes (header-only, CPU)
+  add_executable(lane_plan_test tests/core/lane_plan_test.cpp)
+  target_include_directories(lane_plan_test PRIVATE include)
+  add_test(NAME lane_plan_test COMMAND lane_plan_test)
 endif()
 
 # ---- lamina_kernels_cpu ----
@@ -1320,7 +1324,7 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
-  foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
+  foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test lane_plan_test tool_args_test block_form_test
  qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
