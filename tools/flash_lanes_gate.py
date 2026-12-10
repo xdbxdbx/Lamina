@@ -3,12 +3,17 @@ protocol: `lamina-engine --serve --batch N` driven as lamina's server drives it 
 
   python tools/flash_lanes_gate.py --exe build/lamina-engine.exe --args "--native M.gguf --max-context 32768"
                                    [--lanes 2,8] [--mtp] [--exact [--no-cache]] [--n 128] [--long 6000] [--keys "..."]
+                                   [--read 100000]
 
 For each lane count N (a fresh engine each):
 1. every prompt alone (GEN) on the engine -> solo tokens;
 2. N prompts admitted one after the other (BGEN), then decoding together -> each lane's tokens equal its solo tokens;
 3. a long prompt admitted into the last lane while the others decode (its chunks between their windows): every lane,
    the long one too, equal to alone;
+   With --read N, the read share (the engine's --batch-read-share, a third by default): an N-token prompt read with no
+   lane decoding, then another read beside a lane that decodes: the second takes at least 1.3 times as long, which
+   proves the lane had its time between the read's runs (the share predicts 1.5), and the lane's rate beside it is at
+   least 0.02 of its rate alone, which proves it was not stalled (a stall measured 0.006, the share 0.056-0.08);
 4. the protocol's edges: BGEN max_new 1 ends at its admission (BADM 0); a BGEN into a busy slot is refused with
    "ERR BGEN"; BSTOP ends a lane with BDONE cancel; the stopped conversation sent again with its tokens continues
    from the lane that holds it (the engine's log says so: not read again) with --batch-mtp or an engine without the
@@ -35,7 +40,7 @@ round otherwise than one read; --no-cache adds --prompt-cache 0 (every prompt re
 that apart from a lane's own difference.
 """
 from pathlib import Path
-import argparse, re, shlex, sys, tempfile
+import argparse, re, shlex, sys, tempfile, time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "qwen35"))
 from q36_harness import Eng, load_prompts  # noqa: E402  (the engine protocol's driver, shared with the qwen35 path)
@@ -49,6 +54,9 @@ ap.add_argument("--exact", action="store_true", help="the pins above; lanes must
 ap.add_argument("--no-cache", action="store_true", help="with --exact: --prompt-cache 0 too")
 ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--long", type=int, default=6000)
+ap.add_argument("--read", type=int, default=0,
+                help="the read share's check: a prompt of this many tokens read beside a decoding lane (0: none; "
+                "--max-context must hold it)")
 ap.add_argument("--keys", default="")
 ap.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "qwen35" / "parity_prompts.ids"))
 ap.add_argument("--log", default=None, help="the engines' logs: <log>.<lanes>[m] (default: the system's temp folder)")
@@ -97,6 +105,26 @@ def accepted(done):
     """A DONE line's drafts accepted and offered (serve_protocol.hpp's DoneField 6 and 7)"""
     f = done.split()
     return int(f[6]), int(f[7])
+
+
+# the read share's checks: the default share (a third) makes a read 1.5 times as long beside a decoding lane (1.41
+# measured at 2 and 4 lanes); a lane stalled for the read made at most 0.006 of its rate alone, one given its share
+# 0.056-0.08 (its windows slower than alone: the read lends the expert cache's slots away)
+READ_SLOWER = 1.3
+READ_FLOOR = 0.02
+
+
+def lane_rate(eng, slot, stop):
+    """BT lines of `slot` until stop(line) is true or the slot ends: (tokens per second, the line that ended it)"""
+    t0, n = time.time(), 0
+    while True:
+        l = eng.line(600)
+        if l is None:
+            raise SystemExit("engine died")
+        if l.startswith("BT %d " % slot):
+            n += 1
+        if stop(l, time.time() - t0) or l.startswith("BDONE %d " % slot) or l.startswith("ERR"):
+            return n / max(1e-9, time.time() - t0), l
 
 
 def until(eng, pred):
@@ -156,6 +184,44 @@ for N, mtp in runs:
                    solo2[i])
         parity("lanes %d: the %d-token prompt read beside decoding lanes" % (N, len(longids)), rr["tokens"][S - 1],
                long_solo)
+    # 3b. the read share (--batch-read-share): a long prompt read with no lane decoding, then another of its length
+    #     read beside a decoding lane; the second read takes at least READ_SLOWER as long (the lanes had their share of
+    #     the time between its runs), and the lane's rate beside it is at least READ_FLOOR of its rate alone (it was
+    #     not stalled for the read)
+    if a.read and S >= 2:
+        def filler(first):   # a prompt of a.read tokens, the prompts' text from prompts[first] on (no start shared)
+            out = []
+            while len(out) < a.read:
+                for p in prompts[first:] + prompts[:first]:
+                    out += p[3:-8] if len(p) > 12 else p
+            return out[:a.read] + prompts[1][-8:]
+
+        def read_s(ids):   # BGEN max_new 1: the read, its first token, BADM 1 0; lane 0's tokens meanwhile
+            t0 = time.time()
+            eng.send("BGEN 1 1 " + ",".join(map(str, ids)))
+            rate, end = lane_rate(eng, 0, lambda l, s: l.startswith("BADM 1 "))
+            return time.time() - t0, rate, end
+
+        alone_s, _, _ = read_s(filler(0))
+        # the lane's prompt: a prompt and its own answer's start said over and over, which the model goes on repeating
+        # (an answer ends within seconds; both measurements need the lane writing)
+        keep = max(range(S), key=lambda i: len(solo[i]))
+        eng.send("BGEN 0 16384 " + ",".join(map(str, prompts[keep] + solo[keep][:96] * 12)))
+        until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
+        rate0, end = lane_rate(eng, 0, lambda l, s: s >= 5.0)
+        beside_s, beside, end2 = read_s(filler(len(prompts) // 2))
+        whole = end.startswith("BT") and end2.startswith("BADM 1 ")
+        why = "" if whole else "; the lane ended: " + (end2 if end.startswith("BT") else end)
+        check("lanes %d: a %d-token read leaves a decoding lane its share of the time" % (N, a.read),
+              whole and beside_s >= READ_SLOWER * alone_s,
+              "%.1f s beside the lane, %.1f s alone (x%.2f, at least x%.2f)%s" %
+              (beside_s, alone_s, beside_s / max(1e-9, alone_s), READ_SLOWER, why))
+        check("lanes %d: a lane decodes while a %d-token prompt is read" % (N, a.read),
+              whole and beside >= READ_FLOOR * rate0,
+              "%.1f t/s beside the read, %.1f alone (at least %.1f)%s" % (beside, rate0, READ_FLOOR * rate0, why))
+        if not (end.startswith("BDONE 0 ") or end2.startswith("BDONE 0 ")):
+            eng.send("BSTOP 0")
+            until(eng, lambda l: l.startswith("BDONE 0"))
     # 4. edges
     eng.send("BGEN 0 1 " + ",".join(map(str, prompts[0])))
     seen = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
