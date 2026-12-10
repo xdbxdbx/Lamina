@@ -153,6 +153,8 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
             {"prompt_tokens_details", {{"cached_tokens", truthy(jget(x, "reused")) ? x["reused"] : json(0)}}}};
         if (truthy(jget(x, "timings")))
             last["timings"] = x["timings"];   // llama.cpp's field: the speed its clients show
+        // llama.cpp's field too: an answer cut short (a full K/V pool ended it)
+        if (truthy(jget(x, "truncated"))) last["truncated"] = true;
         return out(&last);
     };
     if (run != nullptr) (*run)(sink);
@@ -205,6 +207,7 @@ json openai_collect(const std::vector<json>& chunks) {
          json::array({{{"index", 0}, {"message", msg}, {"finish_reason", (*last)["choices"][0]["finish_reason"]}}})},
         {"usage", jget(*last, "usage")}};
     if (truthy(jget(*last, "timings"))) result["timings"] = (*last)["timings"];
+    if (truthy(jget(*last, "truncated"))) result["truncated"] = true;
     return result;
 }
 

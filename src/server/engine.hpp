@@ -88,9 +88,12 @@ struct ClientGone : std::runtime_error {
 /// the GPU is in use by another program: a 503 with Retry-After
 inline constexpr int kGpuBusyRetryS = 15;    ///< a 503's Retry-After when the GPU is not ours (another program)
 inline constexpr int kSlotsBusyRetryS = 5;   ///< and when the engine's batch slots are not free
+inline constexpr int kKvPoolRetryS = 10;     ///< and when its K/V pool cannot back the prompt (kv_pool_full)
 struct GpuBusy : std::runtime_error {
-    GpuBusy(const std::string& m, int retry) : std::runtime_error(m), retry_after(retry) {}
+    GpuBusy(const std::string& m, int retry, std::string error_code = {})
+        : std::runtime_error(m), retry_after(retry), code(std::move(error_code)) {}
     int retry_after;
+    std::string code;   ///< the error's code in the answer, where it has one (kv_pool_full)
 };
 
 /// the engine did not end when it was asked to (an unload or a restart): it keeps its GPU and RAM
@@ -128,6 +131,9 @@ struct EngineNonFinite : std::invalid_argument {
 struct EngineError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
+/// An engine's ERR words, thrown: a full K/V pool's refusal (Flash-Next's lanes, words that begin with kv_pool_full) as
+/// a GpuBusy worth retrying (its slot freed, nothing read), any other as an EngineError
+[[noreturn]] void throw_engine_err(const std::string& words);
 
 /// what the engine held after the last text request: its prompt's length, and the prompt with every token it sent
 struct Held {

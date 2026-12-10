@@ -8,7 +8,8 @@
 //      the tokens to the callback; TIERS and LP notes, and DONE as the engine's print_done writes it, into the
 //      request's figures; a shorter DONE of ten fields;
 //   3. GENI: the pictures' file after the keys;
-//   4. ERR: the engine's refusal as an EngineError with its words;
+//   4. ERR: the engine's refusal as an EngineError with its words; a full K/V pool's (kv_pool_full) as a GpuBusy
+//      worth retrying, its code and wait, the engine still serving;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
 //   6. the figures through a request's records: request_stats over its DONEs (a continuation's two, an older
 //      engine's ten fields, a cancel in the middle of a read, none), request_timings, prompt_tokens_seen, the
@@ -23,7 +24,9 @@
 //      leg's figures carried into the request's, what each slot holds after; a consumer that leaves in its slot
 //      (BSTOP, the slot free and holding its stream at its BDONE) beside a slot ending non-finite; numbers past their
 //      types in a slot's lines (its number, a released slot's token), malformed lines that end nothing; a BGEN the
-//      engine refuses (the slot parked, another tried); a request left alone in its slot back on the solo path.
+//      engine refuses (the slot parked, another tried); a request left alone in its slot back on the solo path; a
+//      BGEN a full K/V pool refuses (a GpuBusy, the slot free, the other request on); a solo leg the pool ended
+//      (finish pool) not continued in a slot, and a slot's that ended so holding nothing.
 #include "check.hpp"
 #include "engine.hpp"
 #include "lamina/core/cuda_fault.hpp"
@@ -316,6 +319,23 @@ int main() {
         refused = e.what();
     }
     CHECK(refused == "the prompt is too long");
+    //    a full K/V pool's: worth retrying, with its code and wait; the next request answered
+    script([](const std::string&) { P::serve_print("ERR kv_pool_full: the lanes' conversations hold the pool\n"); });
+    int retry = 0;
+    std::string code;
+    try {
+        eng.generate({1}, 1, json::object(), cancel, "", take, [] { return true; });
+    } catch (const lamina::GpuBusy& e) {
+        retry = e.retry_after;
+        code = e.code;
+        refused = e.what();
+    }
+    CHECK(retry == lamina::kKvPoolRetryS && code == "kv_pool_full" &&
+          refused == "kv_pool_full: the lanes' conversations hold the pool");
+    script([](const std::string&) { P::serve_io().write("T 9\nDONE 1 1 1.0 1.0 pool 0 0 0 0 0\n"); });
+    tokens.clear();
+    eng.generate({1}, 4, json::object(), cancel, "", take, [] { return true; });
+    CHECK(tokens == std::vector<int32_t>({9}) && eng.last_figures().finish == "pool");
 
     // 5. a callback that ends the request: STOP, the rest read to its DONE, the next request answered
     script([](const std::string&) {
@@ -554,6 +574,59 @@ int main() {
         CHECK(r1.error.empty() && r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}));
         slots.close();
         g_slots = 2;
+    }
+    {   //    a full K/V pool refuses R2's BGEN: a GpuBusy worth retrying, its slot free again, R1 decoding on
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        r1.start(slots, {1, 2, 3}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2,3");
+        say("T 10\n");
+        CHECK(wait_for([&] { return r1.got() == 1; }));
+        r2.start(slots, {4, 5}, 4);
+        CHECK(wait_for([&] { return slots.admission().first == 1; }));
+        say("T 11\n");
+        CHECK(wait_heard("STOP") == "STOP");
+        P::print_done({2, 3, 1.0, 2.0, "cancel", 0, 0, 0, 0, 0, 3});
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 6 1,2,3,10,11");
+        say("T 12\n");
+        P::print_done({1, 5, 0.5, 0.25, "length", 0, 0, 3, 0, 0, 2});
+        say("BADM 0 1\n");
+        CHECK(wait_heard("BGEN 1 ") == "BGEN 1 4 4,5");
+        say("ERR kv_pool_full: the lanes' conversations hold the pool\n");
+        r2.th.join();
+        CHECK(r2.error.find("GpuBusy") != std::string::npos && r2.error.find("kv_pool_full") != std::string::npos);
+        CHECK(r2.tokens.empty());
+        CHECK(wait_for([&] { return slot_of(slots, 1).first == lamina::kSlotIdle; }));
+        say("BT 0 13\nBDONE 0 2 stop 5.0\n");
+        r1.th.join();
+        CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11, 12, 13}) && slots.alive());
+        slots.close();
+    }
+    {   //    a solo leg the pool ended (finish pool) ends the request: never continued in a slot
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r;
+        r.start(slots, {1, 2}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2");
+        say("T 7\n");
+        P::print_done({1, 2, 1.0, 1.0, "pool", 0, 0, 0, 0, 0, 2});
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens == std::vector<int32_t>({7}) && r.fig.finish == "pool");
+        CHECK(!heard_from("BGEN"));
+        slots.close();
+    }
+    {   //    a slot the pool ended (BDONE pool): the request's finish, and the slot holds nothing after it
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        two_at_once(slots, r1, r2, 8);
+        say("BT 1 21\nBDONE 1 2 pool 3.0\nBDONE 0 1 stop 1.0\n");
+        r1.th.join();
+        r2.th.join();
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}) && r2.fig.finish == "pool");
+        CHECK(slot_of(slots, 1) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 0));
+        slots.close();
     }
     {   //    alone in its slot with the slots' sessions kept (slot_cache): BSTOP, then the solo path on with drafts
         g_heard.clear();

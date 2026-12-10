@@ -74,6 +74,7 @@ struct Failure {
     std::string what;      ///< the exception's text
     std::string told;      ///< what a client is told of it (an engine that ended: died_text), else `what`
     int retry_after = 0;   ///< kGpuBusy's Retry-After seconds (0: none)
+    std::string code;      ///< kGpuBusy's error code, where it has one (kv_pool_full)
     int status = 0;        ///< kResponses: its status and body
     json body = nullptr;
     /// a std::invalid_argument: a stream answers them alike (the engine's ERR after the response started)

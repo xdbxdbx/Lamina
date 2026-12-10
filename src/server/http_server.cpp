@@ -783,8 +783,8 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
                     "", error};
         }
         case K::kStructured: return {502, error_json(f.what, "structured_output_failed", "structured_output_failed")};
-        case K::kGpuBusy:   // #1997: a refusal worth retrying
-            return {503, error_json(f.what, "server_error"),
+        case K::kGpuBusy:   // #1997: a refusal worth retrying (a full K/V pool's with its code, kv_pool_full)
+            return {503, error_json(f.what, "server_error", f.code),
                     f.retry_after ? std::optional<int>(f.retry_after) : std::nullopt};
         case K::kDied: return {503, error_json(f.told, "server_error")};   // before the answer started (not streamed)
         case K::kStarting:

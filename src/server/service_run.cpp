@@ -6,6 +6,8 @@
 #include "unicode.hpp"
 #include "vision.hpp"
 
+#include "lamina/program/serve_protocol.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1317,6 +1319,8 @@ void Service::Generation::reply_end() {
     json done = {{"finish", finish},   {"completion_tokens", n},         {"reused", jint(jget(timings, "cache_n"))},
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
+    // a full K/V pool ended it (the engine's finish "pool"): "length", short of what was asked (llama.cpp's field)
+    if (!segments.empty() && segments.back().finish == program::proto::kFinishPool) done["truncated"] = true;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
     sink(SinkKind::kDone, done, nullptr);
 }

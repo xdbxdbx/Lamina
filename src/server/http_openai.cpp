@@ -23,6 +23,11 @@ std::optional<json> stream_error(const Failure& f) {
         case Failure::Kind::kQueueWait: return error_json(f.what, "rate_limit_error", "queue_wait_timeout");
         case Failure::Kind::kStructured:
             return error_json(f.what, "structured_output_failed", "structured_output_failed");
+        case Failure::Kind::kGpuBusy: {   // a refusal worth retrying (a full K/V pool's): its code, and the wait
+            json e = error_json(f.what, "server_error", f.code);
+            if (f.retry_after) e["error"]["retry_after"] = f.retry_after;
+            return e;
+        }
         default:   // the engine's ERR after the stream started: no 400 now
             if (f.invalid()) return error_json(f.what, "server_error");
             return std::nullopt;

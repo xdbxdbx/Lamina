@@ -293,7 +293,7 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
             cache_line(line);
         } else if (proto::is_line(line, proto::kErr)) {
             ctl_erred_ = true;   // #1059: the engine refused it and is idle: no DONE follows
-            throw EngineError(std::string(strip(line.substr(std::min<size_t>(4, line.size())))));
+            throw_engine_err(std::string(strip(line.substr(std::min<size_t>(4, line.size())))));
         } else {
             note_line(line);
         }
@@ -385,8 +385,9 @@ void LaminaEngine::release_slot_when_done(int slot, std::optional<std::vector<in
             }
             if (proto::has_fields(line, proto::kBDone)) {
                 const std::vector<std::string> f = split_ws(line);
-                if (f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite)
-                    tail.clear();   // #879: the engine dropped the slot's state
+                if (f.size() > proto::kBdoneFinish &&
+                    (f[proto::kBdoneFinish] == proto::kFinishNonfinite || f[proto::kBdoneFinish] == proto::kFinishPool))
+                    tail.clear();   // #879: the engine dropped the slot's state (and a full K/V pool's lane its K/V)
                 break;
             }
         }
@@ -734,8 +735,9 @@ bool LaminaEngine::BatchRequest::solo_leg() {
     if (eng.done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
     const std::string finish = tl_last.finish;
     left = max_new - (int64_t) out.size();
+    // (a full K/V pool's "pool" ends there too: never promoted to a slot)
     if (cancel.is_set() || left <= 0 || finish == proto::kFinishStop || finish == proto::kFinishLength ||
-        (!out.empty() && eng.end_ids_.count(out.back())))
+        finish == proto::kFinishPool || (!out.empty() && eng.end_ids_.count(out.back())))
         return false;
     if (!reused0) reused0 = tl_last.reused;
     carry_leg(carry, tl_last);   // #1869: the slot's admission and BDONE replace these figures
@@ -889,7 +891,8 @@ bool LaminaEngine::BatchRequest::decode() {
                     h.insert(h.end(), out.begin() + (ptrdiff_t) *gen0, out.end() - 1);
                 }
                 (*eng.slot_held_)[(size_t) *slot] =
-                    f.size() > proto::kBdoneFinish && f[proto::kBdoneFinish] == proto::kFinishNonfinite
+                    f.size() > proto::kBdoneFinish && (f[proto::kBdoneFinish] == proto::kFinishNonfinite ||
+                                                       f[proto::kBdoneFinish] == proto::kFinishPool)
                         ? std::vector<int32_t>{}
                         : h;
             }

@@ -14,6 +14,8 @@ std::optional<json> stream_error(const Failure& f) {
         error = error_json(f.told, "api_error");
     } else if (f.kind == Failure::Kind::kQueueWait) {
         error = error_json(f.what, "rate_limit_error", "queue_wait_timeout");
+    } else if (f.kind == Failure::Kind::kGpuBusy) {   // a refusal worth retrying (a full K/V pool's, with its code)
+        error = error_json(f.what, "overloaded_error", f.code);
     } else if (f.invalid()) {   // the engine's ERR after the stream started
         error = error_json(f.what, "api_error");
     } else {

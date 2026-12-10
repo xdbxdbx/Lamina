@@ -762,9 +762,14 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
             return;
         } else if (proto::is_line(l, proto::kErr)) {
             done = true;
-            throw EngineError(std::string(strip(proto::fields_of(l, proto::kErr))));
+            throw_engine_err(std::string(strip(proto::fields_of(l, proto::kErr))));
         }
     }
+}
+
+void throw_engine_err(const std::string& words) {
+    if (words.rfind(proto::kKvPoolFull, 0) == 0) throw GpuBusy(words, kKvPoolRetryS, std::string(proto::kKvPoolFull));
+    throw EngineError(words);
 }
 
 // ---------------------------------------------------------------------------------------------- MockEngine
