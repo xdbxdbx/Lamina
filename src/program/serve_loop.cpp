@@ -623,7 +623,8 @@ int ServeLoop::request(const std::string& line) {
     // way first, but a lane's this request may continue; a prompt the pool cannot back is refused, nothing changed
     // but what gave way, and the engine goes on
     {
-        for (int k = 0; k < n_lanes(); ++k) lane_kept[(size_t) k] = lane_match(k, rq.ids) > 0;
+        // (only a lane whose conversation this session can take: another's is read again, and gives way like any)
+        for (int k = 0; k < n_lanes(); ++k) lane_kept[(size_t) k] = hands_back() && lane_match(k, rq.ids) > 0;
         std::string why;
         const KvGrow::Grow room = kvg.fit(rq.n, pcache->live_cells(), why);
         std::fill(lane_kept.begin(), lane_kept.end(), false);
@@ -656,7 +657,7 @@ int ServeLoop::request(const std::string& line) {
     rq.reuse = pcache->begin(rq.ids, req_imgs);
     // a lane's conversation (a slot handed back, or its next turn) where it holds more of the prompt than the cache
     // gave: its state into this session.  With the draft layer, only from lanes that draft (its cells too).
-    if (n_lanes() > 1 && req_imgs.empty() && (!use_mtp || eng.lanes[0]->mtp != nullptr)) {
+    if (hands_back()) {
         int from = -1;
         int64_t best = rq.reuse;
         for (int k = 0; k < n_lanes(); ++k)
@@ -1340,10 +1341,8 @@ void ServeLoop::pool_full(int64_t n) {
 }
 
 int ServeLoop::lane_back(Request& rq) {
-    // (lanes with an elastic K/V that can grow, text, the cache on, and drafters wherever this session drafts)
-    if (!kvg.on || n_lanes() < 2 || !req_imgs.empty() || !pcache->enabled() ||
-        (use_mtp && eng.lanes[0]->mtp == nullptr))
-        return 0;
+    // (an elastic K/V that can grow, the cache on, a lane's conversation this session can take)
+    if (!kvg.on || !pcache->enabled() || !hands_back()) return 0;
     int from = -1;
     int64_t best = 0;
     for (int k = 0; k < n_lanes(); ++k)

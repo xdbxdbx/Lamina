@@ -182,6 +182,9 @@ private:
     bool move_in(int from, int to);
     /// move_in's copy of the state that is not cells.  false: a copy failed
     bool move_state(int from, int to);
+    /// Whether this request may continue a lane's conversation in this session: lanes, a text request, and drafters
+    /// in the lanes wherever this session drafts (their K/V comes along)
+    bool hands_back() const { return n_lanes() > 1 && req_imgs.empty() && (!use_mtp || eng.lanes[0]->mtp != nullptr); }
     /// Before a request's room: an idle lane's conversation it continues comes back into this session with its K/V
     /// where the pool cannot hold it twice (Strata's), the cache told this session holds it.  0, or the run's exit code
     /// (said)
