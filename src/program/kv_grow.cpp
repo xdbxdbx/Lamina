@@ -5,6 +5,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/program/kv_pool.hpp"
 
 #include <cuda_runtime.h>
 
@@ -14,18 +15,20 @@
 
 namespace lamina::program {
 
-bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_context, int vram_reserve_mib,
-                  bool fit_auto) {
+bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t max_context, int vram_reserve_mib,
+                  bool fit_auto, int64_t pool_tokens) {
     home_ = home;
     max_context_ = max_context;
     lamina::core::ExpertCache& xcache = *home.cache;
+    // chunks the K/V can still take: the cache's slots it may have, the VRAM free past the reserve
+    int64_t room_chunks = 0;
     if (const char* v = std::getenv("LAMINA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) step = std::atoll(v);
-    // tests: the cache keeps this many slots (at or above the bound: the K/V grows into new VRAM only)
+    // tests: the cache keeps this many slots (at or above `bound_slot`: the K/V grows into new VRAM only)
     if (const char* v = std::getenv("LAMINA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0)
-        floor = std::min<int64_t>(std::atoll(v), bound);
+        floor = std::min<int64_t>(std::atoll(v), bound_slot);
     floor = std::max<int64_t>(floor, pins);   // the pinned slots stay with their experts
     on = lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && home.d_res != nullptr &&
-         !home.res->empty() && home.src != nullptr && bound >= floor;
+         !home.res->empty() && home.src != nullptr && bound_slot >= floor;
     if (on) {
         // The whole context's K/V must fit: in the cache's slots between its floor (the pinned ones, if any) and the
         // loan's, then in new VRAM once the cache is at its floor, as far as the VRAM free past --vram-reserve-mib
@@ -35,12 +38,15 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         // that fits, in whole K/V steps (a smaller card's).
         const uint64_t G = lamina::core::vmm_granularity();
         const int64_t c0 = (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
-        const int64_t c1 = (int64_t) (xcache.slot_offset(bound) / G);
+        const int64_t c1 = (int64_t) (xcache.slot_offset(bound_slot) / G);
         size_t free_b = 0, total_b = 0;
         lamina::core::device_mem_info(&free_b, &total_b);
         const int64_t spare = std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0);
-        const int64_t room = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
-        auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64); };
+        room_chunks = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
+        const int64_t room = room_chunks;
+        // (the engine's session's: a lane's states are at their least, and a conversation moves into a lane with its
+        // chunks)
+        auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64, -1); };
         if (need(max_context) > room) {
             int64_t fit = 0;   // the longest context, in whole K/V steps, whose K/V fits
             for (int64_t l = 1, h = max_context / step; l <= h;) {
@@ -75,14 +81,30 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
         }
     }
     if (on) {
-        top = lo = bound;
-        cells = lamina::core::qsa_kv_elastic_cells();
-        std::fprintf(
-            stderr,
-            "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert cache "
-            "(%lld slots) gives the K/V room below slot %lld as the context grows\n",
-            (long long) cells, (long long) max_context, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
-            (double) lamina::core::qsa_kv_elastic_full_bytes() / kGiB, (long long) xcache.slots(), (long long) bound);
+        top = lo = bound_slot;
+        cells = lamina::core::qsa_kv_elastic_cells(-1);
+        // the pool: what every K/V pool holds now and the room; --kv-pool-tokens lowers it, never below one context
+        bound = held() + room_chunks;
+        if (pool_tokens > 0) {
+            if (const std::string no = kv_pool_tokens_refusal(pool_tokens, max_context); !no.empty()) {
+                std::fprintf(stderr, "lamina serve: %s\n", no.c_str());
+                return false;
+            }
+            const int64_t others = lamina::core::qsa_kv_elastic_chunks(0) - lamina::core::qsa_kv_elastic_chunks(0, -1);
+            bound = kv_pool_bound(bound, lamina::core::qsa_kv_elastic_chunks(pool_tokens + 64, -1) + others);
+        }
+        if (lamina::core::qsa_kv_elastic_chunks(0) > lamina::core::qsa_kv_elastic_chunks(0, -1) || pool_tokens > 0)
+            std::fprintf(
+                stderr, "lamina serve: the K/V pool: %.2f GiB for the session and its lanes together (%lld chunks%s)\n",
+                (double) bound * (double) lamina::core::vmm_granularity() / kGiB, (long long) bound,
+                pool_tokens > 0 ? ", --kv-pool-tokens" : "");
+        std::fprintf(stderr,
+                     "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert cache "
+                     "(%lld slots) gives the K/V room below slot %lld as the context grows\n",
+                     (long long) cells, (long long) max_context,
+                     (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
+                     (double) lamina::core::qsa_kv_elastic_full_bytes() / kGiB, (long long) xcache.slots(),
+                     (long long) bound_slot);
     } else if (lamina::core::qsa_kv_elastic()) {
         // nothing can grow it later: the whole context now, in new VRAM; without a --max-context the longest the VRAM
         // free past the reserve holds, in whole steps
@@ -111,6 +133,8 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
                 max_context_ = max_context = fit;
             }
         }
+        if (pool_tokens > 0)
+            std::fprintf(stderr, "lamina serve: --kv-pool-tokens: no effect, the K/V cannot grow here\n");
         if (!lamina::core::qsa_kv_elastic_grow(max_context + 64, [] { return (lamina::core::VmmChunk) 0; })) {
             std::fprintf(stderr, "lamina serve: elastic K/V: the cache cannot give slots up here and the whole K/V "
                                  "does not fit; start without --kv-grow\n");
@@ -124,13 +148,34 @@ bool KvGrow::init(const Home& home, int64_t bound, int64_t pins, int64_t max_con
     return true;
 }
 
-bool KvGrow::ensure(int64_t want) {
-    if (!on || want <= cells) return true;
-    const int64_t target = std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step);
-    const int64_t need = lamina::core::qsa_kv_elastic_need(target);
+int64_t KvGrow::held() const {
+    return (int64_t) (lamina::core::qsa_kv_elastic_mapped_bytes() / lamina::core::vmm_granularity());
+}
+
+int64_t KvGrow::cells_of(int owner) const { return owner == -1 ? cells : lamina::core::qsa_kv_elastic_cells(owner); }
+
+KvGrow::Grow KvGrow::grow(int owner, int64_t want, bool give_way) {
+    if (!on || want <= cells_of(owner)) return Grow::Grown;
+    int64_t target = std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step);
+    int64_t need = lamina::core::qsa_kv_elastic_need(target, owner);
     if (need == 0) {
-        cells = lamina::core::qsa_kv_elastic_cells();
-        return true;
+        if (owner == -1) cells = lamina::core::qsa_kv_elastic_cells(-1);
+        return Grow::Grown;
+    }
+    if (held() + need > bound) {
+        // the pool is full: the other holders give way (their cells past their conversations, then whole idle
+        // conversations), for the whole step, else for the cells asked for alone; nothing gives where they cannot
+        // cover it
+        if (give_way && make_room) home_.quiesce();
+        const auto room_for = [&](int64_t n) {
+            return held() + n <= bound || (give_way && make_room && make_room(owner, held() + n - bound));
+        };
+        if (!room_for(need)) {
+            target = std::min<int64_t>(max_context_ + 64, want);
+            need = lamina::core::qsa_kv_elastic_need(target, owner);
+            if (!room_for(need)) return Grow::Short;
+        }
+        if (held() + need > bound) return Grow::Short;
     }
     home_.quiesce();
     // the start's parts, as its code names them
@@ -141,7 +186,7 @@ bool KvGrow::ensure(int64_t want) {
     const int64_t n_expert = home_.n_expert;
     lamina::core::VmmRange& r = *xcache.vmm_range();
     const uint64_t G = lamina::core::vmm_granularity();
-    std::vector<int32_t> owner;   // slot -> residency index
+    std::vector<int32_t> slot_owner;   // slot -> residency index
     // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache: they hold
     // experts of middling heat.  So an expert there that is hotter than the coldest one in the loan region moves into
     // that one's slot (a device copy), and the coldest is given up instead - the cache then holds what a smaller cache
@@ -162,10 +207,10 @@ bool KvGrow::ensure(int64_t want) {
         return k;
     };
     while ((int64_t) spare_.size() + freeable() < need && lo > floor) {
-        if (owner.empty()) {
-            owner.assign((size_t) xcache.slots(), -1);
+        if (slot_owner.empty()) {
+            slot_owner.assign((size_t) xcache.slots(), -1);
             for (size_t i = 0; i < host_res.size(); ++i)
-                if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                if (host_res[i] >= 0 && host_res[i] < xcache.slots()) slot_owner[(size_t) host_res[i]] = (int32_t) i;
             rank.assign(host_res.size(), (int32_t) profile.size());
             for (size_t k = 0; k < profile.size(); ++k)
                 rank[(size_t) profile[k].first * (size_t) n_expert + (size_t) profile[k].second] = (int32_t) k;
@@ -175,7 +220,7 @@ bool KvGrow::ensure(int64_t want) {
         }
         --lo;
         ++gave;
-        if (const int32_t oi = owner[(size_t) lo]; oi >= 0) {
+        if (const int32_t oi = slot_owner[(size_t) lo]; oi >= 0) {
             const int64_t layer = oi / n_expert;
             int32_t vi = -1;
             if (!cold.empty() && cold.back().first < heat(oi)) {
@@ -201,7 +246,7 @@ bool KvGrow::ensure(int64_t want) {
     if (gave > 0 && cudaDeviceSynchronize() != cudaSuccess) {
         std::fprintf(stderr, "lamina serve: moving experts for the K/V failed: %s\n",
                      cudaGetErrorString(cudaGetLastError()));
-        return false;
+        return Grow::Fault;
     }
     home_.tier->drop_free_slots(lo, top);   // no adaptive move may target a slot given up
     {
@@ -209,25 +254,42 @@ bool KvGrow::ensure(int64_t want) {
         const int64_t c1 = (int64_t) (xcache.slot_offset(top) / G);
         spare_.unmap_from(r, c0, c1);
     }
-    if (gave > 0 && res_put(home_.d_res, host_res) != cudaSuccess) return false;
+    if (gave > 0 && res_put(home_.d_res, host_res) != cudaSuccess) return Grow::Fault;
     int64_t fresh = 0;
-    const bool ok = lamina::core::qsa_kv_elastic_grow(target, [&]() -> lamina::core::VmmChunk {
-        if (spare_.empty()) {
-            ++fresh;
-            return 0;
-        }   // the cache is at its floor: new memory
-        return spare_.take();
-    });
-    cells = lamina::core::qsa_kv_elastic_cells();
+    const bool ok = lamina::core::qsa_kv_elastic_grow(
+        target,
+        [&]() -> lamina::core::VmmChunk {
+            if (spare_.empty()) {
+                ++fresh;
+                return 0;
+            }   // the cache is at its floor: new memory
+            return spare_.take();
+        },
+        owner);
+    cells = lamina::core::qsa_kv_elastic_cells(-1);
+    char whose[32] = "";
+    if (owner >= 0) std::snprintf(whose, sizeof whose, "lane %d's ", owner);
     std::fprintf(stderr,
-                 "lamina serve: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, %lld "
+                 "lamina serve: %sK/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, %lld "
                  "hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                 (long long) cells, (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB, (long long) gave,
-                 (long long) moved, (long long) (lo + (xcache.slots() - top)), (long long) xcache.slots(),
-                 fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
+                 whose, (long long) cells_of(owner), (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
+                 (long long) gave, (long long) moved, (long long) (lo + (xcache.slots() - top)),
+                 (long long) xcache.slots(), fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
     if (!ok)
         std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) target,
                      cudaGetErrorString(cudaGetLastError()));
+    return ok ? Grow::Grown : Grow::Short;
+}
+
+void KvGrow::shrink(int owner, int64_t want) {
+    if (!on) return;
+    lamina::core::qsa_kv_elastic_shrink(want, [&](lamina::core::VmmChunk h) { spare_.give(h); }, owner);
+    cells = lamina::core::qsa_kv_elastic_cells(-1);
+}
+
+bool KvGrow::swap(int a, int b) {
+    const bool ok = lamina::core::qsa_kv_elastic_swap(a, b);
+    cells = lamina::core::qsa_kv_elastic_cells(-1);
     return ok;
 }
 
@@ -236,8 +298,7 @@ bool KvGrow::trim(int64_t want) {
     const int64_t target = std::max<int64_t>(step, (want + step - 1) / step * step);
     if (cells < target + 2 * step || lo >= top) return true;
     home_.quiesce();
-    lamina::core::qsa_kv_elastic_shrink(target, [&](lamina::core::VmmChunk h) { spare_.give(h); });
-    cells = lamina::core::qsa_kv_elastic_cells();
+    shrink(-1, target);
     // the start's parts, as its code names them
     lamina::core::ExpertCache& xcache = *home_.cache;
     std::vector<int32_t>& host_res = *home_.res;
@@ -298,19 +359,24 @@ bool KvGrow::trim(int64_t want) {
     return true;
 }
 
-const char* KvGrow::fit(int64_t n, int64_t live) {
-    if (!on) return nullptr;
+KvGrow::Grow KvGrow::fit(int64_t n, int64_t live, std::string& why) {
+    if (!on) return Grow::Grown;
     if (n + 256 > cells) {
         short_ = 0;
-        if (!ensure(n + 256)) return "the K/V cannot grow to this prompt: no VRAM is left";
-    } else if (cells >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
+        const Grow g = grow(-1, n + 256);
+        if (g == Grow::Fault) why = "the K/V cannot grow to this prompt: moving the experts for it failed";
+        return g;
+    }
+    if (cells >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
         // never below the live sequence: the prompt cache may stash all of its cells next
-        if (++short_ >= 2 && !trim(std::max<int64_t>(n, live) + 256))
-            return "the K/V could not give its VRAM back to the expert cache";
+        if (++short_ >= 2 && !trim(std::max<int64_t>(n, live) + 256)) {
+            why = "the K/V could not give its VRAM back to the expert cache";
+            return Grow::Fault;
+        }
     } else {
         short_ = 0;
     }
-    return nullptr;
+    return Grow::Grown;
 }
 
 }   // namespace lamina::program

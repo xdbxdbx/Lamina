@@ -859,7 +859,8 @@ int FlashEngine::load_drafter() {
 
 // --batch: the lanes, each a session carved as `ss` (its own GDN, QSA, indexer and PLE state) and with --batch-mtp a
 // drafter of its own over the draft layer's weights; each made for its lane (the elastic K/V's owner) at the least
-// first mapping, the cells growing with the others'.  A count the engine cannot run is said and run as far as it can.
+// first mapping, its cells growing with its own conversation inside the K/V pool (KvGrow).  A count the engine cannot
+// run is said and run as far as it can.
 int FlashEngine::make_lanes() {
     int n = o.batch;
     if (n <= 1) return 0;
@@ -1854,7 +1855,7 @@ int FlashEngine::make_tiers() {
             const uint64_t G = lamina::core::vmm_granularity();
             const int64_t room =
                 (int64_t) (xcache.slot_offset(worst.first) / G) - (int64_t) ((xcache.slot_offset(floor) + G - 1) / G);
-            return lamina::core::qsa_kv_elastic_need(std::min<int64_t>(rv.max_context, 131072) + 64) <= room;
+            return lamina::core::qsa_kv_elastic_need(std::min<int64_t>(rv.max_context, 131072) + 64, -1) <= room;
         };
         if (lent && o.max_context_fit && lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr) {
             while (chunk > 4096 && !kv_holds(chunk)) chunk /= 2;
@@ -1897,7 +1898,7 @@ int FlashEngine::make_tiers() {
         if (lamina::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && stay1 > 0) {
             if (borrow) stay1 = std::min(stay1, below_loan(xcache, 0, worst_loan(off)));
             const uint64_t G = lamina::core::vmm_granularity();
-            const uint64_t kv = (uint64_t) lamina::core::qsa_kv_elastic_need(rv.max_context + 64) * G + G;
+            const uint64_t kv = (uint64_t) lamina::core::qsa_kv_elastic_need(rv.max_context + 64, -1) * G + G;
             const uint64_t top = xcache.slot_offset(stay1);
             while (stay1 > (int64_t) pin1.size() && top - xcache.slot_offset(stay1) < kv) --stay1;
         }

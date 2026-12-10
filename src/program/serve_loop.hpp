@@ -49,6 +49,11 @@ namespace lamina::program {
 /// its `BDONE <slot> <produced> <finish> <ms>`; `BSTOP <slot>` ends it at its next window.  The lanes decode between a
 /// prompt's chunks and between a GEN's windows; a lane is an engine session, the server's slot its name for it.
 ///
+/// THE K/V POOL (the elastic K/V with lanes): each session's K/V grows with its own conversation, all of them inside
+/// one bound (KvGrow).  Where it is full, idle conversations give way first (kv_pool.hpp); a prompt it still cannot
+/// back is refused, `ERR kv_pool_full: ...` and nothing else; a window it cannot back ends that request alone, with the
+/// finish `pool` (DONE's, or the lane's BDONE), its K/V back to the others.
+///
 /// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
 /// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
 /// were.  A request's state is a Request its steps share.
@@ -94,6 +99,7 @@ private:
         // going
         bool admit = false, go = false;
         int slot = -1, lane = -1;
+        bool pool_dry = false;   // the K/V pool could not back its next window: it ends with the finish "pool"
         lamina::kernels::SamplerParams sp{};
     };
     /// A lane (--batch): the session it decodes in is the engine's (FlashEngine::Lane); this is its request's state
@@ -110,6 +116,7 @@ private:
         float min_p = 0;
         std::vector<int32_t> consumed;   // what its state has read (the penalties' history)
         std::vector<int64_t> held;       // the tokens whose cells its session holds (cell i: held[i])
+        bool imgs = false;               // ... and pictures among them (a conversation the cache does not take)
         unsigned long long used = 0;     // when it last decoded (the LRU pick)
         Clock::time_point t0{};
     };
@@ -159,15 +166,34 @@ private:
     void lane_stop(int slot);
     /// A lane's end: BDONE, the lane free (its session keeps the conversation for a later request)
     void lane_end(int lane, const char* finish);
-    /// Room for `cells` cells of every lane's K/V (the elastic K/V); false: none left
-    bool lane_room(int64_t cells);
+    // ---- the K/V pool (KvGrow's bound): who holds it, who gives way
+    /// KvGrow's make_room: `need` chunks given by the holders other than `self` that may give (kv_pool.hpp's rule);
+    /// false, nothing given: they cannot cover it
+    bool give_way(int self, int64_t need);
+    /// An idle lane's conversation gives way: parked through this session where it is free (between requests, or a
+    /// request's admission before its prompt cache's start), else dropped; the lane left at its least.  false: its
+    /// chunks could not be traded (said)
+    bool lane_gives_way(int lane);
+    /// A lane's conversation whose chunks the session `from` traded into session `to` (qsa_kv_elastic_swap): the
+    /// state that is not cells copied after them (session_copy_state, the drafters' indexer).  false: a copy failed
+    bool move_state(int from, int to);
+    /// `ERR kv_pool_full: ...` for a prompt of `n` tokens the pool cannot back
+    void pool_full(int64_t n);
+    /// What this session is doing, for the pool: a request's reading or decoding (it gives nothing, nor parks a
+    /// lane's conversation), a request's admission (it parks one, its own conversation first), between requests (it
+    /// gives way too)
+    enum class Session { Busy, Admitting, Idle };
+    Session ss_now = Session::Idle;
+    unsigned long long ss_used = 0;   // when its last request ended (the pool's LRU, beside the lanes')
+    std::vector<bool> lane_kept;      // a request's admission: the lanes it may continue from (they do not give way)
     /// A lane's held tokens that start `ids` (fewer than its count), else 0
     int64_t lane_match(int lane, const std::vector<int64_t>& ids) const;
     /// The lane a request's conversation continues from, copied into this session (begin()'s `reuse` raised to
     /// what it holds); false: a copy failed (said)
     bool take_lane(int lane, Request& rq);
-    /// After a BGEN's first window: this session's state into its lane, which decodes from there
-    bool give_lane(Request& rq);
+    /// After a BGEN's first window: this session's state into its lane, which decodes from there: 1; 0, the request
+    /// ends there (said; the pool too full: its finish "pool"); -1, the engine stops (said: its K/V may be lost)
+    int give_lane(Request& rq);
     /// Whether the prompt path holds its loans, or the image encoder one: the lanes' windows then leave the adaptive
     /// tiers alone (no move may land in a lent slot)
     bool loans_out() const { return prompt_loan || enc_loan.cache != nullptr; }

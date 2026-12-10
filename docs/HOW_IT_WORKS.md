@@ -229,8 +229,13 @@ lane's token and, with `--batch-mtp`, its drafts from a draft layer of its own (
 runs once for all of them; each lane's recurrent state, K/V and attention are its own. A request's prompt is read in
 the engine's own session, with the prompt cache, while the lanes decode between its chunks; after its first token
 its state moves into a free lane. A lane keeps its conversation after its request, and the request that continues it
-takes it back from there. Every lane's K/V grows with the others', so the context holds N + 1 copies of it. When the
-engine stops, the server starts it again.
+takes it back from there. Each session's K/V grows with its own conversation, all of them inside one pool: by default
+what one stream can reach (`--kv-pool-tokens` sets less), so any lane can reach the whole context and the lanes never
+take more of the expert cache than one stream would. A prompt moves into its lane with its K/V's memory, not a copy,
+where the pool cannot hold it twice. When the pool is full, idle conversations give way first (their cells past what
+they hold, then the one used longest ago, parked in RAM where the cache takes it); a new request the pool still cannot
+back is refused (503, `kv_pool_full`) and nothing else changes; a lane it cannot back ends alone, as `"length"`
+(`"truncated": true`), its K/V back to the others. When the engine stops, the server starts it again.
 
 ## Exactness
 

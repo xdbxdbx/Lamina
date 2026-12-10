@@ -231,6 +231,10 @@ struct Options {
     /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
     int batch = 0;
     bool batch_mtp = false;
+    /// --kv-pool-tokens N: with lanes, the elastic K/V's pool (the K/V every session holds together) below its
+    /// default, the room one stream reaches, at one session's cells for N tokens beside the other lanes' least; at
+    /// least one whole --max-context (KvGrow::init).  0: the default.
+    int64_t kv_pool_tokens = 0;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state
     /// each conversation keeps in host memory (0 = every request starts from an empty sequence; a request continues
     /// from the longest prefix the session, one of the live conversation's checkpoints or a parked conversation
