@@ -1074,9 +1074,8 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
         const QsaState& st = lane(r).qsa_states[qi];
         const LaneTable lt(ver, r.lane);
         native_qsa_indexer_append_multi(idx_raw + (size_t) r.row0 * ID, ver.step_ + r.row0 * kStepCount + kStepPos,
-                                        (int) kStepCount, r.n, 0, (const float*) wikn->data, EPS,
-                                        qsa_indexer_buffers(st), s, st.max_cells, rope_scaling(), ver.side_,
-                                        ver.lane_tail(r.lane, qi));
+                                        (int) kStepCount, r.n, (const float*) wikn->data, EPS, qsa_indexer_buffers(st),
+                                        s, st.max_cells, rope_scaling(), ver.side_, ver.lane_tail(r.lane, qi));
     }
     norm_rope(ver.qidx_, IQ * ID, (int) ID, ver.qidx_, IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
     for (const LaneRows& r : *lanes_) {
@@ -1832,7 +1831,7 @@ bool Verifier::WindowRun::sample_lanes() {
         if (hl > 0 && v.lane_hist_d_ != nullptr) {
             const size_t at = (size_t) r.row0 * (size_t) v.lane_hist_stride_;
             hist = v.lane_hist_d_ + at;
-            copy_i32_from_mapped(hist, v.lane_hist_rows_ + at, (int64_t) r.n * hl, v.cs_);
+            copy_from_mapped(hist, v.lane_hist_rows_ + at, (int64_t) r.n * hl, v.cs_);
         }
         sample_tokens(logits + (size_t) r.row0 * (size_t) v.n_vocab_, r.n, (int) v.n_vocab_, hist, hist ? hl : 0, sp,
                       v.io_.out.d + r.row0, v.cs_);
@@ -2086,7 +2085,7 @@ bool Verifier::capture_lane_commit(const std::vector<LaneRows>& groups, GraphExe
     const WindowDims& d = d_;
     const int64_t words = 2 + d.MT;
     const auto record = [&] {
-        copy_i32_from_mapped(lane_commit_, lane_commit_io_.d, (int64_t) lane_ss_.size() * words, cs_);
+        copy_from_mapped(lane_commit_, lane_commit_io_.d, (int64_t) lane_ss_.size() * words, cs_);
         for (const LaneRows& r : groups) {
             SessionState& ls = *lane_ss_[(size_t) r.lane];
             const int32_t* cw = lane_commit_ + (size_t) r.lane * (size_t) words;
@@ -2106,7 +2105,7 @@ bool Verifier::capture_lane_commit(const std::vector<LaneRows>& groups, GraphExe
                     const LaneTable lt(*this, r.lane);
                     copy_from_mapped(st.idx_tail, lane_tail(r.lane, qsa_index), d.TS, cs_);
                     native_qsa_indexer_append_multi(
-                        idx_raw_L_ + ((size_t) qsa_index * (size_t) d.MT + o) * (size_t) d.ID, cw + 2, 1, r.n, 0,
+                        idx_raw_L_ + ((size_t) qsa_index * (size_t) d.MT + o) * (size_t) d.ID, cw + 2, 1, r.n,
                         (const float*) layers_[(size_t) l].idx_k_norm->data, EPS, qsa_indexer_buffers(st), d.s,
                         st.max_cells, rope_scaling(), cs_);
                     ++qsa_index;
