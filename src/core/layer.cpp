@@ -75,8 +75,10 @@ void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
 // its K/V arrays and the indexer's pooled keys.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
+int g_kv_elastic_owner = -1;   // (qsa_set_kv_elastic_owner) the session the next states are made for
 struct ElasticPool {
     VmmRange range;
+    int owner = -1;   // the session it was made for: -1 the engine's own, else a lane
     // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' spare
     // rows: the row after the last block)
     std::vector<uint64_t> off, per_page, extra;
@@ -212,6 +214,7 @@ bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
         return false;
     }
     auto pool = std::make_unique<ElasticPool>();
+    pool->owner = g_kv_elastic_owner;
     pool->n_pages = pages;
     pool->page_size = s.page_size;
     for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
@@ -251,6 +254,8 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
+void qsa_set_kv_elastic_owner(int session) { g_kv_elastic_owner = session; }
+int64_t qsa_kv_elastic_init() { return g_kv_elastic_init; }
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
     for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_pages_mapped(*p) * p->page_size);
@@ -374,6 +379,36 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.idx_tail == nullptr) return;   // (a prompt state without the indexer)
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+}
+
+bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
+                          void* stream) {
+    // [page][kv_head][page_size] rows with identity page tables: the whole pages that hold the cells, one range of each
+    // array; the indexer's tail and spare key whole, its pooled rows of those pages and the two past them
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (dst.kv != src.kv || dst.max_cells != src.max_cells || cells < 0 || cells > src.max_cells) return false;
+    const int64_t pages = std::min<int64_t>(kv_pages(std::max<int64_t>(cells, 1), s), src.n_pages);
+    const std::vector<KvArray> a = qsa_kv_arrays(src, g), b = qsa_kv_arrays(dst, g);
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (cudaMemcpyAsync(b[i].data, a[i].data,
+                            (size_t) ((uint64_t) pages * s.n_head_kv * s.page_size * a[i].row_bytes),
+                            cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+            return false;
+    const uint64_t key = (uint64_t) s.idx_dim * sizeof(float);
+    if (src.idx_tail != nullptr && dst.idx_tail != nullptr &&
+        (cudaMemcpyAsync(dst.idx_tail, src.idx_tail, (size_t) ((s.idx_block - 1) * key), cudaMemcpyDeviceToDevice,
+                         cs) != cudaSuccess ||
+         cudaMemcpyAsync(dst.idx_dead, src.idx_dead, (size_t) key, cudaMemcpyDeviceToDevice, cs) != cudaSuccess))
+        return false;
+    if (src.idx_pooled != nullptr && dst.idx_pooled != nullptr) {
+        const int64_t rows = std::min<int64_t>(pages * s.page_size / s.idx_block + 2, src.max_cells / s.idx_block + 2);
+        if (cudaMemcpyAsync(dst.idx_pooled, src.idx_pooled, (size_t) ((uint64_t) rows * key), cudaMemcpyDeviceToDevice,
+                            cs) != cudaSuccess)
+            return false;
+    }
+    return true;
 }
 
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream) {

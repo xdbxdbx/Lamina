@@ -588,7 +588,10 @@ bool Verifier::upload_tables(std::string& err) {
 // (capture): its methods are the window's steps, record() calls them in order.
 class Verifier::WindowRecorder : WindowDims {   // the window's widths as its own (init's)
 public:
-    WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error);
+    /// `lanes`: a lane window's groups (run_lanes), whose sequence state each lane's session holds; null: the
+    /// verifier's own session's window
+    WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error,
+                   const std::vector<LaneRows>* lanes = nullptr);
     /// The window's calls in their order; false, with `err` set, at the first that fails.
     bool record();
 
@@ -629,6 +632,10 @@ private:
     bool gdn(const FlashLayer& L, int grp, float* xm);
     bool qsa(const FlashLayer& L, int grp, float* xm);
     bool router(const FlashLayer& L, int grp, float* xm);
+    // a lane window's (lanes_): the stateful steps per lane, over its rows
+    bool ple_block_lanes(bool pending);
+    bool gdn_lanes(const FlashLayer& L, float* xm);
+    bool qsa_lanes(const FlashLayer& L, float* xm);
     bool ring_branches(int64_t l, int grp);
     bool post(int64_t l, int grp);   // its experts and the combine
     void head();
@@ -650,13 +657,16 @@ private:
     const bool beside;   // the shared expert on a branch of its own (a window of one token group: shared())
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx, qsa_idx;
+    const std::vector<LaneRows>* lanes_;
+    SessionState& lane(const LaneRows& r) const { return *ver.lane_ss_[(size_t) r.lane]; }
 };
 
-Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error)
+Verifier::WindowRecorder::WindowRecorder(Verifier& owner, int window, cudaStream_t stream, std::string& error,
+                                         const std::vector<LaneRows>* lanes)
     : WindowDims(owner.d_), ver(owner), g(*owner.g_), ss(*owner.ss_), T(window), cs(stream), err(error),
       hc_shape{g.n_embd, g.hc}, ple_on(ss.ple.ready()), tg(owner.token_groups(window)), G(tg.n),
       ple_beside(ple_on && ss.ple.w.key_bf16 != nullptr), beside(G == 1), gdn_idx((size_t) g.n_layers, -1),
-      qsa_idx((size_t) g.n_layers, -1) {
+      qsa_idx((size_t) g.n_layers, -1), lanes_(lanes) {
     int64_t qi = 0, gi = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
@@ -755,13 +765,17 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it applied it)
     bool pending = l > 0 && cvec(l - 1) == nullptr;
     if (l == g.ple_layer && ple_on) {
-        if (!ple_block(grp, pending)) return false;
+        if (!(lanes_ != nullptr ? ple_block_lanes(pending) : ple_block(grp, pending))) return false;
         pending = false;
     }
     hc_read(grp, L.hc[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
-    if (!(L.qsa ? qsa(L, grp, xm) : gdn(L, grp, xm))) return false;
+    if (lanes_ != nullptr) {
+        if (!(L.qsa ? qsa_lanes(L, xm) : gdn_lanes(L, xm))) return false;
+    } else if (!(L.qsa ? qsa(L, grp, xm) : gdn(L, grp, xm))) {
+        return false;
+    }
     stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
     const WeightRef* wn1 = predicts(l) ? ver.layers_[(size_t) l + 1].hc[1].norm : nullptr;
@@ -949,6 +963,128 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
                           ver.qfull_ + tb * NH * 2 * HD);
     if (reads_q8(wo)) quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
     proj(wo, ver.attn32_ + tb * NH * HD, ver.bo_ + tb * N, NH * HD, N, n, cs);
+    return true;
+}
+
+// ---- a lane window's stateful steps: what is per row runs over every row, as above; the sequence state each lane's
+// own, over its rows alone, from row0 on (a window of n tokens' arithmetic: t_begin 0 at the lane's first row)
+
+bool Verifier::WindowRecorder::ple_block_lanes(bool pending) {
+    if (ple_beside) {
+        if (!wait(ver.plejoin_)) return false;
+    } else {
+        wait_flag_ge(ver.io_.pleflag.d, 1, cs);
+        copy_from_mapped(ver.ple_, ver.io_.ple.d, (int64_t) T * N, cs);
+    }
+    if (pending) gr_write(Rt(0), ver.bo_, ver.inj2_, hc_shape, Rt(0), cs, T);
+    const PleWeights& pw = ss.ple.w;
+    const int64_t D = HC * N;
+    if (!ple_beside) {
+        quant(ver.ple_, N, T);
+        mm(pw.key_native_type, pw.key_native_data, ver.ple_key_, N, D, T, cs);
+        bf16_gemv_fp32_mmvf_multi(ver.ple_, pw.value_bf16, ver.ple_val_, N, N, T, cs);
+    }
+    for (const LaneRows& r : *lanes_) {
+        const size_t o = (size_t) r.row0;
+        float* norm = ver.ple_norm_ + o * (size_t) D;
+        const NativePleTokensBuffers pb{ver.ple_nkey_ + o * (size_t) D,  norm, ver.ple_gate_ + o * (size_t) HC,
+                                        ver.ple_gated_ + o * (size_t) D, norm, Rt(r.row0)};
+        native_ple_postops_tokens(ver.ple_key_ + o * (size_t) D, Rt(r.row0), ver.ple_val_ + o * (size_t) N,
+                                  lane(r).ple.hist, pw, pb, r.n, cs, ver.hist_snap_ + o * (size_t) HS, SH);
+    }
+    return true;
+}
+
+bool Verifier::WindowRecorder::gdn_lanes(const FlashLayer& L, float* xm) {
+    const WeightRef *wqkv = L.qkv, *wg = L.gate, *wout = L.ssm_out, *wa = L.alpha, *wb = L.beta, *wc = L.conv,
+                    *wnm = L.ssm_norm, *wdt = L.dt, *wsa = L.ssm_a;
+    const int64_t gi = gdn_idx[(size_t) L.layer];
+    float* qkv = ver.qkv_L_ + (size_t) gi * MT * C;
+    float* hb = ver.h_L_ + (size_t) gi * MT * C;
+    float* gate = ver.gate_L_ + (size_t) gi * MT * HV;
+    float* beta = ver.beta_L_ + (size_t) gi * MT * HV;
+    if (!fork(ver.side_, ver.bfork_)) return false;
+    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                 (const float*) wsa->data, gate, beta, (int) N, (int) HV, T, ver.side_);
+    if (!mark(ver.side_, ver.bjoin_)) return false;
+    if (reads_q8(wqkv) || reads_q8(wg)) quant(xm, N, T);
+    if (!fork(ver.shs_, ver.pfork_)) return false;
+    proj(wqkv, xm, qkv, N, C, T, cs);
+    proj(wg, xm, ver.z_, N, ZV, T, ver.shs_);
+    if (!mark(ver.shs_, ver.pjoin_)) return false;
+    // each lane's conv over its rows from its own history (not written: the commit keeps its rows)
+    for (const LaneRows& r : *lanes_) {
+        const GdnLayerState st = gdn_layer_state(lane(r), g, gi);
+        gdn_conv_l2_multi(st.conv, qkv + (size_t) r.row0 * C, (const float*) wc->data, hb + (size_t) r.row0 * C,
+                          (int) C, (int) (2 * HK), EPS, r.n, cs);
+    }
+    if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+    // each lane's recurrence from its untouched state; the out projection's q8_1 rows for all of them after
+    for (const LaneRows& r : *lanes_) {
+        const GdnLayerState st = gdn_layer_state(lane(r), g, gi);
+        const size_t o = (size_t) r.row0;
+        gdn_step_norm_multi(st.state, hb + o * C, (int) C, gate + o * HV, beta + o * HV, ver.z_ + o * ZV,
+                            (const float*) wnm->data, EPS, ver.y_ + o * ZV, (int) HK, (int) HV, r.n, nullptr, cs);
+    }
+    if (reads_q8(wout)) quant(ver.y_, ZV, T);
+    proj(wout, ver.y_, ver.bo_, ZV, N, T, cs);
+    return true;
+}
+
+bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
+    const int64_t qi = qsa_idx[(size_t) L.layer];
+    const WeightRef *wik = L.idx_k, *wq = L.q, *wk = L.k, *wv = L.v, *wo = L.attn_out, *wiq = L.idx_q, *wqn = L.q_norm,
+                    *wkn = L.k_norm, *wiqn = L.idx_q_norm, *wikn = L.idx_k_norm;
+    auto norm_rope = [&](const float* in, int stride, float* out, const WeightRef* norm, int heads, int cols,
+                         cudaStream_t ns) {
+        native_qsa_norm_rope_tokens(in, stride, (const float*) norm->data, out, cols, T * heads, EPS, (int) s.n_rot,
+                                    rope_scaling(), ver.pos_, heads, (int) NH, ns);
+    };
+    if (!fork(ver.side_, ver.bfork_)) return false;
+    float* idx_raw = ver.idx_raw_L_ + (size_t) qi * MT * ID;
+    bf16_gemv_fp32_mmvf_multi(xm, (const uint16_t*) wik->data, idx_raw, N, ID, T, ver.side_,
+                              (const uint16_t*) wiq->data, ver.qidx_, IQ * ID);
+    if (!mark(ver.side_, ver.iproj_)) return false;
+    for (const LaneRows& r : *lanes_) {
+        const QsaState& st = lane(r).qsa_states[qi];
+        native_qsa_indexer_append_multi(idx_raw + (size_t) r.row0 * ID, ver.step_ + r.row0 * kStepCount + kStepPos,
+                                        (int) kStepCount, r.n, 0, (const float*) wikn->data, EPS,
+                                        qsa_indexer_buffers(st), s, st.max_cells, rope_scaling(), ver.side_,
+                                        ver.lane_tail(r.lane, qi));
+    }
+    norm_rope(ver.qidx_, (int) ID, ver.qidx_, wiqn, (int) IQ, (int) ID, ver.side_);
+    for (const LaneRows& r : *lanes_) {
+        const QsaState& st = lane(r).qsa_states[qi];
+        const size_t o = (size_t) r.row0;
+        qsa_block_scores(st.idx_pooled, st.idx_dead, ver.qidx_ + o * IQ * ID, ver.step_ + o * kStepCount, r.n,
+                         ver.max_blocks_, s, ver.scores_ + o * ver.max_blocks_, ver.side_, qsa_score_grid_blocks());
+        qsa_block_topk(ver.scores_ + o * ver.max_blocks_, ver.step_ + o * kStepCount, r.n, ver.max_blocks_, ver.cap_, s,
+                       ver.sel_ + o * ver.cap_, ver.side_);
+    }
+    if (!mark(ver.side_, ver.bjoin_)) return false;
+    if (reads_q8(wk) || reads_q8(wv) || reads_q8(wq)) quant(xm, N, T);
+    if (!fork(ver.kst_, ver.pfork_) || !wait(ver.shs_, ver.pfork_) || !wait(ver.shs_, ver.iproj_)) return false;
+    proj(wk, xm, ver.kcur_, N, NKV * HD, T, ver.kst_);
+    norm_rope(ver.kcur_, (int) HD, ver.kcur_, wkn, (int) NKV, (int) HD, ver.kst_);
+    if (!mark(ver.kst_, ver.kjoin_)) return false;
+    proj(wv, xm, ver.vcur_, N, NKV * HD, T, cs);
+    proj(wq, xm, ver.qfull_, N, NH * 2 * HD, T, ver.shs_);
+    norm_rope(ver.qfull_, (int) (2 * HD), ver.qcur_, wqn, (int) NH, (int) HD, ver.shs_);
+    if (!mark(ver.shs_, ver.pjoin_) || !wait(ver.kjoin_)) return false;
+    for (const LaneRows& r : *lanes_) {
+        const size_t o = (size_t) r.row0;
+        qsa_kv_append_steps(lane(r).qsa_states[qi], g, ver.step_ + o * kStepCount, (int) kStepCount,
+                            ver.kcur_ + o * NKV * HD, ver.vcur_ + o * NKV * HD, r.n, cs);
+    }
+    if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
+    for (const LaneRows& r : *lanes_) {
+        const size_t o = (size_t) r.row0;
+        qsa_decode_attn_batch(ver.qcur_ + o * NH * HD, qsa_attn_pools(lane(r).qsa_states[qi]), ver.sel_ + o * ver.cap_,
+                              ver.step_ + o * kStepCount, ver.cap_, s, ver.attn_scratch_ + o * ver.attn_scratch_floats_,
+                              ver.attn32_ + o * NH * HD, r.n, cs, ver.qfull_ + o * NH * 2 * HD);
+    }
+    if (reads_q8(wo)) quant(ver.attn32_, NH * HD, T);
+    proj(wo, ver.attn32_, ver.bo_, NH * HD, N, T, cs);
     return true;
 }
 
@@ -1259,9 +1395,18 @@ bool Verifier::capture_commit(std::string& err) {
 // its router done) the pool served, the PCIe and GPU tier shares published or left empty and the flags raised that the
 // graph waits for, the next layer's prediction handed on; the last layer's GPU tier rows waited for; the head
 // finished.  A failure once launched releases the window (release()).
+/// A lane window's host side: its groups, their first positions, its graph
+struct Verifier::LaneRun {
+    const LaneRows* groups = nullptr;
+    int G = 0;
+    const int64_t* pos0 = nullptr;
+    cudaGraphExec_t exec = nullptr;
+};
+
 class Verifier::WindowRun {
 public:
-    WindowRun(Verifier& owner, int window, int64_t first, std::string& error);
+    /// `lanes`: a lane window's (run_lanes); null: the verifier's own session's window at `first`
+    WindowRun(Verifier& owner, int window, int64_t first, std::string& error, const LaneRun* lanes = nullptr);
     /// The window of `tokens`, `out[t]` the pick after token t; false, with `err` set, when it failed.
     bool run(const int32_t* tokens, PoolMultiFn pool, void* user, int32_t* out);
 
@@ -1317,12 +1462,17 @@ private:
     bool release();
     bool tiers_in(uint32_t want) const;   // every GPU tier's rows of ring `want`
 
+    /// A lane window's sampled lanes drawn again after the graph (finish_head's, per lane)
+    bool sample_lanes();
+    bool lanes_sampled() const;
+
     Verifier& v;
     const ModelGeometry& g;
     SessionState& ss;
     const int T;
     const int64_t pos0;
     std::string& err;
+    const LaneRun* lanes_;
     const TokenGroups tg;
     const int64_t rings;   // a layer's token group each
     // the flags this thread raises for the graph's waits: the CPU's rows, the PCIe share's, its staging's two token
@@ -1332,9 +1482,9 @@ private:
     Lateness late;
 };
 
-Verifier::WindowRun::WindowRun(Verifier& owner, int window, int64_t first, std::string& error)
-    : v(owner), g(*owner.g_), ss(*owner.ss_), T(window), pos0(first), err(error), tg(owner.token_groups(window)),
-      rings(g.n_layers * tg.n), late(owner.n_tiers_, owner.ms_late2) {
+Verifier::WindowRun::WindowRun(Verifier& owner, int window, int64_t first, std::string& error, const LaneRun* lanes)
+    : v(owner), g(*owner.g_), ss(*owner.ss_), T(window), pos0(first), err(error), lanes_(lanes),
+      tg(owner.token_groups(window)), rings(g.n_layers * tg.n), late(owner.n_tiers_, owner.ms_late2) {
     int n = 0;
     for (uint32_t* f : {v.io_.flag.h, v.io_.flagA.h, v.io_.flagB.h, v.io_.flagB.h + 1, v.io_.pleflag.h}) flags[n++] = f;
     for (int grp = 0; grp < 2; ++grp)
@@ -1363,7 +1513,7 @@ bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* use
     VDBG("staging\n");
     stage(tokens);
     VDBG("staged; launching\n");
-    const cudaError_t le = cudaGraphLaunch(v.exec_[T], v.cs_);
+    const cudaError_t le = cudaGraphLaunch(lanes_ != nullptr ? lanes_->exec : v.exec_[T].get(), v.cs_);
     if (le != cudaSuccess || cudaEventRecord(v.done_, v.cs_) != cudaSuccess) {
         err = std::string("verify: launch: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -1403,12 +1553,33 @@ bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* use
 void Verifier::WindowRun::stage(const int32_t* tokens) {
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
-    for (int t = 0; t < T; ++t) {
-        v.io_.tok.h[t] = tokens[t];
-        qsa_step_fill(v.io_.step.h + t * kStepCount, pos0 + t, s);
-        for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) (pos0 + t);
+    if (lanes_ != nullptr) {   // each lane's rows at its own positions, its PLE rows after its own tokens
+        for (int k = 0; k < lanes_->G; ++k) {
+            const LaneRows& r = lanes_->groups[k];
+            SessionState& ls = *v.lane_ss_[(size_t) r.lane];
+            int32_t prev[2] = {ls.ple_prev[0], ls.ple_prev[1]};
+            for (int i = 0; i < r.n; ++i) {
+                const int t = r.row0 + i;
+                const int64_t p = lanes_->pos0[k] + i;
+                v.io_.tok.h[t] = tokens[t];
+                qsa_step_fill(v.io_.step.h + t * kStepCount, p, s);
+                for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) p;
+                if (!ss.ple.ready()) continue;
+                uint32_t rows[PLE_N_HEADS];
+                ngram_rows(&tokens[t], prev, 1, ss.ple.consts, rows);
+                if (!ss.ple.table->ahead_holds(t, rows)) ss.ple.table->ahead(t, rows);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+            }
+        }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            v.io_.tok.h[t] = tokens[t];
+            qsa_step_fill(v.io_.step.h + t * kStepCount, pos0 + t, s);
+            for (int64_t h = 0; h < g.n_head; ++h) v.io_.pos.h[t * g.n_head + h] = (int32_t) (pos0 + t);
+        }
     }
-    if (ss.ple.ready()) {   // the reads start here unless ple_ahead started them
+    if (ss.ple.ready() && lanes_ == nullptr) {   // the reads start here unless ple_ahead started them
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
             uint32_t rows[PLE_N_HEADS];
@@ -1554,8 +1725,10 @@ bool Verifier::WindowRun::drain() {
 // the head: the second GPU's part of a split head (its input handed over after the last layer), each token's pick,
 // a sampled, penalized or biased request's draw again after the graph (see set_sampling)
 bool Verifier::WindowRun::finish_head(int32_t* out) {
-    const bool sampled = v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) ||
-                                              v.hist_d_ != nullptr || v.sampling_.logit_bias != nullptr);
+    const bool sampled = lanes_ != nullptr
+                             ? lanes_sampled()
+                             : v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) ||
+                                                    v.hist_d_ != nullptr || v.sampling_.logit_bias != nullptr);
     const bool whole = v.shead_ != nullptr && (v.logits_wanted_ || sampled);
     if (v.shead_ != nullptr) {
         ++v.hand_n_;
@@ -1583,7 +1756,9 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
         }
         if (whole) join_rows(v.head_full_, v.n_vocab_, v.head_logits_, v.head_rows_, v.shead_->logits(), T, v.cs_);
     }
-    if (sampled) {
+    if (sampled && lanes_ != nullptr) {
+        if (!sample_lanes()) return false;
+    } else if (sampled) {
         SamplerParams sp = v.sampling_;
         sp.counter = (uint64_t) pos0;
         if (v.hist_d_ != nullptr) copy_i32_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
@@ -1595,8 +1770,44 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
         }
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) v.io_.out.h)[t];
-    if (v.prof_ != nullptr && tg.n == 1) v.prof_->add(T, g, v.n_tiers_);
+    if (v.prof_ != nullptr && tg.n == 1 && lanes_ == nullptr) v.prof_->add(T, g, v.n_tiers_);
     VDBG("window done\n");
+    return true;
+}
+
+bool Verifier::WindowRun::lanes_sampled() const {
+    for (int k = 0; k < lanes_->G; ++k) {
+        const int lane = lanes_->groups[k].lane;
+        const SamplerParams& sp = v.lane_sp_[(size_t) lane];
+        if ((!sp.greedy && sp.temperature > 0.0f) || v.lane_hist_len_[(size_t) lane] > 0) return true;
+    }
+    return false;
+}
+
+// each sampled lane's rows drawn again with its own sampler: row t of a lane at p0 by Philox(seed, p0 + t), its
+// penalties from its own history rows
+bool Verifier::WindowRun::sample_lanes() {
+    const float* logits = v.shead_ != nullptr ? v.head_full_ : v.head_logits_;
+    for (int k = 0; k < lanes_->G; ++k) {
+        const LaneRows& r = lanes_->groups[k];
+        SamplerParams sp = v.lane_sp_[(size_t) r.lane];
+        const int hl = v.lane_hist_len_[(size_t) r.lane];
+        if (!((!sp.greedy && sp.temperature > 0.0f) || hl > 0)) continue;
+        sp.counter = (uint64_t) lanes_->pos0[k];
+        sp.logit_bias = nullptr;
+        int32_t* hist = nullptr;
+        if (hl > 0 && v.lane_hist_d_ != nullptr) {
+            const size_t at = (size_t) r.row0 * (size_t) v.lane_hist_stride_;
+            hist = v.lane_hist_d_ + at;
+            copy_i32_from_mapped(hist, v.lane_hist_rows_ + at, (int64_t) r.n * hl, v.cs_);
+        }
+        sample_tokens(logits + (size_t) r.row0 * (size_t) v.n_vocab_, r.n, (int) v.n_vocab_, hist, hist ? hl : 0, sp,
+                      v.io_.out.d + r.row0, v.cs_);
+    }
+    if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
+        err = "verify: the lanes' head sampling failed";
+        return false;
+    }
     return true;
 }
 
@@ -1645,6 +1856,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         err = "verify: the windows' graphs are not captured (capture_all)";
         return false;
     }
+    last_was_lanes_ = false;
     return WindowRun(*this, T, pos0, err).run(tokens, pool, user, out);
 }
 
@@ -1750,8 +1962,9 @@ bool Verifier::commit(int n_keep, std::string& err, bool wait) {
         err = kReleased;
         return false;
     }
-    if (n_keep < 1 || n_keep > last_t_) {
-        err = "verify: commit count out of range";
+    if (n_keep < 1 || n_keep > last_t_ || last_was_lanes_) {
+        err = last_was_lanes_ ? "verify: the last window was a lane window (commit_lanes)"
+                              : "verify: commit count out of range";
         return false;
     }
     const Clock::time_point t0 = Clock::now();
@@ -1784,6 +1997,219 @@ bool Verifier::wait_commit(std::string& err) {
     ms_commit += ms_since(t0);
     if (se != cudaSuccess) {
         err = std::string("verify: commit: ") + cudaGetErrorString(se);
+        return false;
+    }
+    return true;
+}
+
+// ================================ LANES ================================
+
+bool Verifier::init_lanes(const std::vector<SessionState*>& lanes, std::string& err) {
+    if (lanes.empty()) return true;
+    if (exec_[1] == nullptr) {
+        err = "verify: the lanes come after capture_all";
+        return false;
+    }
+    for (const SessionState* l : lanes)
+        if (l == nullptr || l->qsa_states == nullptr || l->qsa_states[0].max_cells != ss_->qsa_states[0].max_cells ||
+            l->k != ss_->k || l->ple.ready() != ss_->ple.ready()) {
+            err = "verify: a lane's session is not carved as the verifier's own";
+            return false;
+        }
+    const size_t n = lanes.size(), words = 2 + (size_t) max_t_;
+    const size_t tails = n * (size_t) g_->n_qsa_layers() * (size_t) d_.TS * sizeof(float);
+    const size_t commit_at = (tails + 255) & ~(size_t) 255;
+    if (!lane_buf_.alloc(commit_at + n * words * sizeof(int32_t)) ||
+        !lane_commit_io_.alloc(n * words * sizeof(int32_t) + 16)) {
+        err = "verify: the lanes' buffers do not fit";
+        return false;
+    }
+    lane_tail_ = (float*) lane_buf_.get();
+    lane_commit_ = (int32_t*) ((uint8_t*) lane_buf_.get() + commit_at);
+    for (size_t i = 0; i < n * words; ++i) lane_commit_io_.h[i] = -1;
+    lane_ss_ = lanes;
+    lamina::kernels::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.0f;
+    lane_sp_.assign(n, greedy);
+    lane_hist_len_.assign(n, 0);
+    std::fprintf(stderr, "lamina verify: %zu lanes, a window's rows shared among them\n", n);
+    return true;
+}
+
+void Verifier::set_lane_sampling(int lane, const lamina::kernels::SamplerParams& sp, int history_len) {
+    if (lane < 0 || lane >= (int) lane_sp_.size()) return;
+    lane_sp_[(size_t) lane] = sp;
+    lane_hist_len_[(size_t) lane] = history_len;
+}
+
+// a lane layout's commit: per lane, the GDN replay of its kept rows, the indexer's tail restored and its kept keys
+// appended again, the PLE history set to its last kept row's snapshot (the lane's words: lane_commit_)
+bool Verifier::capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err) {
+    const ModelGeometry& g = *g_;
+    const WindowDims& d = d_;
+    const int64_t words = 2 + d.MT;
+    const auto record = [&] {
+        copy_i32_from_mapped(lane_commit_, lane_commit_io_.d, (int64_t) lane_ss_.size() * words, cs_);
+        for (const LaneRows& r : groups) {
+            SessionState& ls = *lane_ss_[(size_t) r.lane];
+            const int32_t* cw = lane_commit_ + (size_t) r.lane * (size_t) words;
+            const size_t o = (size_t) r.row0;
+            int64_t qsa_index = 0, gdn_index = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (!is_qsa_layer(g, l)) {
+                    const GdnLayerState st = gdn_layer_state(ls, g, gdn_index);
+                    const size_t at = (size_t) gdn_index * (size_t) d.MT;
+                    gdn_conv_commit(st.conv, qkv_L_ + (at + o) * (size_t) d.C, (int) d.C, cw, cs_);
+                    gdn_step_commit(st.state, h_L_ + (at + o) * (size_t) d.C, (int) d.C,
+                                    gate_L_ + (at + o) * (size_t) d.HV, beta_L_ + (at + o) * (size_t) d.HV, (int) d.HK,
+                                    (int) d.HV, r.n, cw, cs_);
+                    ++gdn_index;
+                } else {
+                    const QsaState& st = ls.qsa_states[qsa_index];
+                    copy_from_mapped(st.idx_tail, lane_tail(r.lane, qsa_index), d.TS, cs_);
+                    native_qsa_indexer_append_multi(
+                        idx_raw_L_ + ((size_t) qsa_index * (size_t) d.MT + o) * (size_t) d.ID, cw + 2, 1, r.n, 0,
+                        (const float*) layers_[(size_t) l].idx_k_norm->data, EPS, qsa_indexer_buffers(st), d.s,
+                        st.max_cells, rope_scaling(), cs_);
+                    ++qsa_index;
+                }
+            }
+            if (ls.ple.ready()) copy_indexed(ls.ple.hist, hist_snap_ + o * (size_t) d.HS, d.HS, cw + 1, d.HS, cs_);
+        }
+        return true;
+    };
+    return capture_graph(cs_, exec, "verify: a lane window's commit", err, record);
+}
+
+Verifier::LaneGraphs* Verifier::lane_graphs(const LaneRows* groups, int G, std::string& err) {
+    std::vector<int> key;
+    for (int k = 0; k < G; ++k) {
+        key.push_back(groups[k].lane);
+        key.push_back(groups[k].n);
+    }
+    if (const auto it = lane_graphs_.find(key); it != lane_graphs_.end()) {
+        it->second.used = ++lane_clock_;
+        return &it->second;
+    }
+    // a new layout: captured on the idle stream, the least recently used one given up past kLaneGraphs
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = std::string("verify: ") + cudaGetErrorString(cudaGetLastError());
+        return nullptr;
+    }
+    if (lane_graphs_.size() >= (size_t) kLaneGraphs) {
+        auto oldest = lane_graphs_.begin();
+        for (auto it = lane_graphs_.begin(); it != lane_graphs_.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        lane_graphs_.erase(oldest);
+    }
+    const std::vector<LaneRows> rows(groups, groups + G);
+    int T = 0;
+    for (const LaneRows& r : rows) T += r.n;
+    LaneGraphs lg;
+    std::string what = "verify: a lane window of " + std::to_string(T) + " rows";
+    if (!capture_graph(
+            cs_, lg.window, what, err, [&] { return WindowRecorder(*this, T, cs_, err, &rows).record(); },
+            "verify_lanes_" + std::to_string(T)) ||
+        !capture_lane_commit(rows, lg.commit, err))
+        return nullptr;
+    lg.used = ++lane_clock_;
+    return &(lane_graphs_[key] = std::move(lg));
+}
+
+bool Verifier::run_lanes(const LaneRows* groups, int G, const int32_t* tokens, const int64_t* pos0, PoolMultiFn pool,
+                         void* user, int32_t* out, std::string& err) {
+    if (released_) {
+        err = kReleased;
+        return false;
+    }
+    if (lane_ss_.empty() || G < 1) {
+        err = "verify: no lanes (init_lanes)";
+        return false;
+    }
+    int T = 0;
+    std::vector<char> seen(lane_ss_.size(), 0);
+    for (int k = 0; k < G; ++k) {
+        const LaneRows& r = groups[k];
+        if (r.lane < 0 || r.lane >= (int) lane_ss_.size() || seen[(size_t) r.lane] || r.n < 1 || r.row0 != T) {
+            err = "verify: a lane window's groups are out of order";
+            return false;
+        }
+        seen[(size_t) r.lane] = 1;
+        if (pos0[k] < 0 || pos0[k] + r.n > lane_ss_[(size_t) r.lane]->qsa_states[0].max_cells) {
+            err = "verify: a lane's window runs past the context";
+            return false;
+        }
+        T += r.n;
+    }
+    if (T > max_t_) {
+        err = "verify: a lane window's rows past the window's";
+        return false;
+    }
+    LaneGraphs* lg = lane_graphs(groups, G, err);
+    if (lg == nullptr) return false;
+    const LaneRun lr{groups, G, pos0, lg->window.get()};
+    last_was_lanes_ = true;
+    last_lanes_.assign(groups, groups + G);
+    last_lane_pos_.assign(pos0, pos0 + G);
+    last_lane_graphs_ = lg;
+    return WindowRun(*this, T, 0, err, &lr).run(tokens, pool, user, out);
+}
+
+int Verifier::lane_nonfinite(int g) {
+    if (!last_was_lanes_ || g < 0 || g >= (int) last_lanes_.size()) return -1;
+    const LaneRows& r = last_lanes_[(size_t) g];
+    if (!nan_guard_) return -1;
+    ++guard_calls_;
+    if (std::find(nan_inject_.begin(), nan_inject_.end(), guard_calls_) != nan_inject_.end()) return 0;
+    for (int t = 0; t < r.n; ++t)
+        if (((volatile const uint32_t*) io_.bad.h)[r.row0 + t] != 0 ||
+            (shead_ != nullptr && ((volatile const uint32_t*) shead_->nonfinite())[r.row0 + t] != 0))
+            return t;
+    return -1;
+}
+
+bool Verifier::commit_lanes(const int* keep, std::string& err) {
+    if (released_) {
+        err = kReleased;
+        return false;
+    }
+    if (!last_was_lanes_ || last_lane_graphs_ == nullptr) {
+        err = "verify: no lane window to commit";
+        return false;
+    }
+    const Clock::time_point t0 = Clock::now();
+    const size_t words = 2 + (size_t) max_t_;
+    for (size_t k = 0; k < last_lanes_.size(); ++k) {
+        const LaneRows& r = last_lanes_[k];
+        if (keep[k] < 1 || keep[k] > r.n) {
+            err = "verify: a lane's commit count out of range";
+            return false;
+        }
+        int32_t* w = lane_commit_io_.h + (size_t) r.lane * words;
+        w[0] = keep[k];
+        w[1] = keep[k] - 1;
+        for (int t = 0; t < max_t_; ++t) w[2 + t] = t < keep[k] ? (int32_t) (last_lane_pos_[k] + t) : -1;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (const cudaError_t le = cudaGraphLaunch(last_lane_graphs_->commit, cs_); le != cudaSuccess) {
+        err = std::string("verify: a lane commit's launch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    for (size_t k = 0; k < last_lanes_.size(); ++k) {   // each lane's PLE token window, by its kept tokens
+        const LaneRows& r = last_lanes_[k];
+        SessionState& ls = *lane_ss_[(size_t) r.lane];
+        for (int t = 0; t < keep[k]; ++t) {
+            ls.ple_prev[0] = ls.ple_prev[1];
+            ls.ple_prev[1] = ((volatile const int32_t*) io_.tok.h)[r.row0 + t];
+        }
+    }
+    last_was_lanes_ = false;   // (committed: neither commit takes it again)
+    last_lane_graphs_ = nullptr;
+    const cudaError_t se = cudaStreamSynchronize(cs_);
+    ms_commit += ms_since(t0);
+    if (se != cudaSuccess) {
+        err = std::string("verify: a lane commit: ") + cudaGetErrorString(se);
         return false;
     }
     return true;

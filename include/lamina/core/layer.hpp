@@ -68,6 +68,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// Copies the first `cells` cells of `src` into `dst` (states of one format and size): the whole pages that hold them
+/// in every K/V array, the indexer's tail, spare key and pooled rows of those pages; queued on `stream`.  An elastic
+/// state must have those pages mapped.  false: the states differ, or a copy could not be queued.
+bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
+                          void* stream);
 /// Zeroes the cells [lo, hi) of the state's K/V pools (not the indexer's pooled keys; cells an elastic state has
 /// mapped), as a fresh sequence's.
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
@@ -104,6 +109,12 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
+/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`).
+int64_t qsa_kv_elastic_init();
+/// The session the elastic states made from here on belong to (-1: the engine's own; a lane's index): set before a
+/// lane's session and drafter state are made.  Today a tag (every elastic state grows together); per-session growth
+/// reads it.
+void qsa_set_kv_elastic_owner(int session);
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.
