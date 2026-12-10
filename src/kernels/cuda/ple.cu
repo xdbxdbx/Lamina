@@ -34,7 +34,7 @@ __global__ void history_advance_kernel(float* __restrict__ history, const float*
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        cuda_failed("ple_block: %s: %s", what, cudaGetErrorString(e));
+        cuda_failed("ple_history_advance: %s: %s", what, cudaGetErrorString(e));
     }
 }
 

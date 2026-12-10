@@ -3,7 +3,9 @@
 //
 // Transcribed from llama.cpp (ggml/src/ggml-cuda/vecdotq.cuh at the commit in third_party/ggml/VERSION.txt; MIT
 // license, third_party/ggml/LICENSE); the i-quants apply their signs another way (`sign_masks`), with the same
-// integer sums.  The block structs and codebook grids come from its ggml-common.h, included unchanged.
+// integer sums.  The block structs and codebook grids come from its ggml-common.h, included unchanged.  The ints a
+// call takes (VDR) are that commit's, which the build's ggml (third_party/ggml-src) no longer has for Q3_K and Q6_K
+// (1 here, 2 there): the kernels' lane partition, and with it their sums' order, stays.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -13,6 +15,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common-tq.h"
 #include "ggml-common.h"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/fp4_bits.cuh"
 #include "lamina/kernels/warp.cuh"
@@ -434,10 +437,9 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
 
 constexpr int VDR_Q5_1 = 2, VDR_Q8_0 = 2;   // VDR_Q5_1_Q8_1_MMVQ, VDR_Q8_0_Q8_1_MMVQ
 
-// The weights are llama.cpp's; the min term is not.  llama.cpp multiplies the Q5_1 min by the q8_1 block's sum of
-// the ORIGINAL activations while the scaled term uses the quantized ones, which adds min * (sum x - sum x_q) to
-// every block: 1.9% instead of 1.2% relative error per expert (native_expert_parity).  Like ggml-cpu, and like
-// llama.cpp's own Q4_K / Q5_K dots, the min multiplies the quantized sum here.
+// The weights are llama.cpp's; the min term is not.  llama.cpp multiplies the Q5_1 min by the q8_1 block's stored
+// sum, d times the codes' sum rounded to FP16; like ggml-cpu, and like llama.cpp's own Q4_K / Q5_K dots, the min
+// multiplies the codes' integer sum here (sumu), d applied after.
 __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q5_1* bq5_1 = (const block_q5_1*) vbq + kbx;
@@ -468,7 +470,7 @@ __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq,
 
 // Q5_0 down (unsloth's Dynamic 3.1 UD-IQ2_XS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_XS), llama.cpp's weights and VDR.  Its -16
 // goes into the integer sum, as MMQ's load_tiles_q5_0 and ggml-cpu's dot put it, where llama.cpp's vec_dot takes it
-// from the q8_1 block's sum of the original activations (Q5_1's min above).  A 22-byte block: 16-bit reads.
+// from the q8_1 block's stored FP16 sum (Q5_1's min above).  A 22-byte block: 16-bit reads.
 constexpr int VDR_Q5_0 = 2;   // VDR_Q5_0_Q8_1_MMVQ
 __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -495,7 +497,7 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
     return sumi * (__half2float(bq5_0->d) * __low2float(bq8_1->ds));
 }
 
-// Q6_K gate/up (UD-Q5_K_XL, UD-Q6_K_XL), VDR_Q6_K_Q8_1_MMVQ = 1
+// Q6_K gate/up (UD-Q5_K_XL, UD-Q6_K_XL), VDR 1 (see the file's top)
 __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
@@ -519,7 +521,7 @@ __device__ __forceinline__ float vec_dot_q6_K_q8_1(const void* __restrict__ vbq,
     return __half2float(bq6_K->d) * sumf;
 }
 
-// Q3_K gate/up (AngelSlim's Hy4-flash Q3_K), VDR_Q3_K_Q8_1_MMVQ = 1: a 2-bit low part and a high bit (hmask, 0
+// Q3_K gate/up (AngelSlim's Hy4-flash Q3_K), VDR 1 (see the file's top): a 2-bit low part and a high bit (hmask, 0
 // meaning -4) per value, 16 6-bit scales a block, offset by 32
 __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -545,8 +547,8 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
     return __half2float(bq3_K->d) * sumf;
 }
 
-// IQ1_S gate/up (UD-IQ1_S), VDR 1.  As for Q5_1, the delta term takes the quantized activation sum (ggml-cpu's
-// bsums) rather than llama.cpp's sum of the original values.
+// IQ1_S gate/up (UD-IQ1_S), VDR 1.  As for Q5_1, the delta term takes the codes' integer sum (ggml-cpu's bsums)
+// rather than the block's stored FP16 sum, llama.cpp's.
 __device__ __forceinline__ float vec_dot_iq1_s_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                     const int& kbx, const int& iqs) {
     const block_iq1_s* bq1 = (const block_iq1_s*) vbq + kbx;
@@ -655,7 +657,7 @@ struct SplitIq8 {
     using A = SplitAct<8>;
     __device__ static A fetch(const block_q8_1* __restrict__ bq8_1, int iqs) { return fetch8(bq8_1 + iqs / 2); }
 };
-template <> struct Split<16> : SplitIq8 {   // IQ2_XXS
+template <> struct Split<GgmlType::IQ2_XXS> : SplitIq8 {   // IQ2_XXS
     struct W : SplitGrid {
         int ls;
         float dw;
@@ -697,7 +699,7 @@ struct SplitLs2 : SplitIq8 {
         return d * sumi;
     }
 };
-template <> struct Split<17> : SplitLs2 {   // IQ2_XS
+template <> struct Split<GgmlType::IQ2_XS> : SplitLs2 {   // IQ2_XS
     static constexpr int grid_bytes = sizeof(iq2xs_grid);
     __device__ static const void* grid() { return iq2xs_grid; }
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void* __restrict__ lut) {
@@ -716,7 +718,7 @@ template <> struct Split<17> : SplitLs2 {   // IQ2_XS
         return w;
     }
 };
-template <> struct Split<22> : SplitLs2 {   // IQ2_S
+template <> struct Split<GgmlType::IQ2_S> : SplitLs2 {   // IQ2_S
     static constexpr int grid_bytes = sizeof(iq2s_grid);
     __device__ static const void* grid() { return iq2s_grid; }
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const void* __restrict__ lut) {
@@ -738,7 +740,7 @@ template <> struct Split<22> : SplitLs2 {   // IQ2_S
         return w;
     }
 };
-template <> struct Split<18> : SplitIq8 {   // IQ3_XXS
+template <> struct Split<GgmlType::IQ3_XXS> : SplitIq8 {   // IQ3_XXS
     struct W : SplitGrid {
         int ls;
         float dw;
@@ -766,7 +768,7 @@ template <> struct Split<18> : SplitIq8 {   // IQ3_XXS
         return d * sumi;
     }
 };
-template <> struct Split<21> : SplitIq8 {   // IQ3_S
+template <> struct Split<GgmlType::IQ3_S> : SplitIq8 {   // IQ3_S
     struct W : SplitGrid {
         int sc;
         float dw;
@@ -797,7 +799,7 @@ template <> struct Split<21> : SplitIq8 {   // IQ3_S
         return d * sumi;
     }
 };
-template <> struct Split<23> : SplitNoGrid {   // IQ4_XS
+template <> struct Split<GgmlType::IQ4_XS> : SplitNoGrid {   // IQ4_XS
     using A = SplitAct<8>;
     struct W {
         int2 v[4];
@@ -827,7 +829,8 @@ template <> struct Split<23> : SplitNoGrid {   // IQ4_XS
     }
 };
 template <>
-struct Split<20> : SplitNoGrid {   // IQ4_NL: a call takes ints iqs, iqs + 1, iqs + 4, iqs + 5 of the q8_1 block
+struct Split<GgmlType::IQ4_NL> : SplitNoGrid {   // IQ4_NL: a call takes ints iqs, iqs + 1, iqs + 4, iqs + 5 of the q8_1
+                                                 // block
     using A = SplitAct<4>;
     struct W {
         int2 v[2];
@@ -862,7 +865,7 @@ struct Split<20> : SplitNoGrid {   // IQ4_NL: a call takes ints iqs, iqs + 1, iq
         return d * sumi;
     }
 };
-template <> struct Split<42> : SplitNoGrid {   // Q2_0
+template <> struct Split<GgmlType::Q2_0> : SplitNoGrid {   // Q2_0
     using A = SplitAct<8>;
     struct W {
         int qx[4], qy[4];
@@ -935,9 +938,9 @@ template <int K> struct SplitTqp {
         return w.dw * (a.d8 * TQ_LUT_I8_SCALE) * (float) sumi;
     }
 };
-template <> struct Split<147> : SplitTqp<5> {};
-template <> struct Split<148> : SplitTqp<6> {};
-template <> struct Split<149> : SplitTqp<7> {};
+template <> struct Split<GgmlType::TQP5> : SplitTqp<5> {};
+template <> struct Split<GgmlType::TQP6> : SplitTqp<6> {};
+template <> struct Split<GgmlType::TQP7> : SplitTqp<7> {};
 
 // ---------------------------------------------------------------- NVFP4 and MXFP4 (vecdotq.cuh)
 // E2M1 codes (ggml-common.h's kvalues_fp4: the values doubled) against q8_1.  NVFP4: a block of 64 values is four
@@ -979,7 +982,7 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
 // sign-replicate bit is the value's sign bit and leaves a negative value's byte 0; the same with the sign bits
 // flipped gives the negative values' magnitudes, summed apart and subtracted: vec_dot_nvfp4_q8_1's integers, and its
 // floats in its order, in two thirds of its instructions.
-template <> struct Split<40> : SplitNoGrid {
+template <> struct Split<GgmlType::NVFP4> : SplitNoGrid {
     using A = SplitAct<8>;
     struct W {
         uint32_t p[8], n[8];
@@ -1051,122 +1054,122 @@ __device__ __forceinline__ float vec_dot_bf16_q8_1(const void* __restrict__ vbq,
 // ---------------------------------------------------------------- the formats
 // qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template <int TY> struct Fmt;
-template <> struct Fmt<16> {
+template <> struct Fmt<GgmlType::IQ2_XXS> {
     static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq2_xxs_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<17> {
+template <> struct Fmt<GgmlType::IQ2_XS> {
     static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq2_xs_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<18> {
+template <> struct Fmt<GgmlType::IQ3_XXS> {
     static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq3_xxs_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<20> {
+template <> struct Fmt<GgmlType::IQ4_NL> {
     static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq4_nl_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<21> {
+template <> struct Fmt<GgmlType::IQ3_S> {
     static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq3_s_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<22> {
+template <> struct Fmt<GgmlType::IQ2_S> {
     static constexpr int qk = 256, ipb = 8, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq2_s_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<29> {
+template <> struct Fmt<GgmlType::IQ1_M> {
     static constexpr int qk = 256, ipb = 8, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq1_m_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<42> {
+template <> struct Fmt<GgmlType::Q2_0> {
     static constexpr int qk = 64, ipb = 2, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q2_0_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<12> {
+template <> struct Fmt<GgmlType::Q4_K> {
     static constexpr int qk = 256, ipb = QI4_K / 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q4_K_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<13> {
+template <> struct Fmt<GgmlType::Q5_K> {
     static constexpr int qk = 256, ipb = QI5_K / 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q5_K_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<6> {
+template <> struct Fmt<GgmlType::Q5_0> {
     static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0, step = VDR_Q5_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q5_0_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<7> {
+template <> struct Fmt<GgmlType::Q5_1> {
     static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1, step = VDR_Q5_1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q5_1_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<8> {
+template <> struct Fmt<GgmlType::Q8_0> {
     static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q8_0_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<14> {
+template <> struct Fmt<GgmlType::Q6_K> {
     static constexpr int qk = 256, ipb = QI6_K, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q6_K_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<11> {
+template <> struct Fmt<GgmlType::Q3_K> {
     static constexpr int qk = 256, ipb = QI3_K, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_q3_K_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<19> {
+template <> struct Fmt<GgmlType::IQ1_S> {
     static constexpr int qk = 256, ipb = QI1_S, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq1_s_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<23> {
+template <> struct Fmt<GgmlType::IQ4_XS> {
     static constexpr int qk = 256, ipb = QI4_XS / 4, step = 4;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs);
     }
 };
 
-template <> struct Fmt<30> {
+template <> struct Fmt<GgmlType::BF16> {
     static constexpr int qk = 32, ipb = 4, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_bf16_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<39> {
+template <> struct Fmt<GgmlType::MXFP4> {
     static constexpr int qk = 32, ipb = 2, step = 2;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_mxfp4_q8_1(v, y, kbx, iqs);
     }
 };
-template <> struct Fmt<40> {
+template <> struct Fmt<GgmlType::NVFP4> {
     static constexpr int qk = 64, ipb = 2, step = 4;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) {
         return vec_dot_nvfp4_q8_1(v, y, kbx, iqs);
@@ -1180,17 +1183,21 @@ template <> struct Fmt<40> {
             return Split<T>::apply(Split<T>::load(v, kbx, iqs, tq_lut_i8), Split<T>::fetch(y, iqs));                   \
         }                                                                                                              \
     };
-LAMINA_TQP_FMT(147)
-LAMINA_TQP_FMT(148)
-LAMINA_TQP_FMT(149)
+LAMINA_TQP_FMT(GgmlType::TQP5)
+LAMINA_TQP_FMT(GgmlType::TQP6)
+LAMINA_TQP_FMT(GgmlType::TQP7)
 #undef LAMINA_TQP_FMT
 
 // Every format above, for the dispatch switches: X(type) once per Fmt<type>.
 // clang-format off
-#define LAMINA_TQP_FMTS(X) X(147) X(148) X(149)
+#define LAMINA_TQP_FMTS(X) X(GgmlType::TQP5) X(GgmlType::TQP6) X(GgmlType::TQP7)
 // clang-format on
 // clang-format off
-#define LAMINA_FMTS(X) X(6) X(7) X(8) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(30) X(39) X(40) X(42) LAMINA_TQP_FMTS(X)
+#define LAMINA_FMTS(X)                                                                                                 \
+    X(GgmlType::Q5_0) X(GgmlType::Q5_1) X(GgmlType::Q8_0) X(GgmlType::Q3_K) X(GgmlType::Q4_K) X(GgmlType::Q5_K)        \
+    X(GgmlType::Q6_K) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
+    X(GgmlType::IQ4_NL) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ4_XS) X(GgmlType::IQ1_M) X(GgmlType::BF16) \
+    X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q2_0) LAMINA_TQP_FMTS(X)
 // clang-format on
 
 inline int fmt_qk(int t) {

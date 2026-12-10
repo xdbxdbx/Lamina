@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/ngram.hpp"
@@ -72,7 +73,7 @@ template <int SH> __global__ void gate_kernel(const float* key, const float* que
         const float s = __fmaf_rn(scale, sum, 0.0f);   // ggml SCALE's zero bias
         const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
         const float sign = float((s > 0.0f) - (s < 0.0f));
-        gate[blockIdx.x] = 1.0f / (1.0f + expf(-__fmul_rn(sign, mag)));
+        gate[blockIdx.x] = sigmoid_fast(__fmul_rn(sign, mag));
     }
 }
 template <int SH> __global__ void broadcast_kernel(const float* value, const float* gate, float* gated) {
@@ -94,7 +95,7 @@ __global__ void conv_residual_kernel(const float* history, const float* normaliz
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
-    const float activation = sum / (1.0f + expf(-sum));
+    const float activation = silu_fast(sum);
     conv[c] = activation;
     // Exact hidden/result alias is safe: each thread owns one element.
     result[c] = __fadd_rn(hidden[c], __fadd_rn(gated[c], activation));
@@ -123,7 +124,7 @@ __global__ void conv_residual_tokens_kernel(const float* history, const float* n
         const float term = __fmul_rn(x, w);
         sum = k == 0 ? term : __fadd_rn(sum, term);
     }
-    const float activation = sum / (1.0f + expf(-sum));
+    const float activation = silu_fast(sum);
     result[i] = __fadd_rn(hidden[i], __fadd_rn(gated[i], activation));
 }
 // The history after the chunk: its last nine normalized rows, older rows moved up when the chunk is shorter; with

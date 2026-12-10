@@ -3,7 +3,9 @@
 //
 // Upstream's formats (PR #21, code-martin; PR #120): a head's 256 values are rotated by the orthonormal Walsh-Hadamard
 // transform H (fwht256_warp, src/kernels/cuda/fwht.cuh), which spreads its outlier channels over all of them, and then
-// stored as 4-bit codes in blocks of 32 values with one FP16 scale each, ggml's q4_0 rounding against the stored scale:
+// stored as 4-bit codes in blocks of 32 values with one FP16 scale each, q4_0's layout and scale, the codes rounded
+// against the stored scale (ggml's quantize_row_q4_0 truncates x / d + 8.5 against the unrounded one, and takes the
+// first value of largest magnitude where this takes the larger):
 //     d = fp16(the value of largest magnitude / -8),  code = clamp(rint(x / d) + 8, 0, 15),  x' = (code - 8) d
 // <Hq, Hk> = <q, k>: the attention rotates its queries when K is rotated, and its output, a mix of rotated values,
 // back (H is its own inverse), so the attention's callers see neither rotation.

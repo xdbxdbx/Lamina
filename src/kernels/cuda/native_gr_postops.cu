@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/native_gr_postops.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -33,7 +34,6 @@
 namespace lamina::kernels {
 namespace {
 constexpr int THREADS = 256;
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 // ggml SCALE uses scale*x+bias, including its +0 bias. Retain this operation
 // explicitly so compile-time zero does not change signed-zero behavior.
 __device__ __forceinline__ float scale_zero_bias(float x, float scale) { return __fmaf_rn(scale, x, 0.0f); }
@@ -47,7 +47,7 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
     block_out += std::size_t(blockIdx.y) * n_embd;
     inject += std::size_t(blockIdx.y) * hc;
     const int c = int(i / n_embd), d = int(i % n_embd);
-    const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
+    const float weight = scale_zero_bias(sigmoid_fast(scale_zero_bias(inject[c], scale)), 2.0f);
     // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }

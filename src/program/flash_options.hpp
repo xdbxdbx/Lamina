@@ -226,6 +226,16 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --batch N (--slots N; lamina's "parallel"): with --serve, N lanes (2..8), each a session of its own, decode
+    /// their requests together in one verify window; 0 or 1: one request at a time.  --batch-mtp: each lane drafts
+    /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
+    int batch = 0;
+    bool batch_mtp = false;
+    /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
+    /// it - the projections on the dp4a kernels (native_mmvq_il_tensor_cores), each query's attention a launch of its
+    /// own (Verifier::set_exact_rows) - for the test that compares a lane's greedy text with its text alone, the
+    /// experts' places fixed too (docs/HOW_IT_WORKS.md, Exactness)
+    bool window_exact = false;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state
     /// each conversation keeps in host memory (0 = every request starts from an empty sequence; a request continues
     /// from the longest prefix the session, one of the live conversation's checkpoints or a parked conversation

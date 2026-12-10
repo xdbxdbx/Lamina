@@ -4,8 +4,10 @@
 // token's alone; the recurrence keeps fused_gdn.cu's operation order (bitwise fused_gdn_seq's).
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/qsa.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "q8_1_il.cuh"
@@ -53,7 +55,7 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
         hist[c * 3 + 2] = x;
     }
     float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
-    float y = sum / (1.0f + __expf(-sum));
+    float y = silu_rn(sum);
     if ((int) blockIdx.x < qk_heads) y *= rsqrtf(block128_sum(y * y, part) + eps);
     h[(size_t) t * C + c] = y;
 }
@@ -75,7 +77,8 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
-constexpr int kAbRows = 8;   // gdn_ab_multi_kernel's rows a block, a warp each
+constexpr int kAbRows = 8;              // gdn_ab_multi_kernel's rows a block, a warp each
+constexpr unsigned kCopyBlocks = 384;   // the grid-stride copies' blocks
 __global__ void __launch_bounds__(kAbRows * 32)
 gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa, const uint16_t* __restrict__ wb,
                     const float* __restrict__ dt, const float* __restrict__ ssm_a, float* __restrict__ gate,
@@ -106,7 +109,7 @@ gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa
         a = warp_sum(a);
         if (lane != 0) continue;
         if (is_beta) {
-            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+            beta[(size_t) t * h_v + r] = sigmoid_rn(a);
         } else {
             const float v = a + dt[r];
             const float sp = v > 20.0f ? v : log1pf(__expf(v));
@@ -316,7 +319,8 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     if (blob_bytes % 16 != 0) {
         refuse("fetch_blobs: blob size must be a multiple of 16");
     }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
+    fetch_blobs_kernel<<<kCopyBlocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst,
+                                                                       (long long) (blob_bytes / 16));
     check("fetch_blobs");
 }
 
@@ -378,11 +382,11 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;
     if (row_bytes % 16 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>((const uint4*) src, row_bytes / 16, ids, n,
-                                                                      (uint4*) dst);
+        gather_rows_kernel<<<kCopyBlocks, 256, 0, (cudaStream_t) stream>>>((const uint4*) src, row_bytes / 16, ids, n,
+                                                                           (uint4*) dst);
     else if (row_bytes % 4 == 0)   // e.g. Q6_K rows of 2,560 values: 2,100 bytes
-        gather_rows_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) src, row_bytes / 4, ids, n,
-                                                                      (uint32_t*) dst);
+        gather_rows_kernel<<<kCopyBlocks, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) src, row_bytes / 4, ids, n,
+                                                                           (uint32_t*) dst);
     else {
         refuse("gather_rows: row size must be a multiple of 4");
     }
@@ -582,14 +586,13 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 namespace {
 __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
     const int q = blockIdx.y;
-    int32_t* st = steps + q * 4;
-    const int n_kv = st[1];
+    int32_t* st = steps + q * kStepCount;
+    const int n_kv = st[kStepNKv];
     const int start = n_kv > window ? n_kv - window : 0;
     const int width = n_kv - start;
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < width; j += gridDim.x * blockDim.x)
         ids[q * stride + j] = start + j;
-    __syncthreads();
-    if (blockIdx.x == 0 && threadIdx.x == 0) st[3] = width;
+    if (blockIdx.x == 0 && threadIdx.x == 0) st[kStepWidth] = width;
 }
 }   // namespace
 
@@ -599,14 +602,14 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
     check("window_ids");
 }
 
-void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
-                       int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
+void gdn_conv_l2_multi(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
+                       float eps, int n_tok, void* stream, int t_begin, bool commit) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kMaxGridYZ ||
         (commit && (n_tok != 1 || t_begin != 0))) {
         refuse("gdn_conv_l2_multi: invalid arguments");
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
-        const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
+        history, qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
 }
 

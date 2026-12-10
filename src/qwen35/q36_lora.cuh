@@ -16,6 +16,7 @@
 #include "q36_types.hpp"
 
 #include "lamina/core/lora_limits.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -145,7 +146,7 @@ __global__ void __launch_bounds__(256) k_lora_a(const Site s) {
         for (int row = 0; row < kRows; ++row)
             if (row < s.T && i < len) {
                 const float v = xv[c][row];
-                xs[row][i] = s.u ? __fmul_rn(__fdividef(v, __fadd_rn(1.0f, __expf(-v))), uv[c][row]) : v;
+                xs[row][i] = s.u ? __fmul_rn(lamina::kernels::silu_fast(v), uv[c][row]) : v;
             }
     }
     __syncthreads();

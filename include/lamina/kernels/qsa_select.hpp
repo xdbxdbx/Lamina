@@ -5,12 +5,12 @@
 //   qsa_block_scores : FP32; relu per indexer head, summed; block n_bid (the incomplete tail) scores the `dead` key and
 //                      gets +1e9 when it has cells (the reference's causal decode input) - `dead` and not
 //                      pooled[n_bid], which in a chunk may already hold a block completed later.  Each score sums in
-//                      the order one warp per (query, block) did.  Decode windows (up to 8 queries): a warp per key
-//                      block, the queries' leaves in registers, the warp's sums by recursive halving (9-11 queries: an
-//                      8-lane group per key block, the queries through shared memory).  Batches: a per-thread GEMM
-//                      form, a lane's 2 queries x 4 key blocks over all heads, the tree on a stack of partial sums, the
-//                      queries read by the whole warp at once; one persistent block an SM with an equal share of the
-//                      (key tile, query chunk) units.
+//                      the order one warp per (query, block) did.  Decode windows of 2-8 queries: a warp per key
+//                      block, the queries' leaves in registers, the warp's sums by recursive halving (one query and
+//                      9-11: an 8-lane group per key block, the queries through shared memory).  Batches: a per-thread
+//                      GEMM form, a lane's 2 queries x 4 key blocks over all heads, the tree on a stack of partial
+//                      sums, the queries read by the whole warp at once; one persistent block an SM with an equal share
+//                      of the (key tile, query chunk) units.
 //   qsa_block_topk   : a 4-pass radix select over the query's n_bid + 1 blocks, each weighted by its cell count, then
 //                      the cells emitted in ascending order with ties to the lowest index (qsa_parity holds it to a
 //                      sort by score and index).  Up to 8 queries (decode windows) in one launch over many 256-thread
@@ -38,7 +38,8 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
 int64_t qsa_score_grid_blocks();
 
 /// The most cells qsa_block_topk selects over on the current device, --max-context's limit: its tables take 512 bytes
-/// of shared memory per 4,096 cells (1,466,368 on the RTX 3090's 99 KiB, 630,784 on a 48 KiB card).
+/// of shared memory per 4,096 cells (1,466,368 in compute capability 8.6's, 8.9's and 12.x's 99 KiB, 3,563,520 in
+/// 9.0's 227 KiB).
 int64_t qsa_select_max_cells(const QsaShapes& s);
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.

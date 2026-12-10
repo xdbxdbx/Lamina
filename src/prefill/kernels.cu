@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
@@ -30,11 +31,14 @@ using lamina::kernels::cp_async16_fill;
 using lamina::kernels::cp_async4;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
+using lamina::kernels::gated;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 using lamina::kernels::mma16816_bf16;
+using lamina::kernels::sigmoid_rn;
+using lamina::kernels::silu_rn;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 // the widths every compiled shape shares (core/geometry.hpp): streams, the GDN state, its key heads, the K/V heads, a
@@ -60,7 +64,6 @@ template <int SH> struct Dims {
 };
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
-__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM, saturated: a token with a massive activation would turn into inf there and NaN
 // after the down projection (decode's q8_1 has room to ~8e6). A NaN stays NaN; finite values round as before.
@@ -133,7 +136,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        s = fmaf(x, sigmoid_rn(g[j]), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -237,8 +240,8 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
                     const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
                     const float rsc = rs[t * HC + c];
                     const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
-                    sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
-                    sm[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), sm[1]);
+                    sm[0] = fmaf(x0, sigmoid_rn(acc[mt][c][s][h * 2 + 0]), sm[0]);
+                    sm[1] = fmaf(x1, sigmoid_rn(acc[mt][c][s][h * 2 + 1]), sm[1]);
                 }
                 sm[0] /= (float) HC;
                 sm[1] /= (float) HC;
@@ -267,7 +270,7 @@ gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, con
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
-    const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
+    const float sc = 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC);
     float v[GRW_PER];
     float ss = 0.0f;
 #pragma unroll
@@ -291,7 +294,7 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float x = lo[i] / (float) HC;
-    lo16[i] = bf(x / (1.0f + __expf(-x)));
+    lo16[i] = bf(silu_rn(x));
 }
 template <int SH>
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
@@ -304,7 +307,7 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        s = fmaf(xn[j], sigm(g[j]), s);
+        s = fmaf(xn[j], sigmoid_rn(g[j]), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -319,7 +322,7 @@ __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__
     if (i >= T * D) return;
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
     const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
-    R[i] = fmaf(b, 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), R[i]);
+    R[i] = fmaf(b, 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC), R[i]);
 }
 template <int SH> __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
@@ -340,7 +343,7 @@ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __re
     const int64_t t = i / HV, h = i % HV;
     const float v = ab[t * 2 * HV + h] + dt[h];
     gate[i] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
-    beta[i] = sigm(ab[t * 2 * HV + HV + h]);
+    beta[i] = sigmoid_rn(ab[t * 2 * HV + HV + h]);
 }
 // The conv history after a chunk: its last three inputs, older ones moved up when the chunk is shorter.
 template <int SH>
@@ -442,7 +445,7 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     if (i >= n * FF) return;
     const int64_t r = i / FF, k = i % FF;
     const float g = gu[r * 2 * FF + 2 * k], u = gu[r * 2 * FF + 2 * k + 1];
-    h16[i] = hf_sat(g / (1.0f + __expf(-g)) * u);
+    h16[i] = hf_sat(silu_rn(g) * u);
 }
 template <int SH, bool BF>
 __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ h16,
@@ -451,7 +454,7 @@ __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __r
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * FF) return;
     const float a = g[i];
-    const float h = a / (1.0f + __expf(-a)) * u[i];
+    const float h = silu_rn(a) * u[i];
     h16[i] = BF ? bf(h) : hf_sat(h);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
@@ -469,9 +472,10 @@ __global__ void gather_rows16_f32_kernel(const uint16_t* __restrict__ x, const i
     if (i >= n * per) return;
     const int64_t r = i / per, j = i % per;
     const uint4 v = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
-    const __half2* h = reinterpret_cast<const __half2*>(&v);
+    using lamina::kernels::half2_from_bits;
     float4* o = reinterpret_cast<float4*>(dst + r * width + j * 8);
-    const float2 a = __half22float2(h[0]), b = __half22float2(h[1]), c = __half22float2(h[2]), d = __half22float2(h[3]);
+    const float2 a = __half22float2(half2_from_bits(v.x)), b = __half22float2(half2_from_bits(v.y));
+    const float2 c = __half22float2(half2_from_bits(v.z)), d = __half22float2(half2_from_bits(v.w));
     o[0] = make_float4(a.x, a.y, b.x, b.y);
     o[1] = make_float4(c.x, c.y, d.x, d.y);
 }
@@ -480,7 +484,7 @@ __global__ void moe_shared_gate_kernel(float* __restrict__ x, const float* __res
     constexpr int N = Dims<SH>::N;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
-    x[i] = x[i] * sigm(sg[i / N]);
+    x[i] = x[i] * sigmoid_rn(sg[i / N]);
 }
 template <int SH>
 __global__ void moe_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
@@ -504,19 +508,22 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
     __syncthreads();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
+// a head's rotated dimensions, every compiled shape's: a thread a pair
+constexpr int kRopeRot = (int) lamina::core::kCompiledGeometry.n_rot, kRopePairs = kRopeRot / 2;
+static_assert(lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_rot == kRopeRot, "one rotation width");
 template <bool SCALED>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, const int32_t* __restrict__ mtab, lamina::kernels::RopeKernelArgs k) {
     const int64_t row = blockIdx.x;   // t * heads + h
-    const int pair = threadIdx.x;     // 0..31
+    const int pair = threadIdx.x;     // 0 .. kRopePairs - 1
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
     lamina::kernels::rope_cs<SCALED>(k, theta_scale, lamina::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
                                      s);
-    const float a = p[pair], b = p[pair + 32];
+    const float a = p[pair], b = p[pair + kRopePairs];
     p[pair] = a * c - b * s;
-    p[pair + 32] = a * s + b * c;
+    p[pair + kRopePairs] = a * s + b * c;
 }
 template <int SH> __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     constexpr int NH = Dims<SH>::NH;
@@ -532,7 +539,7 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * HD) return;
     const int64_t t = i / (NH * HD), h = (i / HD) % NH, d = i % HD;
-    const float o = a[i] * (1.0f / (1.0f + expf(-qf[t * NH * 2 * HD + h * 2 * HD + HD + d])));
+    const float o = gated(a[i], qf[t * NH * 2 * HD + h * 2 * HD + HD + d]);
     o16[i] = BF ? bf(o) : hf(o);
 }
 
@@ -638,8 +645,8 @@ __device__ __forceinline__ void gsplit(float x, float y, uint32_t& hi, uint32_t&
     const __half2 h = __floats2half2_rn(x, y);
     const float2 f = __half22float2(h);
     const __half2 l = __floats2half2_rn((x - f.x) * 2048.0f, (y - f.y) * 2048.0f);
-    hi = *reinterpret_cast<const uint32_t*>(&h);
-    lo = *reinterpret_cast<const uint32_t*>(&l);
+    hi = lamina::kernels::half2_bits(h);
+    lo = lamina::kernels::half2_bits(l);
 }
 __device__ __forceinline__ uint32_t gld32(const __half* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ void gmmah(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0,
@@ -706,8 +713,8 @@ __device__ __forceinline__ void gdn_dots(const GdnIn<VPK>& in, GdnOut<VPK>& out,
         for (int h = 0; h < 2; ++h) {   // accumulator pair h: row g + 8 h, columns 2 q, 2 q + 1
             float r0 = acc[nt][0][2 * h] + acc[nt][1][2 * h], r1 = acc[nt][0][2 * h + 1] + acc[nt][1][2 * h + 1];
             if (QK) {
-                const float2 c0 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][0][h]));
-                const float2 c1 = __half22float2(*reinterpret_cast<const __half2*>(&cor[nt][1][h]));
+                const float2 c0 = __half22float2(lamina::kernels::half2_from_bits(cor[nt][0][h]));
+                const float2 c1 = __half22float2(lamina::kernels::half2_from_bits(cor[nt][1][h]));
                 r0 += (c0.x + c1.x) * (1.0f / 2048.0f);
                 r1 += (c0.y + c1.y) * (1.0f / 2048.0f);
             }
@@ -1238,13 +1245,13 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const lamina::kernels::RopeScaling& scaling, void* stream) {
     using namespace lamina::kernels;
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
-    const RopeKernelArgs k = scaling.kernel_args(64);
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) kRopeRot);
+    const RopeKernelArgs k = scaling.kernel_args(kRopeRot);
     const unsigned grid = (unsigned) (T * heads);
     const cudaStream_t st = (cudaStream_t) stream;
     if (rope_scaled(scaling))
-        rope_kernel<true><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
-    else rope_kernel<false><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
+        rope_kernel<true><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
+    else rope_kernel<false><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) {

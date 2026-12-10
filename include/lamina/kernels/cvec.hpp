@@ -36,8 +36,8 @@ struct CvecRows {
 /// The kernel's geometry: a compiled shape's n_embd, 2560 or 2048 (the hyper-connection kernels' own).
 bool cvec_supported(int64_t n_embd);
 
-/// A layer's vectors `cv` ([a, u], 2 x n_embd floats on this device) on `rows`.  Throws std::runtime_error when the
-/// launch fails or the geometry is not supported.
+/// A layer's vectors `cv` ([a, u], 2 x n_embd floats on this device) on `rows`.  An unsupported geometry or a missing
+/// buffer is refused (std::invalid_argument), a failed launch throws std::runtime_error (launch.hpp).
 void cvec_apply(const CvecRows& rows, const float* cv, void* stream);
 
 }   // namespace lamina::kernels

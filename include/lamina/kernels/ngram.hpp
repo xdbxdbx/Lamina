@@ -20,7 +20,7 @@
 //   * a missing predecessor is `LLAMA_TOKEN_NULL = -1`, tested as `t < 0`.  Token id 0 is a REAL token.
 //   * the token's OWN eos does not cut its own context - only the predecessors are examined.
 //
-// All of those are asserted observable in `ple_parity.cpp` rather than trusted.
+// No test of its own asserts them: the rows' agreement with llama.cpp end to end holds them.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -128,14 +128,14 @@ void ple_dequant_row(int type, const uint8_t* row, float* out, int head_dim = PL
 /// row reads take ~0.6 s from the SSD.
 ///
 /// NEVER KEEP THE SHARD MAPPED WHILE READING IT DIRECT: a live section on the same file serializes the unbuffered
-/// reads (311 -> 1,575 us per token, upstream Strata's bench/results/2026-09-23-p2-ssd-direct). Direct mode drops its
-/// own mapping after the header parse; nothing else in the process may hold one.
+/// reads (a token's five times as long). Direct mode drops its own mapping after the header parse; nothing else in
+/// the process may hold one.
 enum class PleIo { Direct, Mmap, Ram };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
-    /// outstanding SSD reads: a window needs 16 a token, a prompt chunk 16 a token for all of its tokens (on this
-    /// PC's NVMe SSD 256 read a chunk's rows ~20% sooner than 64; 512 no sooner)
+    /// outstanding SSD reads: a window needs 16 a token, a prompt chunk 16 a token for all of its tokens (on an NVMe
+    /// SSD 256 read a chunk's rows ~20% sooner than 64; 512 no sooner)
     uint32_t max_inflight = 256;
     uint64_t cache_rows = 1u << 20;   ///< bounded row cache: 1,048,576 rows (~95 MB
                                       ///< of IQ4_NL, ~335 MB of BF16); 0 disables
@@ -209,10 +209,9 @@ private:
 
 // ================================ THE PLE GATHER'S PREFETCH ================================
 //
-// A token's sixteen rows read from the mapping are sixteen SEPARATE page faults into a 26.8 GB mapping, which measured
-// **2.10-2.61 ms per token** and is second only to the layer loop among the token's avoidable terms. The table
-// is 90 B per row, so the sixteen rows are 1,440 B - 0.5 MB/s, which is latency and not bandwidth, and it is
-// because the sixteen pages are taken one at a time. `PrefetchVirtualMemory` issues them in one call (Linux:
+// A token's sixteen rows read from the mapping are sixteen SEPARATE page faults into a 26.8 GB mapping: milliseconds
+// a token for 1,440 B (90 B a row), latency and not bandwidth, the sixteen pages taken one at a time when the table
+// is not in the file cache. `PrefetchVirtualMemory` issues them in one call (Linux:
 // `madvise(MADV_WILLNEED)` a row, on the system's page size), wherever the mapped rows are read: `ahead` (a decode
 // step's and the verify windows'), `gather_batch` (a window ahead).
 

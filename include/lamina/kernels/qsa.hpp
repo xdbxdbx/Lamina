@@ -17,9 +17,9 @@
 // it must be WRITTEN DOWN, because the alternatives index the same numbers and a mix-up is silent.
 //
 // K/V CACHE: FP16 here, paged, `[page][kv_head][page_size][head_dim]` with head_dim fastest.  fp16 against f32: 12
-// layers x 2 heads x 256 dims x 2 (K and V) x 2 B x 32768 = 805 MiB, against 1.6 GiB.  The page granule is coarse
-// (the shape's `page_size`): this engine serves a handful of sequences and not hundreds, so fine granularity buys
-// nothing and costs per-token indirection.  The physical row for logical cell `t` and head `h` is
+// layers (Flash-Next's) x 2 heads x 256 dims x 2 (K and V) x 2 B x 32768 = 768 MiB, against 1.5 GiB.  The page
+// granule is coarse (the shape's `page_size`): this engine serves a handful of sequences and not hundreds, so fine
+// granularity buys nothing and costs per-token indirection.  The physical row for logical cell `t` and head `h` is
 //
 //     page = table[t / page_size];  (page * n_head_kv + h) * page_size + (t % page_size)
 //
@@ -33,8 +33,8 @@
 // EXACTLY), because a different selected cell is a different attention input.  The key is a pooled MEAN of four raw
 // keys followed by a norm and a rotation, so an fp16 store perturbs every score by ~2^-11 relative, and the selection
 // boundary is exactly where that matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5
-// KiB/token over the 12 QSA layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  A narrower key would
-// have to be justified by a measured selection-flip rate against this baseline.  The RAW tail is fp32 too, only
+// KiB/token over Flash-Next's 12 QSA layers, i.e. 48 MiB at 32K: cheap next to a correctness contract.  A narrower key
+// would have to be justified by a measured selection-flip rate against this baseline.  The RAW tail is fp32 too, only
 // `idx_block - 1` rows, holding the keys through fp16 as the reference's cache does.
 #pragma once
 

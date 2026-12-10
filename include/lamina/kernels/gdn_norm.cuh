@@ -2,6 +2,8 @@
 // normalize its outputs apart (the decode step, the verify windows' and the prompts' norms, the qwen35 path's).
 #pragma once
 
+#include "lamina/kernels/activation.cuh"
+
 namespace lamina::kernels {
 
 /// A head's output o gated and RMS-normed: o * rsqrt(ss / 128 + eps) * gamma * gate(z), gate SiLU(z) (Qwen3.6,
@@ -10,8 +12,8 @@ namespace lamina::kernels {
 template <bool SILU>
 __device__ __forceinline__ float gdn_gated_norm(float o, float ss, float eps, float gamma, float z) {
     const float scale = rsqrtf(ss / 128.0f + eps);
-    if constexpr (SILU) return o * scale * gamma * (z / (1.0f + __expf(-z)));
-    else return o * scale * gamma * (1.0f / (1.0f + __expf(-z)));
+    if constexpr (SILU) return o * scale * gamma * silu_rn(z);
+    else return o * scale * gamma * sigmoid_rn(z);
 }
 
 }   // namespace lamina::kernels

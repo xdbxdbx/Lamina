@@ -68,6 +68,106 @@ template <int MT, int NT, int WM, int WN, int BK, int ST> constexpr int tc_smem_
     return gemm_plan::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}.smem();
 }
 
+/// tc_block's sums out, a lane's rows tl + 16 i and tl + 16 i + 8 and columns nl + 8 j and nl + 8 j + 1: inside the
+/// product, unscaled and aligned, as float pairs
+template <int MT, int NT>
+__device__ __forceinline__ void tc_store_pairs(const float (&acc)[MT][2 * NT][4], float* y, long long ldy, int tl,
+                                               int nl) {
+    float* const yb = y + (long long) tl * ldy + nl;
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float* const yr = yb + (long long) (mt * 16 + h * 8) * ldy;
+#pragma unroll
+            for (int j = 0; j < 2 * NT; ++j)
+                *reinterpret_cast<float2*>(yr + j * 8) = make_float2(acc[mt][j][h * 2], acc[mt][j][h * 2 + 1]);
+        }
+}
+/// The same scaled, alpha times the sums plus beta times Y: floats
+template <int MT, int NT>
+__device__ __forceinline__ void tc_store_f32(const float (&acc)[MT][2 * NT][4], float* yf, long long ldy, int T, int N,
+                                             int tl, int nl, float alpha, float beta, bool pair) {
+    // a group of 16 rows' values of Y are read before any of them is stored (beta), so the loads are in flight
+    // together: a product of a short K is its outputs' bytes, and a load that waits for the store before it costs the
+    // block its latency a fragment
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        float2 o[2][2 * NT];
+        if (beta != 0.0f) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int t = tl + mt * 16 + h * 8;
+#pragma unroll
+                for (int j = 0; j < 2 * NT; ++j) {
+                    const int n = nl + j * 8;
+                    o[h][j] = make_float2(0.0f, 0.0f);
+                    if (t >= T || n >= N) continue;
+                    const float* const y = yf + (long long) t * ldy + n;
+                    if (n + 1 < N && pair) {
+                        o[h][j] = *reinterpret_cast<const float2*>(y);
+                    } else {
+                        o[h][j].x = y[0];
+                        if (n + 1 < N) o[h][j].y = y[1];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = tl + mt * 16 + h * 8;
+            if (t >= T) continue;
+#pragma unroll
+            for (int j = 0; j < 2 * NT; ++j) {
+                const int n = nl + j * 8;
+                if (n >= N) continue;
+                float v0 = acc[mt][j][h * 2] * alpha, v1 = acc[mt][j][h * 2 + 1] * alpha;
+                if (beta != 0.0f) {
+                    v0 += beta * o[h][j].x;
+                    v1 += beta * o[h][j].y;
+                }
+                float* const y = yf + (long long) t * ldy + n;
+                if (n + 1 < N && pair) {
+                    *reinterpret_cast<float2*>(y) = make_float2(v0, v1);
+                } else {
+                    y[0] = v0;
+                    if (n + 1 < N) y[1] = v1;
+                }
+            }
+        }
+    }
+}
+/// and halves
+template <int MT, int NT>
+__device__ __forceinline__ void tc_store_f16(const float (&acc)[MT][2 * NT][4], __half* yh, long long ldy, int T, int N,
+                                             int tl, int nl, float alpha, float beta, bool pair) {
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = tl + mt * 16 + h * 8;
+            if (t >= T) continue;
+#pragma unroll
+            for (int j = 0; j < 2 * NT; ++j) {
+                const int n = nl + j * 8;
+                if (n >= N) continue;
+                float v0 = acc[mt][j][h * 2] * alpha, v1 = acc[mt][j][h * 2 + 1] * alpha;
+                const bool two = n + 1 < N;
+                __half* const y = yh + (long long) t * ldy + n;
+                if (beta != 0.0f) {
+                    v0 += beta * __half2float(y[0]);
+                    if (two) v1 += beta * __half2float(y[1]);
+                }
+                if (two && pair) {
+                    *reinterpret_cast<__half2*>(y) = __floats2half2_rn(v0, v1);
+                } else {
+                    y[0] = __float2half_rn(v0);
+                    if (two) y[1] = __float2half_rn(v1);
+                }
+            }
+        }
+}
+
 /// A block's product: rows t0 .. t0 + BM of x against rows n0 .. n0 + BN of w over k in [kb, ke), into y.
 ///
 /// A tensor unit takes one product of its warp at a time and whatever the warp issues between two products keeps it
@@ -242,96 +342,9 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
     // ---- the sums out: a lane holds rows lane / 4 and lane / 4 + 8 of each 16, two columns of each 8
     const bool half = (flags & kYHalf) != 0, pair = (flags & kYPair) != 0;
     const int tl = t0 + wm * 16 * MT + (lane >> 2), nl = n0 + wn * 16 * NT + (lane & 3) * 2;
-    if (inside && !half && pair && alpha == 1.0f && beta == 0.0f) {
-        float* const yb = (float*) yv + (long long) tl * ldy + nl;
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                float* const yr = yb + (long long) (mt * 16 + h * 8) * ldy;
-#pragma unroll
-                for (int j = 0; j < 2 * NT; ++j)
-                    *reinterpret_cast<float2*>(yr + j * 8) = make_float2(acc[mt][j][h * 2], acc[mt][j][h * 2 + 1]);
-            }
-        return;
-    }
-    if (!half) {
-        // floats: a group of 16 rows' values of Y are read before any of them is stored (beta), so the loads are in
-        // flight together - a product of a short K is its outputs' bytes, and a load that waits for the store before
-        // it costs the block its latency a fragment
-        float* const yf = (float*) yv;
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            float2 o[2][2 * NT];
-            if (beta != 0.0f) {
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const int t = tl + mt * 16 + h * 8;
-#pragma unroll
-                    for (int j = 0; j < 2 * NT; ++j) {
-                        const int n = nl + j * 8;
-                        o[h][j] = make_float2(0.0f, 0.0f);
-                        if (t >= T || n >= N) continue;
-                        const float* const y = yf + (long long) t * ldy + n;
-                        if (n + 1 < N && pair) {
-                            o[h][j] = *reinterpret_cast<const float2*>(y);
-                        } else {
-                            o[h][j].x = y[0];
-                            if (n + 1 < N) o[h][j].y = y[1];
-                        }
-                    }
-                }
-            }
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int t = tl + mt * 16 + h * 8;
-                if (t >= T) continue;
-#pragma unroll
-                for (int j = 0; j < 2 * NT; ++j) {
-                    const int n = nl + j * 8;
-                    if (n >= N) continue;
-                    float v0 = acc[mt][j][h * 2] * alpha, v1 = acc[mt][j][h * 2 + 1] * alpha;
-                    if (beta != 0.0f) {
-                        v0 += beta * o[h][j].x;
-                        v1 += beta * o[h][j].y;
-                    }
-                    float* const y = yf + (long long) t * ldy + n;
-                    if (n + 1 < N && pair) {
-                        *reinterpret_cast<float2*>(y) = make_float2(v0, v1);
-                    } else {
-                        y[0] = v0;
-                        if (n + 1 < N) y[1] = v1;
-                    }
-                }
-            }
-        }
-        return;
-    }
-#pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int t = tl + mt * 16 + h * 8;
-            if (t >= T) continue;
-#pragma unroll
-            for (int j = 0; j < 2 * NT; ++j) {
-                const int n = nl + j * 8;
-                if (n >= N) continue;
-                float v0 = acc[mt][j][h * 2] * alpha, v1 = acc[mt][j][h * 2 + 1] * alpha;
-                const bool two = n + 1 < N;
-                __half* const y = (__half*) yv + (long long) t * ldy + n;
-                if (beta != 0.0f) {
-                    v0 += beta * __half2float(y[0]);
-                    if (two) v1 += beta * __half2float(y[1]);
-                }
-                if (two && pair) {
-                    *reinterpret_cast<__half2*>(y) = __floats2half2_rn(v0, v1);
-                } else {
-                    y[0] = __float2half_rn(v0);
-                    if (two) y[1] = __float2half_rn(v1);
-                }
-            }
-        }
+    if (inside && !half && pair && alpha == 1.0f && beta == 0.0f) tc_store_pairs<MT, NT>(acc, (float*) yv, ldy, tl, nl);
+    else if (!half) tc_store_f32<MT, NT>(acc, (float*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
+    else tc_store_f16<MT, NT>(acc, (__half*) yv, ldy, T, N, tl, nl, alpha, beta, pair);
 }
 
 template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL = false, int DBG = 0>
@@ -497,6 +510,81 @@ template <int GM, int GN, int TM, int TN, int ST> constexpr int sg_smem_bytes() 
     return gemm_plan::SgForm{GM, GN, TM, TN, ST, {}, {}}.smem();
 }
 
+/// sg_block's k step: k by k, every sum once a k (a sum's next term never waits for its last)
+template <int TM, int TN>
+__device__ __forceinline__ void sg_fma4(float (&acc)[TM][TN], const float4 (&av)[TM], const float4 (&bv)[TN]) {
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+}
+/// sg_block's sums out inside the product, a thread's TM x TN at yb (rows ldy apart), alpha times the sums plus beta
+/// times Y: four values a store, a warp's a row's contiguous bytes; with beta a few rows' values of Y read before any
+/// is stored (the loads in flight together: a product of a short K is its outputs' bytes)
+template <int TM, int TN>
+__device__ __forceinline__ void sg_store_quads(const float (&acc)[TM][TN], float* yb, long long ldy, float alpha,
+                                               float beta) {
+    constexpr int JQ = TN / 4, RB = 8 / JQ < TM ? (8 / JQ > 0 ? 8 / JQ : 1) : TM;
+#pragma unroll
+    for (int i0 = 0; i0 < TM; i0 += RB) {
+        float4 o[RB][JQ];
+        if (beta != 0.0f) {
+#pragma unroll
+            for (int i = 0; i < RB; ++i)
+#pragma unroll
+                for (int q = 0; q < JQ; ++q)
+                    if (i0 + i < TM)
+                        o[i][q] = *reinterpret_cast<const float4*>(yb + (long long) (i0 + i) * ldy + q * 4);
+        }
+#pragma unroll
+        for (int i = 0; i < RB; ++i)
+#pragma unroll
+            for (int q = 0; q < JQ; ++q) {
+                if (i0 + i >= TM) continue;
+                float4 v = make_float4(acc[i0 + i][q * 4] * alpha, acc[i0 + i][q * 4 + 1] * alpha,
+                                       acc[i0 + i][q * 4 + 2] * alpha, acc[i0 + i][q * 4 + 3] * alpha);
+                if (beta != 0.0f) {
+                    v.x += beta * o[i][q].x;
+                    v.y += beta * o[i][q].y;
+                    v.z += beta * o[i][q].z;
+                    v.w += beta * o[i][q].w;
+                }
+                *reinterpret_cast<float4*>(yb + (long long) (i0 + i) * ldy + q * 4) = v;
+            }
+    }
+}
+/// The same from Y's row tr and column nc, one value a store, none past row T or column N
+template <int TM, int TN>
+__device__ __forceinline__ void sg_store(const float (&acc)[TM][TN], float* y, long long ldy, int T, int N, int tr,
+                                         int nc, float alpha, float beta) {
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        const int t = tr + i;
+        if (t >= T) continue;
+#pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            const int n = nc + j;
+            if (n >= N) continue;
+            float* const o = y + (long long) t * ldy + n;
+            float v = acc[i][j] * alpha;
+            if (beta != 0.0f) v += beta * *o;
+            *o = v;
+        }
+    }
+}
+
 template <int GM, int GN, int TM, int TN, int ST, bool PL>
 __device__ __forceinline__ void sg_block(const float* __restrict__ x, const float* __restrict__ w,
                                          float* __restrict__ y, long long ldx, long long ldy, int T, int N, int K,
@@ -574,77 +662,18 @@ __device__ __forceinline__ void sg_block(const float* __restrict__ x, const floa
 #pragma unroll
             for (int j = 0; j < TN; ++j)
                 bv[j] = *reinterpret_cast<const float4*>(buf + (BM + tn + j) * BK + (kq ^ sb) * 4);
-            // k by k, every sum once a k: a sum's next term never waits for its last
-#pragma unroll
-            for (int i = 0; i < TM; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].x, bv[j].x, acc[i][j]);
-#pragma unroll
-            for (int i = 0; i < TM; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].y, bv[j].y, acc[i][j]);
-#pragma unroll
-            for (int i = 0; i < TM; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].z, bv[j].z, acc[i][j]);
-#pragma unroll
-            for (int i = 0; i < TM; ++i)
-#pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = fmaf(av[i].w, bv[j].w, acc[i][j]);
+            sg_fma4<TM, TN>(acc, av, bv);
         }
         if constexpr (!PL) cp_commit();
         b = b == ST - 1 ? 0 : b + 1;
     }
     if constexpr (TN % 4 == 0) {
         if (quad && inside) {
-            // four values a store, a warp's a row's contiguous bytes; with beta a few rows' values of Y read before
-            // any is stored (the loads in flight together: a product of a short K is its outputs' bytes)
-            constexpr int JQ = TN / 4, RB = 8 / JQ < TM ? (8 / JQ > 0 ? 8 / JQ : 1) : TM;
-            float* const yb = y + (long long) (t0 + tm) * ldy + n0 + tn;
-#pragma unroll
-            for (int i0 = 0; i0 < TM; i0 += RB) {
-                float4 o[RB][JQ];
-                if (beta != 0.0f) {
-#pragma unroll
-                    for (int i = 0; i < RB; ++i)
-#pragma unroll
-                        for (int q = 0; q < JQ; ++q)
-                            if (i0 + i < TM)
-                                o[i][q] = *reinterpret_cast<const float4*>(yb + (long long) (i0 + i) * ldy + q * 4);
-                }
-#pragma unroll
-                for (int i = 0; i < RB; ++i)
-#pragma unroll
-                    for (int q = 0; q < JQ; ++q) {
-                        if (i0 + i >= TM) continue;
-                        float4 v = make_float4(acc[i0 + i][q * 4] * alpha, acc[i0 + i][q * 4 + 1] * alpha,
-                                               acc[i0 + i][q * 4 + 2] * alpha, acc[i0 + i][q * 4 + 3] * alpha);
-                        if (beta != 0.0f) {
-                            v.x += beta * o[i][q].x;
-                            v.y += beta * o[i][q].y;
-                            v.z += beta * o[i][q].z;
-                            v.w += beta * o[i][q].w;
-                        }
-                        *reinterpret_cast<float4*>(yb + (long long) (i0 + i) * ldy + q * 4) = v;
-                    }
-            }
+            sg_store_quads<TM, TN>(acc, y + (long long) (t0 + tm) * ldy + n0 + tn, ldy, alpha, beta);
             return;
         }
     }
-#pragma unroll
-    for (int i = 0; i < TM; ++i) {
-        const int t = t0 + tm + i;
-        if (t >= T) continue;
-#pragma unroll
-        for (int j = 0; j < TN; ++j) {
-            const int n = n0 + tn + j;
-            if (n >= N) continue;
-            float* const o = y + (long long) t * ldy + n;
-            float v = acc[i][j] * alpha;
-            if (beta != 0.0f) v += beta * *o;
-            *o = v;
-        }
-    }
+    sg_store<TM, TN>(acc, y, ldy, T, N, t0 + tm, n0 + tn, alpha, beta);
 }
 
 template <int GM, int GN, int TM, int TN, int ST, bool PL = false>

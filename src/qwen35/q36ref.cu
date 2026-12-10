@@ -34,6 +34,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/family_layout.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
@@ -58,6 +59,8 @@ namespace {
 using lamina::GgmlType;
 using lamina::kQ8_0Bytes;
 using lamina::kernels::f32_from_f16;
+using lamina::kernels::sigmoid_expf;
+using lamina::kernels::silu_expf;
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -192,8 +195,6 @@ __global__ void k_rms(const float* x, const float* w, float* y, int n, float eps
     for (int i = threadIdx.x; i < n; i += blockDim.x) yg[i] = xg[i] * r * (w ? w[i] : 1.0f);
 }
 
-__device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
 
 /// The causal 4-tap conv over the 8192 qkv channels with its 3-input state, then SiLU; the state moves by one.
@@ -205,7 +206,7 @@ __global__ void k_conv(const float* qkv, float* state, const float* w, float* ou
     acc += qkv[c] * w[(size_t) c * K + K - 1];
     for (int k = 0; k < K - 2; ++k) state[(size_t) k * C + c] = state[(size_t) (k + 1) * C + c];
     state[(size_t) (K - 2) * C + c] = qkv[c];
-    out[c] = silu(acc);
+    out[c] = silu_expf(acc);
 }
 
 /// One gated delta-rule step per V head (grid = HV, block = D = 128): S[i][j] row i owned by thread i.
@@ -222,7 +223,7 @@ __global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bia
     k[i] = ki / sqrtf(kn + eps);
     __syncthreads();
     const float g = expf(softplus(alpha[h] + dt_bias[h]) * ssm_a[h]);
-    const float b = sigm(beta_raw[h]);
+    const float b = sigmoid_expf(beta_raw[h]);
     float* Si = S + ((size_t) h * D + i) * D;
     float sk = 0.f;
     for (int j = 0; j < D; ++j) {
@@ -244,7 +245,7 @@ __global__ void k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a,
     const int h = threadIdx.x;
     if (h >= HV) return;
     alpha[h] = softplus(alpha[h] + dt_bias[h]) * ssm_a[h];
-    beta[h] = sigm(beta[h]);
+    beta[h] = sigmoid_expf(beta[h]);
 }
 
 /// o = rms(o) * w * silu(z), per V head (grid = HV, block = D).
@@ -253,7 +254,7 @@ __global__ void k_gated_norm(float* o, const float* w, const float* z, int D, fl
     float* oh = o + (size_t) blockIdx.x * D;
     const float v = oh[threadIdx.x];
     const float s = block_sum(v * v, sh);
-    oh[threadIdx.x] = v / sqrtf(s / (float) D + eps) * w[threadIdx.x] * silu(z[blockIdx.x * D + threadIdx.x]);
+    oh[threadIdx.x] = v / sqrtf(s / (float) D + eps) * w[threadIdx.x] * silu_expf(z[blockIdx.x * D + threadIdx.x]);
 }
 
 /// The attention layer's per-token preparation: q (from the [q | gate] pairs) and k RMS-normed per head with their
@@ -325,13 +326,13 @@ __global__ void k_attn(const float* q, const float* kc, const float* vc, const f
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float acc = 0.f;
         for (int p = 0; p < n_pos; ++p) acc += sc[p] * vc[((size_t) kvh * ctx + p) * D + i];
-        out[(size_t) h * D + i] = acc / sum * sigm(gate[(size_t) h * D + i]);
+        out[(size_t) h * D + i] = acc / sum * sigmoid_expf(gate[(size_t) h * D + i]);
     }
 }
 
 __global__ void k_swiglu(const float* g, const float* u, float* h, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = silu(g[i]) * u[i];
+    if (i < n) h[i] = silu_expf(g[i]) * u[i];
 }
 __global__ void k_add(float* x, const float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -343,7 +344,7 @@ __global__ void k_moe_sum(float* x, const float* y, const float* w, int k, const
     if (i >= n) return;
     float acc = 0.f;
     for (int s = 0; s < k; ++s) acc += w[s] * y[(size_t) s * n + i];
-    x[i] += acc + sigm(gs[0]) * ys[i];
+    x[i] += acc + sigmoid_expf(gs[0]) * ys[i];
 }
 
 // ------------------------------------------------------------------------------------------------ the model

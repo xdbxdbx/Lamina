@@ -1,8 +1,8 @@
 // include/lamina/kernels/rope_scaling.hpp - rope scaling: extending the context past the trained one.
 //
-// WHAT IT IS.  The artifact's RoPE is trained over `orig_ctx` positions (the artifact ships no
-// `rope.scaling` keys, so this is a pure runtime feature).  Scaling re-uses positions past that by
-// rescaling the rotation angles.  Three types, the llama.cpp set:
+// WHAT IT IS.  The model's RoPE is trained over `orig_ctx` positions (the file's context length unless
+// --yarn-orig-ctx names another).  Scaling re-uses positions past that by rescaling the rotation angles; the
+// Flash-Next path's command line sets it (it reads no `rope.scaling` keys).  Three types, the llama.cpp set:
 //
 //   none    freq_scale 1, no correction                      - today's behaviour, exactly
 //   linear  Position Interpolation: angles shrunk by 1/factor - every position fits again, all
@@ -11,8 +11,9 @@
 //           pairs are interpolated, and the pairs in between blend - plus a magnitude correction
 //           `mscale` that keeps the attention temperature where training put it
 //
-// THE MATH IS GGML'S, TRANSCRIBED, NOT RE-DERIVED.  ggml at llama.cpp 3cf03257 (ggml.c, ggml-cuda/rope.cu) is the
-// numerical contract (the same standing `native_rope.cu` declares): ramp, correction dims, the
+// THE MATH IS GGML'S, TRANSCRIBED, NOT RE-DERIVED.  ggml (ggml.c, ggml-cuda/rope.cu; transcribed at llama.cpp
+// 3cf03257, the same in the build's ggml, which truncates the correction dims by default as that commit always did)
+// is the numerical contract (the same standing `native_rope.cu` declares): ramp, correction dims, the
 // interpolation mix and the mscale formula below are line-for-line that source, with the MIT
 // attribution at each helper.  The one deliberate deviation is bookkeeping: ggml's device kernel
 // speaks in even dim indices (`i0`) and halves them inside the ramp, while every Lamina rope kernel
@@ -53,12 +54,12 @@ struct RopeKernelArgs {
     float attn_factor = 1.0f;
 };
 
-/// The one rope configuration, as the CLI flag family and the (future) GGUF rope keys resolve to.
+/// The Flash-Next path's rope configuration, as its command line resolves it (--rope-scaling and its knobs).
 ///
 /// Default-constructed: no scaling (freq_scale 1, mscale 1, no correction).
 struct RopeScaling {
     RopeScalingType type = RopeScalingType::None;
-    double freq_base = 1e7;     ///< `rope.freq_base` (the artifact's)
+    double freq_base = 1e7;     ///< `--rope-freq-base`, else 1e7 (the file's rope.freq_base is not read)
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
     double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)

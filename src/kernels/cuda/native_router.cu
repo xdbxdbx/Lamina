@@ -1,5 +1,5 @@
 // Adapted from topk-moe.cu/common.cuh in llama.cpp
-// 3cf03257f219afbe7334045ff7c6a06ac68c627d; finite F32, 512-expert/10-output path.
+// 3cf03257f219afbe7334045ff7c6a06ac68c627d; finite F32, the routings of native_router.hpp's entry points.
 // MIT License
 // Copyright (c) 2023-2026 The ggml authors
 //
@@ -25,6 +25,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/order_key.cuh"
@@ -41,10 +42,8 @@
 namespace lamina::kernels {
 namespace {
 
-constexpr int kExperts = 512, kTopK = 10;   // Flash-Next's routed experts and a token's picks: native_router_top10's
-static_assert(kExperts == lamina::core::kCompiledGeometry.n_expert &&
-                  kTopK == lamina::core::kCompiledGeometry.n_expert_used,
-              "the router is compiled for core/geometry.hpp");
+constexpr float kBiasRate = 0.125f;   // the prediction bias's step: an eighth of a window's mean error a window
+static_assert(kRoutePrunedExperts == kRouteA3BExperts, "the bias update's smaller instance serves both routings");
 // One token, one warp: NE logits -> the top K ids and weights; ids2 and weights2 take copies when given.  The logits
 // load through the L2 (another block may have written them).  Each round takes the largest probability and, among
 // equal ones, the lowest expert (a lane's own best, then two warp reductions); only the winning lane rescans.
@@ -357,32 +356,35 @@ bool overlap(const void* a, size_t an, const void* b, size_t bn) {
 }
 }   // namespace
 bool native_router_topk_supported(int n_expert, int k) {
-    return (n_expert == kExperts && k == kTopK) || (n_expert == 256 && k == 8);
+    return (n_expert == kRouteExperts && k == kRoutePicks) || (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
 }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream) {
-    if (n_expert == kExperts && k == kTopK) {   // Flash-Next's kernels, unchanged
+    if (n_expert == kRouteExperts && k == kRoutePicks) {   // Flash-Next's kernels, unchanged
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;
     }
-    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
-        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
-        !valid(weights, (size_t) n_tok * k * 4))
-        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+    const size_t nl = (size_t) n_tok * n_expert * 4, no = (size_t) n_tok * k * 4;
+    if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) || !valid(logits, nl) || !valid(ids, no) ||
+        !valid(weights, no) || overlap(logits, nl, ids, no) || overlap(logits, nl, weights, no) ||
+        overlap(ids, no, weights, no))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k), aligned buffers and "
+                                    "disjoint outputs");
+    route_topk<kRouteA3BExperts, kRouteA3BPicks>
+        <<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights,
+                                                                                              n_tok);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_topk: %s", cudaGetErrorString(error));
 }
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
-    constexpr size_t nl = kExperts * 4, no = kTopK * 4;
+    constexpr size_t nl = kRouteExperts * 4, no = kRoutePicks * 4;
     if (!stream || !valid(logits, nl) || !valid(ids, no) || !valid(weights, no) || overlap(logits, nl, ids, no) ||
         overlap(logits, nl, weights, no) || overlap(ids, no, weights, no))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<kExperts, kTopK><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    route<kRouteExperts, kRoutePicks><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_top10: %s", cudaGetErrorString(error));
 }
 void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || !with_routing(a.n_expert, a.k, [](auto, auto) {}) ||
@@ -409,22 +411,23 @@ void verify_router(const VerifyRouterArgs& a, void* stream) {
         }
     });
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("verify_router: %s", cudaGetErrorString(error));
 }
 void verify_router_bias_update(const float* logits, const float* predicted, int n_tok, float* bias, void* stream,
                                int n_expert) {
     if (!stream || n_tok < 1 || n_tok > kMmvqMaxCols || !logits || !predicted || !bias ||
-        (n_expert != 512 && n_expert != 256))
+        (n_expert != kRouteExperts && n_expert != kRouteA3BExperts))
         throw std::invalid_argument("verify_router_bias_update: 1..8 tokens, 512 or 256 experts and buffers");
     const auto st = static_cast<cudaStream_t>(stream);
-    const float scale = 0.125f / (float) n_tok;
-    if (n_expert == 512) bias_update<512><<<1, 512, 0, st>>>(logits, predicted, n_tok, scale, bias);
-    else bias_update<256><<<1, 256, 0, st>>>(logits, predicted, n_tok, scale, bias);
+    const float scale = kBiasRate / (float) n_tok;
+    if (n_expert == kRouteExperts)
+        bias_update<kRouteExperts><<<1, kRouteExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
+    else bias_update<kRouteA3BExperts><<<1, kRouteA3BExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("verify_router_bias_update: %s", cudaGetErrorString(error));
 }
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    native_router_route_multi(logits, ids, weights, kExperts, kTopK, n_tok, stream);
+    native_router_route_multi(logits, ids, weights, kRouteExperts, kRoutePicks, n_tok, stream);
 }
 void native_router_route_multi(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                                void* stream) {
@@ -440,6 +443,6 @@ void native_router_route_multi(const float* logits, int32_t* ids, float* weights
         route<ne, tk><<<unsigned(n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     });
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_router_route_multi: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

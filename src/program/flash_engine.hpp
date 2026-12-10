@@ -61,8 +61,11 @@ public:
         ~JoinOnExit() { join(); }
     };
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
-        lamina::core::SessionState& s;
+        explicit SessionFree(lamina::core::SessionState& state) : s(state) {}
+        SessionFree(const SessionFree&) = delete;   // (a copy's end would free the session it still names)
+        SessionFree& operator=(const SessionFree&) = delete;
         ~SessionFree() { lamina::core::session_free(s); }
+        lamina::core::SessionState& s;
     };
     /// --dump-routing's file, closed at every return (lamina's process starts the engine again after an unload)
     struct FileClose {
@@ -149,6 +152,19 @@ public:
     lamina::core::ExpertSource* srcp = nullptr;
     uint64_t ple_ram = 0;   // --ple-io ram: the PLE table's bytes in RAM beside the arena
     lamina::core::MtpDrafter mtp;
+    /// --batch: a lane, one more session beside `ss` (make_lanes), with --batch-mtp its own drafter over the draft
+    /// layer's weights, and its copy of a lane window's final rows it drafts from
+    struct Lane {
+        lamina::core::DeviceBuffer buf;   // the session's arena
+        lamina::core::SessionState ss;
+        std::optional<SessionFree> free;
+        std::unique_ptr<lamina::core::MtpDrafter> mtp;
+        lamina::core::DeviceBuffer rows;   // max_window x hc x n_embd floats (the drafter's window_R)
+        /// --vision: its cells' rotary positions (mrope.hpp's table, `mrope_host`'s size): its conversation's, which
+        /// the engine's own table holds only while that conversation's request is read
+        lamina::core::DeviceBuffer positions;
+    };
+    std::vector<std::unique_ptr<Lane>> lanes;   // (after the drafter: theirs borrow its weights, and go first)
     std::optional<lamina::kernels::cpu::CorePlacement> placement;
     std::optional<lamina::kernels::cpu::ExpertPool> pool;
     std::optional<lamina::kernels::cpu::HostPin> host_pin;   // the core the workers leave it
@@ -224,6 +240,7 @@ private:
     int open_ple();        ///< the PLE
     int place_experts();   ///< the experts in RAM: the vram-only pins, the arena and its loads
     int load_drafter();    ///< the MTP draft layer
+    int make_lanes();      ///< --batch: the lanes' sessions and drafters, before the expert cache takes the VRAM left
     int probe_tiers();     ///< the GPU tiers' probe: the ones that run, auto's order, each card's settings
     int make_host();       ///< the host: the PLE table's RAM load, the CPU pool and its cores, the head
     int size_cache();      ///< the main GPU's expert cache

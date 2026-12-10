@@ -7,8 +7,6 @@
 
 constexpr int kGemvRows = kThreads / 32;   // the warp-a-row kernels' rows a block of kThreads
 
-__device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
 
 __device__ float block_sum(float v, float* sh) {
@@ -66,7 +64,7 @@ __global__ void k_moe_out(float* x, const float* parts, const int32_t* prow, con
         pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
     __syncthreads();
     const float* wr = wts + (size_t) t * K_;
-    const float gs = sigm(sgate[(size_t) t * sg_stride]);
+    const float gs = sigmoid_expf(sgate[(size_t) t * sg_stride]);
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         float acc = wr[0] * pk[0][i];
@@ -101,12 +99,12 @@ __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const
     acc = warp_sum(acc);
     if (lane != 0) return;
     if (dab != nullptr) acc += dab[(size_t) blockIdx.y * 2 * HV + o];
-    if (isb) beta[(size_t) blockIdx.y * HV + r] = sigm(acc);
+    if (isb) beta[(size_t) blockIdx.y * HV + r] = sigmoid_expf(acc);
     else alpha[(size_t) blockIdx.y * HV + r] = softplus(acc + dt[r]) * ssm_a[r];
 }
 __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = silu(g[i]) * u[i];
+    if (i < n) h[i] = silu_expf(g[i]) * u[i];
 }
 /// y[t][o] = W[o] . x[t] for f32 W [n_out][n_in], n_in a multiple of 128: one warp per row, float4 loads, 8 rows per
 /// block (grid (ceil(n_out / 8), T)).
@@ -131,7 +129,7 @@ __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, floa
     if (i >= HV * T) return;
     const int h = i % HV;
     alpha[i] = softplus(alpha[i] + dt[h]) * ssm_a[h];
-    beta[i] = sigm(beta[i]);
+    beta[i] = sigmoid_expf(beta[i]);
 }
 
 /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
@@ -264,10 +262,10 @@ __global__ void __launch_bounds__(256) k_attn_dec(const float* q, const __half* 
             const uint4* s4 = reinterpret_cast<const uint4*>(src);
             for (int i = threadIdx.x; i < n * HD / 8; i += blockDim.x) {
                 const uint4 u = s4[(size_t) base * (HD / 8) + i];
-                const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-                const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-                const float2 c2 = __half22float2(*reinterpret_cast<const __half2*>(&u.z));
-                const float2 d = __half22float2(*reinterpret_cast<const __half2*>(&u.w));
+                const float2 a = __half22float2(lamina::kernels::half2_from_bits(u.x));
+                const float2 b = __half22float2(lamina::kernels::half2_from_bits(u.y));
+                const float2 c2 = __half22float2(lamina::kernels::half2_from_bits(u.z));
+                const float2 d = __half22float2(lamina::kernels::half2_from_bits(u.w));
                 tile4[2 * i] = make_float4(a.x, a.y, b.x, b.y);
                 tile4[2 * i + 1] = make_float4(c2.x, c2.y, d.x, d.y);
             }
@@ -377,7 +375,7 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
         den += w * pl[o];
     }
     const size_t gi = ((size_t) t * H + h) * HD + d;
-    out[gi] = num / den * sigm(gate[gi]);
+    out[gi] = gated(num / den, gate[gi]);
 }
 
 // (the routed entries' grouping per expert, the CPU pool's rows and picture rows: lamina/kernels/expert_groups.cuh)
@@ -613,7 +611,7 @@ __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv,
         v0 = v1;
         v1 = v2;
         v2 = x;
-        float y = sum / (1.0f + __expf(-sum));
+        float y = silu_rn(sum);
         if (qk) {
             y *= rsqrtf(block128_sum(y * y, part) + eps);
             __syncthreads();   // every thread has read `part` before the next token writes it

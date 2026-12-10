@@ -1,6 +1,6 @@
-// tests/kernels/dequant_q8_0_identity.cu - the coalesced Q8_0 dequant (upstream #1720) against the per-block kernel it
-// replaces: an output 16-byte aligned takes the new kernel, one shifted by an element takes the old one, and the
-// two must be the same FP16 bytes.  Prints each path's time.  Exit 0 when they match.
+// tests/kernels/dequant_q8_0_identity.cu - the coalesced Q8_0 dequant (upstream #1720) against the per-block kernel:
+// an output 16-byte aligned takes the coalesced kernel, one shifted by an element the per-block one, and the two
+// must be the same FP16 bytes.  Prints each path's time.  Exit 0 when they match.
 #include "lamina/kernels/dequant_f16.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -24,10 +24,11 @@ uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff);
 /// host blob the kernel reads over PCIe); its entries are [grp_start[g], grp_start[g+1]) with ent_tok (the token
 /// whose activation row of x_q8_0/x_scales it reads) and ent_dst (its row of `out`).  Each row of a blob is read
 /// once for all of its entries.  Counts are read from device memory; an entry's result does not depend on its group.
-/// x_q8_0 and x_scales as quantize_q8_0_scaled writes them (the kernels multiply by the fp32 scales; null stops the
-/// process).  x_q8_0 and scratch 4-byte aligned, every blob 8-byte aligned (the activations are read as aligned
-/// words, the codes as uint2); unaligned activations or scratch stop the process.
-/// Flash-Next's widths alone (n_embd 2560, n_ff 640): another `shape` (core::kCompiledShapes) stops the process.
+/// x_q8_0 and x_scales as quantize_q8_0_scaled writes them (the kernels multiply by the fp32 scales; null scales are
+/// refused).  x_q8_0 and scratch 4-byte aligned, every blob 8-byte aligned (the activations are read as aligned
+/// words, the codes as uint2); unaligned activations or scratch are refused.
+/// Flash-Next's widths alone (n_embd 2560, n_ff 640): another `shape` (core::kCompiledShapes) is refused.
+/// A refusal throws std::invalid_argument.
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,

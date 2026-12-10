@@ -5,7 +5,9 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -26,10 +28,10 @@ constexpr int kMoeOutSmallN = 2048;         // k_moe_out_small's row at most (vv
 constexpr int kMoeOutSmallThreads = 1024;   // its block
 constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
 
+using lamina::kernels::q8_1_warp_block;
+using lamina::kernels::sigmoid_expf;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math
 // (CMakeLists.txt); this file is not, so on CUDA the division and the exponential they use are spelled out as the
@@ -52,20 +54,10 @@ __device__ __forceinline__ float frcp_fm(float a) { return 1.0f / a; }
 __device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
 #endif
 
-/// One lane's element `v` of a 32-element q8_1 block (the warp is the block): native_quantize_q8_1_kernel's body.
-/// `y` points at the row's blocks, `i` is the element index within the row.
-__device__ __forceinline__ void q8_store(BlockQ8_1* __restrict__ y, int i, float v, int lane) {
-    const float amax = warp_max(fabsf(v));
-    const float d = lamina::kernels::q8_1_finite(fdiv_fm(amax, 127.0f));
-    int8_t q = 0;   // lamina::kernels::q8_1_quant with the division of the fast-math TU
-    if (amax != 0.0f) {
-        const float qf = roundf(fdiv_fm(v, d));
-        q = (int8_t) (qf > 127.0f ? 127.0f : qf < -127.0f ? -127.0f : qf);
-    }
-    const half2 ds = lamina::kernels::q8_1_warp_ds(d, q);
-    y[i >> 5].qs[lane] = q;
-    if (lane == 0) y[i >> 5].ds = ds;
-}
+/// q8_1_warp_block's division as the fast-math files have it (native_quantize_q8_1's): div.approx.ftz
+struct DivFm {
+    __device__ __forceinline__ float operator()(float a, float b) const { return fdiv_fm(a, b); }
+};
 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.
 constexpr int kAddRmsThreads = 256;   // k_add_rms_q's block
@@ -93,8 +85,9 @@ __global__ void __launch_bounds__(kAddRmsThreads) k_add_rms_q(float* x, const fl
         const float hv = __fmul_rn(__fmul_rn(xr[i], r), w[i]);   // no FMA with the quantizer's
                                                                  // sums: the old h was stored first
         hr[i] = hv;
-        q8_store(qr, i, ((volatile float*) hr)[i], threadIdx.x & 31);   // the stored value, as the
-                                                                        // standalone quantizer reads it
+        // the stored value, as the standalone quantizer reads it
+        q8_1_warp_block(((volatile float*) hr)[i], [&] { return &qr[i >> 5]; }, threadIdx.x & 31,
+                        (threadIdx.x & 31) == 0, DivFm{});
     }
 }
 
@@ -116,7 +109,7 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
         pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
     __syncthreads();
     const float* wr = wts + (size_t) t * K_;
-    const float gs = sigm(sgate[(size_t) t * sg_stride]);
+    const float gs = sigmoid_expf(sgate[(size_t) t * sg_stride]);
     for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         float acc = wr[0] * pk[0][i];
         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);
@@ -141,7 +134,10 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
     for (int i = threadIdx.x; i < n; i += kMoeOutSmallThreads) {
         const float hv = __fmul_rn(__fmul_rn(vv[i], r), wn[i]);
         h[(size_t) t * n + i] = hv;
-        if (hq) q8_store(hq + (size_t) t * (n >> 5), i, ((volatile float*) h)[(size_t) t * n + i], threadIdx.x & 31);
+        if (hq)
+            q8_1_warp_block(((volatile float*) h)[(size_t) t * n + i],
+                            [&] { return &hq[(size_t) t * (n >> 5) + (i >> 5)]; }, threadIdx.x & 31,
+                            (threadIdx.x & 31) == 0, DivFm{});
     }
 }
 
@@ -153,7 +149,7 @@ __global__ void __launch_bounds__(256)
 k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
               int ld, const int32_t* slot_of, const uint8_t* blobs, unsigned long long blob,
               unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
-    constexpr int NE = 256, K = 8, V = NE / 32;
+    constexpr int NE = lamina::kernels::kRouteA3BExperts, K = lamina::kernels::kRouteA3BPicks, V = NE / 32;
     __shared__ int sids[64], sid[64];
     const int tk = threadIdx.y;
     const int lane = threadIdx.x;

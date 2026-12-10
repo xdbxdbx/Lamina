@@ -97,6 +97,8 @@ public:
     bool poll(std::string& line);
     /// Whether a line is queued or the input has ended
     bool ready();
+    /// Whether the input has ended with no line left queued (a loop that polls: nothing more will come)
+    bool ended();
     /// Waits until ready() or `until`, and says which
     bool wait_until(std::chrono::steady_clock::time_point until);
     /// A QUIT line's work: the input ends there, the lines queued behind it dropped

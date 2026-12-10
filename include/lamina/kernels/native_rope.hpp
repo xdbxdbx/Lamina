@@ -3,8 +3,8 @@
 #include "lamina/kernels/rope_scaling.hpp"
 
 namespace lamina::kernels {
-// Pinned CUDA text-only IMRoPE: F32 rows, 64 rotated channels, no YaRN/frequency
-// factors, equal text positions in all four IMRoPE sections. Each device position
+// ggml's interleaved M-RoPE (rope_multi): F32 rows, 64 rotated channels, `scaling`'s linear or YaRN form (no
+// frequency factors), each pair's position through the M-RoPE table when one is set (mrope.hpp). Each device position
 // must be nonnegative. The position buffer remains live through graph replay.
 // Supports head_dim 128/256 and exact x==out; partial overlap is rejected.
 // Explicit stream required. No allocation or synchronization.

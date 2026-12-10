@@ -353,13 +353,14 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         (reinterpret_cast<uintptr_t>(out) & 15) == 0 && 4 * total < (1ll << 31) && dequant_wide_on()) {
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
 #define LAMINA_DQW(TY)                                                                                                 \
-    dequant_wide_kernel<TY><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, out);          \
-    break
+    case TY:                                                                                                           \
+        dequant_wide_kernel<TY><<<wgrid, 256, 0, st>>>(p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, out);      \
+        break
         switch (type) {
-            case GgmlType::Q4_K: LAMINA_DQW(12);
-            case GgmlType::Q5_K: LAMINA_DQW(13);
-            case GgmlType::Q6_K: LAMINA_DQW(14);
-            case GgmlType::IQ4_XS: LAMINA_DQW(23);
+            LAMINA_DQW(GgmlType::Q4_K);
+            LAMINA_DQW(GgmlType::Q5_K);
+            LAMINA_DQW(GgmlType::Q6_K);
+            LAMINA_DQW(GgmlType::IQ4_XS);
         }
 #undef LAMINA_DQW
         const cudaError_t e = cudaGetLastError();
@@ -368,21 +369,19 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         }
         return;
     }
-    cudaGetLastError();   // an earlier call's error is not this launch's: the check below reads this launch only
 #define LAMINA_DQ(TY)                                                                                                  \
-    dequant_kernel<TY><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);                                      \
-    break
+    case TY: dequant_kernel<TY><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); break
     switch (type) {
-        case GgmlType::Q4_0: LAMINA_DQ(2);
-        case GgmlType::Q5_0: LAMINA_DQ(6);
-        case GgmlType::Q8_0: LAMINA_DQ(8);
-        case GgmlType::Q3_K: LAMINA_DQ(11);
-        case GgmlType::Q4_K: LAMINA_DQ(12);
-        case GgmlType::Q5_K: LAMINA_DQ(13);
-        case GgmlType::Q6_K: LAMINA_DQ(14);
-        case GgmlType::IQ4_NL: LAMINA_DQ(20);
-        case GgmlType::IQ4_XS: LAMINA_DQ(23);
-        case GgmlType::Q2_0: LAMINA_DQ(42);
+        LAMINA_DQ(GgmlType::Q4_0);
+        LAMINA_DQ(GgmlType::Q5_0);
+        LAMINA_DQ(GgmlType::Q8_0);
+        LAMINA_DQ(GgmlType::Q3_K);
+        LAMINA_DQ(GgmlType::Q4_K);
+        LAMINA_DQ(GgmlType::Q5_K);
+        LAMINA_DQ(GgmlType::Q6_K);
+        LAMINA_DQ(GgmlType::IQ4_NL);
+        LAMINA_DQ(GgmlType::IQ4_XS);
+        LAMINA_DQ(GgmlType::Q2_0);
     }
 #undef LAMINA_DQ
     const cudaError_t e = cudaGetLastError();

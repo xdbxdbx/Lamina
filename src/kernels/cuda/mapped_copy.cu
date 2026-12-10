@@ -6,18 +6,15 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 namespace lamina::kernels {
 namespace {
 
-bool check_launch(const char* what) {
+void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         cuda_failed("%s launch: %s", what, cudaGetErrorString(e));
     }
-    return true;
 }
 
 }   // namespace

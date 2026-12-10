@@ -5,22 +5,28 @@
 #include <type_traits>
 
 namespace lamina::kernels {
-/// The routings (experts, a token's picks) the router kernels of the Flash-Next path (verify_router,
-/// native_router_route_multi, the prompt path's route) are compiled for: Flash-Next's 512 / 10, its pruned files'
-/// 256 / 10 and Qwen4-35B-A3B's 256 / 8.  Calls f(experts, picks) as std::integral_constants; false for another pair.
+/// The routings (experts, a token's picks): Flash-Next's 512 / 10, its pruned files' half the experts, and the
+/// 35B-A3B models' 256 / 8 (Qwen4-35B-A3B's compiled shape; the qwen35 path's Qwen3.6-35B-A3B routes alike).
+inline constexpr int kRouteExperts = (int) lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext].n_expert;
+inline constexpr int kRoutePicks = (int) lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext].n_expert_used;
+inline constexpr int kRoutePrunedExperts = kRouteExperts / 2;
+inline constexpr int kRouteA3BExperts = (int) lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert;
+inline constexpr int kRouteA3BPicks = (int) lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert_used;
+
+/// The routings the router kernels of the Flash-Next path (verify_router, the prompt path's route;
+/// native_router_route_multi, their tests' reference) are compiled for: Flash-Next's, its pruned files' and
+/// Qwen4-35B-A3B's.  Calls f(experts, picks) as std::integral_constants; false for another pair.
 template <class F> bool with_routing(int n_expert, int k, F&& f) {
     using std::integral_constant;
-    if (n_expert == 512 && k == 10) f(integral_constant<int, 512>{}, integral_constant<int, 10>{});
-    else if (n_expert == 256 && k == 10) f(integral_constant<int, 256>{}, integral_constant<int, 10>{});
-    else if (n_expert == 256 && k == 8) f(integral_constant<int, 256>{}, integral_constant<int, 8>{});
+    if (n_expert == kRouteExperts && k == kRoutePicks)
+        f(integral_constant<int, kRouteExperts>{}, integral_constant<int, kRoutePicks>{});
+    else if (n_expert == kRoutePrunedExperts && k == kRoutePicks)
+        f(integral_constant<int, kRoutePrunedExperts>{}, integral_constant<int, kRoutePicks>{});
+    else if (n_expert == kRouteA3BExperts && k == kRouteA3BPicks)
+        f(integral_constant<int, kRouteA3BExperts>{}, integral_constant<int, kRouteA3BPicks>{});
     else return false;
     return true;
 }
-static_assert(lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext].n_expert == 512 &&
-                  lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext].n_expert_used == 10 &&
-                  lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert == 256 &&
-                  lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert_used == 8,
-              "with_routing takes the compiled shapes' routings");
 
 // Pinned CUDA topk-moe contract for ONE token, 512 experts, top 10, softmax,
 // no selection bias, lower normalization clamp 2^-14, and scale 1.

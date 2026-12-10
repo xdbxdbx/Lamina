@@ -12,6 +12,7 @@
 #include "inkling2_types.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/inkling2/kernel_sizes.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/fa_tile32.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
@@ -34,6 +35,7 @@ using lamina::kernels::cp_async16;
 using lamina::kernels::cp_async8;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
+using lamina::kernels::gated;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
@@ -41,7 +43,9 @@ using lamina::kernels::mma16816;
 using lamina::kernels::q8_1_ds;
 using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
-using lamina::kernels::q8_1_warp_ds;
+using lamina::kernels::q8_1_warp_block;
+using lamina::kernels::sigmoid_fast;
+using lamina::kernels::silu_fast;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -54,15 +58,6 @@ template <class P> __device__ __forceinline__ P at3(P const (&v)[3], int c) {
     return c == 0 ? v[0] : c == 1 ? v[1] : v[2];
 }
 
-/// A warp's 32 values (lane i: value i) as a q8_1 block, as native_quantize_q8_1 rounds them
-__device__ __forceinline__ void q8_1_store(BlockQ8_1* b, float x, int lane) {
-    const float amax = warp_max(fabsf(x));
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(x, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    b->qs[lane] = q;
-    if (lane == 0) b->ds = ds;
-}
 using lamina::kernels::warp_argmax;   // the largest of a warp's (value, index) pairs, the lower index of equals
 
 // ---------------------------------------------------------------------------------------------- block-wide sums
@@ -815,9 +810,9 @@ __global__ void __launch_bounds__(128) attn_out_kernel(AttnOutIn a) {
         acc += w * pe[2 + i];
     }
     const size_t at = ((size_t) t * a.H + h) * a.D + i;
-    const float y = acc / sum / (1.0f + __expf(-a.gate[at]));
+    const float y = gated(acc / sum, a.gate[at]);
     if (a.out) a.out[at] = y;
-    q8_1_store(a.q + at / 32, y, i & 31);
+    q8_1_warp_block(y, [&] { return a.q + at / 32; }, i & 31, (i & 31) == 0);
 }
 
 /// A card's stretches joined into one partial sum a row and a query head, for the main card's attn_out_kernel: the
@@ -948,7 +943,7 @@ __global__ void __launch_bounds__(kTB) route_dot_kernel(const float* __restrict_
     float v[1] = {0.f};
     for (int i = threadIdx.x; i < N; i += kTB) v[0] += w[i] * xr[i];
     block_sums<1>(v, red);
-    if (threadIdx.x == 0) prob[(size_t) t * E + e] = 1.0f / (1.0f + __expf(-v[0]));
+    if (threadIdx.x == 0) prob[(size_t) t * E + e] = sigmoid_fast(v[0]);
 }
 
 /// T rows' experts picked and grouped, one block (a warp a row, T <= 8): the top_k largest p + bias in that order,
@@ -1211,7 +1206,7 @@ __global__ void __launch_bounds__(32) pick_kernel(PickIn a) {
     __shared__ float sel[kExpertMax];
     float* prob = a.prob + (size_t) t * a.E;
     for (int e = lane; e < a.E; e += 32) {
-        prob[e] = 1.0f / (1.0f + __expf(-prob[e]));
+        prob[e] = sigmoid_fast(prob[e]);
         sel[e] = pick_score(prob[e] + (a.bias ? a.bias[e] : 0.f));
     }
     __syncwarp();
@@ -1530,7 +1525,7 @@ __device__ __forceinline__ uint4 q8_codes16(const unsigned long long* __restrict
 __device__ __forceinline__ uint2 q8_widen4(uint32_t w, __half2 d) {
     __half2 lo, hi;
     lamina::kernels::q8_widen4(w, d, lo, hi);
-    return make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+    return make_uint2(lamina::kernels::half2_bits(lo), lamina::kernels::half2_bits(hi));
 }
 
 constexpr int kTcPad = 136;                             // a row of 128 halves in shared memory (272 bytes)
@@ -1883,14 +1878,12 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
         if (inA) {
             const size_t at = hA * D + d;
             const float2 gt = *reinterpret_cast<const float2*>(a.gate + at);
-            *reinterpret_cast<float2*>(a.out + at) =
-                make_float2(o[j][0] * iA / (1.0f + __expf(-gt.x)), o[j][1] * iA / (1.0f + __expf(-gt.y)));
+            *reinterpret_cast<float2*>(a.out + at) = make_float2(gated(o[j][0] * iA, gt.x), gated(o[j][1] * iA, gt.y));
         }
         if (inB) {
             const size_t at = hB * D + d;
             const float2 gt = *reinterpret_cast<const float2*>(a.gate + at);
-            *reinterpret_cast<float2*>(a.out + at) =
-                make_float2(o[j][2] * iB / (1.0f + __expf(-gt.x)), o[j][3] * iB / (1.0f + __expf(-gt.y)));
+            *reinterpret_cast<float2*>(a.out + at) = make_float2(gated(o[j][2] * iB, gt.x), gated(o[j][3] * iB, gt.y));
         }
     }
 }
@@ -2077,7 +2070,7 @@ __global__ void __launch_bounds__(128) tc_merge_kernel(TcMergeIn a) {
         acc += w * pe[2 + i];
     }
     const size_t at = ((size_t) t * a.H + h) * a.D + i;
-    a.out[at] = acc / sum / (1.0f + __expf(-a.gate[at]));
+    a.out[at] = gated(acc / sum, a.gate[at]);
 }
 
 // ---------------------------------------------------------------------------------------------- BF16 in a chunk

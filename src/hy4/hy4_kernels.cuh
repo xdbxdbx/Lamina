@@ -11,6 +11,7 @@
 
 #include "hy4_types.hpp"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
@@ -25,16 +26,17 @@
 
 namespace hy4k {
 using lamina::kernels::BlockQ8_1;
+using lamina::kernels::gated;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 
+using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::q8_widen4;
+using lamina::kernels::sigmoid_fast;
+using lamina::kernels::silu_fast;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
-
-__device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
-__device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
 
 /// The sum of v over the block (blockDim.x a multiple of 32, at most 1024): every thread gets it.
 __device__ __forceinline__ float block_sum(float v, float* sh) {
@@ -46,12 +48,6 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
     float s = 0.f;
     for (int i = 0; i < nw; ++i) s += sh[i];
     return s;
-}
-
-/// Value `xi` of a warp's 32 consecutive values into their q8_1 block `b` (quantize_q8_1_kernel's arithmetic and order:
-/// the same bytes); every lane of the warp calls it
-__device__ __forceinline__ void q81_warp(float xi, BlockQ8_1* b, int lane) {
-    lamina::kernels::q8_1_warp_block(xi, [&] { return b; }, lane, lane == 0);
 }
 
 /// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) (* w when non-null), a block per row of n; rows `ld` floats apart.
@@ -105,8 +101,8 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre(const float* X, const float
     __syncthreads();
     if (threadIdx.x < hc) {
         const int i = threadIdx.x;
-        wpre[i] = sigm(mix[i] * scale[0] + base[i]) + hc_eps;
-        if (m > hc) post[(size_t) t * hc + i] = sigm(mix[hc + i] * scale[1] + base[hc + i]) * mag + hc_eps;
+        wpre[i] = sigmoid_fast(mix[i] * scale[0] + base[i]) + hc_eps;
+        if (m > hc) post[(size_t) t * hc + i] = sigmoid_fast(mix[hc + i] * scale[1] + base[hc + i]) * mag + hc_eps;
     }
     __syncthreads();
     float s2 = 0.f;
@@ -176,8 +172,8 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const floa
     if (threadIdx.x < (unsigned) hc) {
         const int i = threadIdx.x;
         const float r = rsqrtf(mix[m] / (float) flat + eps_rms);
-        wpre[i] = sigm(mix[i] * r * scale[0] + base[i]) + hc_eps;
-        if (m > hc) post[(size_t) t * hc + i] = sigm(mix[hc + i] * r * scale[1] + base[hc + i]) * mag + hc_eps;
+        wpre[i] = sigmoid_fast(mix[i] * r * scale[0] + base[i]) + hc_eps;
+        if (m > hc) post[(size_t) t * hc + i] = sigmoid_fast(mix[hc + i] * r * scale[1] + base[hc + i]) * mag + hc_eps;
     }
     __syncthreads();
     float s2 = 0.f;
@@ -193,7 +189,7 @@ __global__ void __launch_bounds__(kThreads) k_hc_pre2(const float* X, const floa
     for (int c = threadIdx.x; c < n; c += blockDim.x) {
         const float v = xh[(size_t) t * n + c] * r2 * wn[c];
         xn[(size_t) t * n + c] = v;
-        if (xq) q81_warp(v, reinterpret_cast<BlockQ8_1*>(xq) + ((size_t) t * n + c) / 32, threadIdx.x & 31);
+        if (xq) q8_1_warp_block(v, reinterpret_cast<BlockQ8_1*>(xq) + ((size_t) t * n + c) / 32, threadIdx.x & 31);
     }
 }
 
@@ -512,7 +508,7 @@ __global__ void k_mla_merge(const float* part, const float* sinks, std::conditio
             const float m = p0[k * step];
             if (m != -INFINITY) acc += p0[k * step + 2 + d] * expf(m - M);
         }
-        if constexpr (Q) q81_warp(acc * inv, out + (((size_t) t * H + h) * kLatent + d) / 32, threadIdx.x & 31);
+        if constexpr (Q) q8_1_warp_block(acc * inv, out + (((size_t) t * H + h) * kLatent + d) / 32, threadIdx.x & 31);
         else out[((size_t) t * H + h) * kLatent + d] = acc * inv;
     }
 }
@@ -520,12 +516,12 @@ __global__ void k_mla_merge(const float* part, const float* sinks, std::conditio
 /// o[i] *= sigmoid(g[i]) for n values.
 __global__ void k_gate_mul(float* o, const float* g, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) o[i] = o[i] * sigm(g[i]);
+    if (i < n) o[i] = gated(o[i], g[i]);
 }
 /// h = silu(g) * u (the dense FFN and the shared expert: no clamp).
 __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) h[i] = silu(g[i]) * u[i];
+    if (i < n) h[i] = silu_fast(g[i]) * u[i];
 }
 // ------------------------------------------------------------------------------------------------ fused forms
 /// The MoE's end of row t in one: each entry's row (the CPU's or a tier's through the mapping where miss, else the
@@ -544,7 +540,7 @@ __global__ void k_moe_end_q(const float* __restrict__ parts, const float* cpu, c
         const float p = row(j) * w[(size_t) t * k + j];
         acc = acc + p;
     }
-    q81_warp(acc, y + ((size_t) t * n + c) / 32, threadIdx.x & 31);
+    q8_1_warp_block(acc, y + ((size_t) t * n + c) / 32, threadIdx.x & 31);
 }
 
 /// k_rms of row t (a block, 256) with its result quantized into q8_1 rows (n a multiple of 32) instead of written
@@ -557,7 +553,7 @@ __global__ void __launch_bounds__(kThreads) k_rms_q(const float* x, int ldx, con
     s = block_sum(s, sh);
     const float r = rsqrtf(s / (float) n + eps);
     for (int i = threadIdx.x; i < n; i += blockDim.x)
-        q81_warp(w ? xr[i] * r * w[i] : xr[i] * r, y + ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
+        q8_1_warp_block(w ? xr[i] * r * w[i] : xr[i] * r, y + ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
 }
 
 /// k_q_split, k_rope_norm of the rope part and the q8_1 rows of the nope part in one: block (h, t) of 256; the nope
@@ -569,7 +565,7 @@ __global__ void __launch_bounds__(kThreads) k_qsplit_rope_q(const float* q, Bloc
     const float* src = q + ((size_t) t * H + h) * k_head;
     const int nb = nope / 32;
     for (int b = warp; b < nb; b += (blockDim.x >> 5))
-        q81_warp(src[b * 32 + lane], qnq + ((size_t) t * H + h) * nb + b, lane);
+        q8_1_warp_block(src[b * 32 + lane], qnq + ((size_t) t * H + h) * nb + b, lane);
     if (warp == (int) (blockDim.x >> 5) - 1) {
         float* dq = qabs + ((size_t) t * H + h) * kKvRow + kLatent;
         for (int i = lane; 2 * i < n_rot; i += 32) {
@@ -586,7 +582,7 @@ __global__ void __launch_bounds__(kThreads) k_qsplit_rope_q(const float* q, Bloc
 __global__ void k_gate_mul_q(const float* o, const float* g, BlockQ8_1* y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    q81_warp(o[i] * sigm(g[i]), y + i / 32, threadIdx.x & 31);
+    q8_1_warp_block(gated(o[i], g[i]), y + i / 32, threadIdx.x & 31);
 }
 
 /// k_add, k_rms_inplace and iHC's post of row t in one (y + add, `add` optional, normed by w into X[t][i] += v *
@@ -685,7 +681,7 @@ __global__ void k_route(const float* logits, const float* bias, int n_expert, in
     const int t = blockIdx.x, e = threadIdx.x;
     const float* lg = logits + (size_t) t * n_expert;
     if (e < n_expert) {
-        const float p = sigm(lg[e]);
+        const float p = sigmoid_fast(lg[e]);
         prob[e] = p;
         sel[e] = p + (bias ? bias[e] : 0.f);
     }
@@ -757,7 +753,7 @@ __global__ void __launch_bounds__(kThreads) k_route_w(const float* logits, const
     for (int i = 0; i < kPer; ++i) {
         const int e = lane + 32 * i;
         if (i < per && e < n_expert) {
-            const float p = sigm(lg[e]);
+            const float p = sigmoid_fast(lg[e]);
             prob[i] = p;
             sel[i] = p + (bias ? bias[e] : 0.f);
         } else {
@@ -929,7 +925,7 @@ __global__ void __launch_bounds__(kThreads) k_engram_mix(float* X, const float* 
             const float dot = d * (1.0f / sqrtf((float) n));
             const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
             const float sign = dot < 0.f ? -1.f : 1.f;
-            g[i] = sigm(mag * sign);
+            g[i] = sigmoid_fast(mag * sign);
         }
         __syncthreads();
     }

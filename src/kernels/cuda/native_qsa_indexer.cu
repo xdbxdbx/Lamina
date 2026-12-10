@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_qsa_indexer.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -170,6 +171,6 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* relative_p
                                              b.tail, b.dead, b.pooled, int(max_cells), theta_scale, mrope_table(),
                                              tail_snap, k);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_multi: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

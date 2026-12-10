@@ -21,7 +21,8 @@ static_assert((kMaxDevices & (kMaxDevices - 1)) == 0, "a table's index may be ma
 // A wrapper's error is thrown to its caller, never the process's end (lamina's server runs the engine on a thread of
 // its own, and an error ends that engine alone): an argument it refuses as std::invalid_argument, before it launches
 // anything, and a CUDA error (a launch's, which cudaGetLastError takes off the thread) as std::runtime_error.  The
-// message in printf's form.
+// message in printf's form.  A wrapper checks after its launches and never clears the thread's error before them: an
+// error an earlier unchecked call left is thrown under the next wrapper's name rather than lost.
 namespace launch_detail {
 inline std::string vformat(const char* fmt, va_list ap) {
     va_list again;

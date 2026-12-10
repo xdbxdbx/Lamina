@@ -1,14 +1,12 @@
 // include/lamina/kernels/f16_bits.hpp - the fp16 conversions, written out, as bits.
 //
-// WHY THIS IS NOT `__float2half`.  `__float2half` was seen producing 0x2600 for a value whose correct
-// fp16 encoding is 0x26DB, and 0x3C01 for a value that is exactly 1.0 - i.e. wrong bits, not a rounding
-// difference.  The cause was never isolated (it is either `__float2half` itself or `__half_as_ushort`), so
-// `src/kernels/cuda/quantize_act.cu` replaced it with the version below, which then came out byte-exact over
-// all 20,480 blocks of the fixture.  The kernels, the host's loaders and the artifact's dequantizers all take it
-// from here (f16_bits_test: against the CPU's F16C over every fp16 and every f32 pattern) - but the CPU kernels
-// built for one ISA keep copies with internal linkage (src/kernels/cpu/f16c.hpp's F16C conversion in the AVX2 and
-// AVX-512 files, tq_states.hpp's written-out one in the trellis files, the baseline scalar one among them): an
-// inline function such a file emits is compiled for its ISA, and the linker keeps one copy for every caller
+// WHY WRITTEN OUT.  One conversion for the host and the device: plain C++ translation units (the host's loaders, the
+// artifact's dequantizers, the parity tests' references) have no `__float2half`, and F16C is an x86 extension, so the
+// kernels and the host take the same integer code from here, the same bits on both (f16_bits_test: against the CPU's
+// F16C over every fp16 and every f32 pattern; on the device `__float2half_rn` rounds alike, NaN payloads aside) - but
+// the CPU kernels built for one ISA keep copies with internal linkage (src/kernels/cpu/f16c.hpp's F16C conversion in
+// the AVX2 and AVX-512 files, tq_states.hpp's written-out one in the trellis files, the baseline scalar one among
+// them): an inline function such a file emits is compiled for its ISA, and the linker keeps one copy for every caller
 // (gguf_loader.cpp calls f32_from_f16 out of line), so a shared one could run AVX-512 code on any CPU.
 //
 // The rounding is ROUND-TO-NEAREST-EVEN, which is what numpy's `.astype(np.float16)` does and what IEEE-754

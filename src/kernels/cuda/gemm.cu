@@ -515,7 +515,10 @@ template <typename F> std::string name_of(const F& f) {
 
 }   // namespace
 
-size_t gemm_scratch_bytes(int64_t T, int64_t N) { return std::min<size_t>(32 * part_bytes(T, N), (size_t) 32 << 20); }
+size_t gemm_scratch_bytes(int64_t T, int64_t N) {
+    constexpr size_t kSplits = 32, kMost = (size_t) 32 << 20;   // the partials of 32 splits, within 32 MiB
+    return std::min<size_t>(kSplits * part_bytes(T, N), kMost);
+}
 
 void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;

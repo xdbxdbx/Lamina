@@ -1,7 +1,7 @@
-// include/lamina/kernels/iq_kernels.hpp - the GGUF expert and embedding formats on the GPU: the i-quants (IQ1_M,
-// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL) and Q2_0 of the IQ2_XS / IQ3_XXS model files, Q4_K, Q5_K,
-// Q5_1 and Q8_0 of the UD-Q4_K_XL file, Q5_0 of unsloth's Dynamic 3.1 quants, and NVFP4, MXFP4 and BF16 (Inkling 2
-// Mini's experts as its checkpoint and unsloth's largest file hold them).
+// include/lamina/kernels/iq_kernels.hpp - the GGUF expert and embedding formats on the GPU: the i-quants (IQ1_S,
+// IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS), Q2_0, the K-quants Q3_K, Q4_K, Q5_K and Q6_K, Q5_0,
+// Q5_1 and Q8_0, Agention's trellis types TQP5-TQP7 (Gyro-L), and NVFP4, MXFP4 and BF16 (Inkling 2 Mini's experts as
+// its checkpoint and unsloth's largest file hold them).
 //
 // The block layouts, codebook grids and dot products are llama.cpp's (ggml-common.h, ggml-cuda/vecdotq.cuh,
 // ggml-cuda/dequantize.cuh; MIT, see third_party/ggml/LICENSE and VERSION.txt), so a weight means exactly what it
@@ -46,8 +46,9 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// a pick of no finite logit) gives a row of zeros.
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, int64_t n_rows, const int32_t* tokens,
                    int64_t n_tok, int64_t n_embd, float* out, void* stream);
-/// iq_dequant_gu_f16 and iq_dequant_f16 (the down matrix) of n experts in one launch: expert i's blob at blobs[i]
-/// (a DEVICE array), its gate/up into gu + i * 2 * n_ff * n_embd and its down into dn + i * n_embd * n_ff.
+/// n experts' gate, up and down matrices to fp16 in one launch: expert i's blob at blobs[i] (a DEVICE array), its gate
+/// and up rows interleaved into gu + i * 2 * n_ff * n_embd (gate row r at row 2r, up row r at 2r + 1, the order the
+/// prompt path's interleaved SwiGLU reads) and its down rows into dn + i * n_embd * n_ff.
 void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs, int n, size_t up_off, size_t down_off,
                             int64_t n_ff, int64_t n_embd, uint16_t* gu, uint16_t* dn, void* stream);
 
@@ -120,8 +121,8 @@ void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* si
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s activation in `L.gu_act` format and write row ent_dst[e]
 /// of `out` (n_embd floats).  The hidden activation between GU and DOWN is quantized in `L.d_act`.  Counts are
 /// read on the device.  The input and scratch pointers are byte-addressed because Q8_K and Q8_0 have different
-/// block sizes from q8_1. `x_stride` is the byte distance between token rows; it may include alignment padding
-/// (the verifier's mapped Q8_K rows are 2,928 bytes apart although their payload is 2,920 bytes).
+/// block sizes from q8_1. `x_stride` is the byte distance between token rows: q8_1 rows are read unpadded (n_embd / 32
+/// blocks, another stride refused), Q8_K rows `x_stride` apart.
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,

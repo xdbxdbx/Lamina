@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mma.hpp"
@@ -123,13 +124,7 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_quantize_q8_1_kernel(
                                                                                 BlockQ8_1* __restrict__ y, int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
+    q8_1_warp_block(x[i], [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
 }
 
 // silu(gate) * up, then native_quantize_q8_1_kernel's rounding of it: one kernel for the Qwen3.6 path's hidden rows.
@@ -139,14 +134,8 @@ __launch_bounds__(QUANT_THREADS, 1) __global__ void native_swiglu_quantize_q8_1_
                                                                                        int n_in) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return;   // n_in is a multiple of 32: only whole warps return.
-    const float gi = gate[i];
-    const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
+    const float xi = __fmul_rn(silu_fast(gate[i]), up[i]);
+    q8_1_warp_block(xi, [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
@@ -1160,8 +1149,8 @@ struct IlIQ4XS {
             x.u(b, j + 4, u1);
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
-                sumi[c] = __dp4a(r.v[j].x, u0[c], sumi[c]);
-                sumi[c] = __dp4a(r.v[j].y, u1[c], sumi[c]);
+                sumi[c] = LAMINA_DP4A(r.v[j].x, u0[c], sumi[c]);
+                sumi[c] = LAMINA_DP4A(r.v[j].y, u1[c], sumi[c]);
             }
         }
         float d8[NC];
@@ -1199,8 +1188,8 @@ struct IlQ4K {
             for (int i = 0; i < 2; ++i) {
                 const int v0i = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
                 const int v1i = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
-                const int dot1 = __dp4a(v1i, u[2 * i + 1][c], __dp4a(v0i, u[2 * i][c], 0));
-                const int dot2 = __dp4a(0x01010101, u[2 * i + 1][c], __dp4a(0x01010101, u[2 * i][c], 0));
+                const int dot1 = LAMINA_DP4A(v1i, u[2 * i + 1][c], LAMINA_DP4A(v0i, u[2 * i][c], 0));
+                const int dot2 = LAMINA_DP4A(0x01010101, u[2 * i + 1][c], LAMINA_DP4A(0x01010101, u[2 * i][c], 0));
                 sumf_d += d8[i][c] * (dot1 * sc[i]);
                 sumf_m += d8[i][c] * (dot2 * m[i]);
             }
@@ -1237,8 +1226,8 @@ struct IlQ5K {
                 const int vh1i = ((r.vh[1] >> i) << 4) & 0x10101010;
                 const int v0i = vl0i | vh0i;
                 const int v1i = vl1i | vh1i;
-                const int dot1 = __dp4a(v0i, u[2 * i][c], __dp4a(v1i, u[2 * i + 1][c], 0));
-                const int dot2 = __dp4a(0x01010101, u[2 * i][c], __dp4a(0x01010101, u[2 * i + 1][c], 0));
+                const int dot1 = LAMINA_DP4A(v0i, u[2 * i][c], LAMINA_DP4A(v1i, u[2 * i + 1][c], 0));
+                const int dot2 = LAMINA_DP4A(0x01010101, u[2 * i][c], LAMINA_DP4A(0x01010101, u[2 * i + 1][c], 0));
                 sumf_d += d8[i][c] * (dot1 * sc[i]);
                 sumf_m += d8[i][c] * (dot2 * m[i]);
             }
@@ -1270,7 +1259,7 @@ struct IlQ6K {
         for (int c = 0; c < NC; ++c) {
             float sumf = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 2; ++i) sumf += d8[i][c] * (__dp4a(vi[i], u[i][c], 0) * sc[i]);
+            for (int i = 0; i < 2; ++i) sumf += d8[i][c] * (LAMINA_DP4A(vi[i], u[i][c], 0) * sc[i]);
             out[c] = r.d * sumf;
         }
     }
@@ -1300,8 +1289,8 @@ struct IlQ80 {
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
             int sumi = 0;
-            sumi = __dp4a(r.v[0], u0[c], sumi);
-            sumi = __dp4a(r.v[1], u1[c], sumi);
+            sumi = LAMINA_DP4A(r.v[0], u0[c], sumi);
+            sumi = LAMINA_DP4A(r.v[1], u1[c], sumi);
             const float d0 = r.d0;
             const float d1 = d8[c];
             out[c] = d0 * d1 * float(sumi);
@@ -1451,17 +1440,11 @@ native_quantize_q8_1_il_kernel(const float* __restrict__ x, BlockQ8_1* __restric
                                int8_t* __restrict__ pm, float* __restrict__ dl, int n_in, int n_total, int cp) {
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_total) return;   // n_in is a multiple of 32: only whole warps return.
-    const float xi = x[i];
-    const float amax = warp_max(fabsf(xi));
-    const float d = q8_1_finite(amax / 127.0f);
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    y[i / Q8K].qs[i % Q8K] = q;
-    if (i % Q8K == 0) y[i / Q8K].ds = ds;
     const int c = i / n_in, e = i - c * n_in, b = e / Q8K, p = (e % Q8K) / 4, nb = n_in / Q8K;
-    bm[(std::size_t(b * 8 + p) * cp + c) * 4 + e % 4] = q;
-    pm[(std::size_t(p * nb + b) * cp + c) * 4 + e % 4] = q;
-    if (e % Q8K == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
+    const Q81Code code = q8_1_warp_block(x[i], [&] { return &y[i / Q8K]; }, i % Q8K, i % Q8K == 0);
+    bm[(std::size_t(b * 8 + p) * cp + c) * 4 + e % 4] = code.q;
+    pm[(std::size_t(p * nb + b) * cp + c) * 4 + e % 4] = code.q;
+    if (e % Q8K == 0) dl[std::size_t(b) * cp + c] = __low2float(code.ds);
 }
 
 // The interleaved copy of a q8_1 image another kernel wrote,
@@ -1966,12 +1949,12 @@ struct IlRows {
     uint8_t r[4][5];
 };
 constexpr IlRows kIlRows[] = {
-    {23, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}}},   // IQ4_XS
-    {12, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q4_K
-    {13, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},   // Q6_K
-    {8, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},    // Q8_0
-    {21, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},   // IQ3_S
+    {GgmlType::IQ4_XS, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 1, 2}}},
+    {GgmlType::Q4_K, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q5_K, {{0, 0, 0, 0, 0}, {0, 2, 1, 1, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::Q6_K, {{0, 0, 0, 0, 0}, {0, 1, 1, 1, 1}, {0, 1, 1, 1, 1}, {0, 2, 2, 1, 2}}},
+    {GgmlType::Q8_0, {{0, 0, 0, 0, 0}, {0, 0, 4, 2, 1}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},
+    {GgmlType::IQ3_S, {{1, 1, 1, 2, 2}, {1, 2, 4, 2, 2}, {1, 1, 1, 1, 1}, {1, 2, 2, 1, 1}}},
 };
 int il_rows(int type, int ncols, int n_out) {
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
@@ -1982,7 +1965,9 @@ int il_rows(int type, int ncols, int n_out) {
 
 int g_tune_rows = 0;       // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table),
 bool g_tune_one = false;   // and 1 column through these kernels too
+bool g_no_mma = false;     // native_mmvq_il_tensor_cores(false): the dp4a kernels for every column count
 }   // namespace
+void native_mmvq_il_tensor_cores(bool on) { g_no_mma = !on; }
 void native_mmvq_il_tune(int rows, bool one) {
     g_tune_rows = rows;
     g_tune_one = one;
@@ -1997,13 +1982,13 @@ bool il_format(int ggml_type) noexcept {
 }   // namespace
 
 bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept {
-    if (ncols < 2 || ncols > 8) return false;
+    if (ncols < 2 || ncols > kMmvqMaxCols) return false;
     return (il_format(ggml_type) || iq_mmvq_il_supported(ggml_type)) && il_rows(ggml_type, ncols, n_out) != 0;
 }
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores) {
-    if (ncols >= 2 && tensor_cores && !g_tune_rows &&
+    if (ncols >= 2 && tensor_cores && !g_no_mma && !g_tune_rows &&
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
     const bool il = il_format(ggml_type);

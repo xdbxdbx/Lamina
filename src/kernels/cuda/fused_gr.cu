@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/lamina/kernels/fused_gr.hpp.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -17,7 +18,8 @@ namespace {
 constexpr int DT = kFusedGrMaxT;   // tokens a down launch: every token of a read
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int UPM_COLS = 16;   // up: columns of every stream a block
+constexpr int UPM_COLS = 16;            // up: columns of every stream a block
+constexpr float kGateEmaRate = 0.25f;   // the gates' running average: a quarter of the way to a read's mean
 
 // down: the NR rows in DG groups of DRB = DW warps x DR rows, the input in DS slices of DCS columns (a slice lies in
 // one stream); a block per (slice, group), up to DT tokens a launch.  In 8 bits a group's code rows go to DQW warps of
@@ -53,8 +55,6 @@ template <int SH> struct Gr {
     static constexpr int SC_CTR = 0, SC_SSP = 64, SC_PART = SC_SSP + DG * DS * DT, SC_FLOATS = SC_PART + DS * DT * NR;
     static_assert(DG <= SC_SSP, "the counters");
 };
-
-__device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 // 8 bf16 packed in a uint4 against 8 floats held as two float4, summed from 0
 __device__ __forceinline__ float dot8h(const uint4 w, const float4 x0, const float4 x1) {
@@ -199,7 +199,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
 #pragma unroll
     for (int k = 0; k < TT; ++k) {
         const FusedGrArgs& a = m.a[k];
-        const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+        const float gw = a.apply ? 2.0f * sigmoid_rn(a.inj_prev[c] / (float) HC) : 0.0f;
         float sq = 0.0f;
         if (t < DNF) {
             float4 r = pr[k];
@@ -261,8 +261,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_split_kernel(GrMulti m, f
         if (rb >= LR) {
             m.a[k].inject_out[rb - LR] = y;
         } else {
-            const float x = y / (float) HC;
-            m.a[k].lo[rb] = x / (1.0f + __expf(-x));
+            m.a[k].lo[rb] = silu_rn(y / (float) HC);
         }
     }
     if (g == 0 && t < TT * HC) m.a[t / HC].rs[t % HC] = s_rs[t / HC][t % HC];
@@ -327,7 +326,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
 #pragma unroll
     for (int k = 0; k < TT; ++k) {
         const FusedGrArgs& a = m.a[k];
-        const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+        const float gw = a.apply ? 2.0f * sigmoid_rn(a.inj_prev[c] / (float) HC) : 0.0f;
         float sq = 0.0f;
         if (t < DNF) {
             float4 r = pr[k];
@@ -399,8 +398,7 @@ __global__ void __launch_bounds__(Gr<SH>::DTH) gr_down_q8_split_kernel(GrMulti m
         if (rb >= LR) {
             m.a[k].inject_out[rb - LR] = y;
         } else {
-            const float x = y / (float) HC;
-            m.a[k].lo[rb] = x / (1.0f + __expf(-x));
+            m.a[k].lo[rb] = silu_rn(y / (float) HC);
         }
     }
     if (g == 0 && t < TT * HC) m.a[t / HC].rs[t % HC] = s_rs[t / HC][t % HC];
@@ -475,11 +473,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
         if (epi) {
             float x = rv;
             if (apply) {
-                x = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), x);
+                x = fmaf(bo, 2.0f * sigmoid_rn(ip / (float) HC), x);
                 m.a[vk].R_out[ei] = x;
             }
             const float y = x * wn * rsc;
-            const float gate = sigmoidf_(v[0]);
+            const float gate = sigmoid_rn(v[0]);
             g[vk][ec][edd] = y * gate;
             gs[vk][ec][edd] = gate;
             ge[vk][ec][edd] = x * rsc * en * eg;
@@ -507,7 +505,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 #pragma unroll
         for (int k = 0; k < TT; ++k) s += gs[k][c][col];
         float* e = m.a[0].gate_ema + (size_t) c * N + d0 + col;
-        *e += 0.25f * (s / (float) TT - *e);
+        *e += kGateEmaRate * (s / (float) TT - *e);
     }
 }
 
@@ -582,11 +580,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
         if (epi) {
             float x = rv;
             if (apply) {
-                x = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), x);
+                x = fmaf(bo, 2.0f * sigmoid_rn(ip / (float) HC), x);
                 m.a[vk].R_out[ei] = x;
             }
             const float y = x * wn * rsc;
-            const float gate = sigmoidf_(v[0]);
+            const float gate = sigmoid_rn(v[0]);
             g[vk][ec][edd] = y * gate;
             gs[vk][ec][edd] = gate;
             ge[vk][ec][edd] = x * rsc * en * eg;
@@ -614,7 +612,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_multi_kernel(GrMulti m) {
 #pragma unroll
         for (int k = 0; k < TT; ++k) s += gs[k][c][col];
         float* e = m.a[0].gate_ema + (size_t) c * N + d0 + col;
-        *e += 0.25f * (s / (float) TT - *e);
+        *e += kGateEmaRate * (s / (float) TT - *e);
     }
 }
 

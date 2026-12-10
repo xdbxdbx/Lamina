@@ -15,11 +15,12 @@
 //   Hy4         an RMS norm, each 2x2 group's four rows as one through the 2x2 convolution's matrix, GELU (erf), the
 //               1x1 convolution's matrix, and the newline row after each row of cells
 //
-// The attention (k_vit_attn) is flash attention on the tensor cores with the qwen35 path's prompt kernel's tiles and
-// step (lamina/kernels/fa_tile64.cuh), without a mask: a block takes 64 query rows of one head and walks all cells in
-// tiles of 32, double-buffered through cp.async; q, k and v are FP16 with each head's 72 values padded to 80 (five
-// steps of 16), the scores and the outputs FP32 sums, the softmax online.  LAMINA_VISION_ATTN=ref computes it instead
-// as two plain products around a softmax over the whole score matrix: the reference the kernel is checked against.
+// The attention (k_vit_attn) is flash attention on the tensor cores, lamina/kernels/fa_tile64.cuh's tiles and step
+// (the qwen35 path's prompt kernel shares their K and V layout and loader), without a mask: a block takes 64 query
+// rows of one head and walks all cells in tiles of 32, double-buffered through cp.async; q, k and v are FP16 with
+// each head's 72 values padded to 80 (five steps of 16), the scores and the outputs FP32 sums, the softmax online.
+// LAMINA_VISION_ATTN=ref computes it instead as two plain products around a softmax over the whole score matrix: the
+// reference the kernel is checked against.
 //
 // On the device: the weights in one block in the file's types (BF16 turned to FP16; a Q8_0 matrix its blocks, which
 // FP16 products dequantize into a scratch a product), sized by a first pass of load(); two buffers of a row a patch

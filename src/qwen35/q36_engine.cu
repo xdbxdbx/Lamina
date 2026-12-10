@@ -8,6 +8,7 @@
 #include "q36_lora.cuh"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/q8_halves.cuh"
@@ -16,9 +17,14 @@
 #include "lamina/prefill/kernels.hpp"
 
 // ------------------------------------------------------------------------------------------------ the kernels
-// (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
+// (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there, and
+// again in tests/kernels/q36k_parity.cu, which includes them too)
 namespace {
 using lamina::kernels::block128_sum;
+using lamina::kernels::gated;
+using lamina::kernels::sigmoid_expf;
+using lamina::kernels::silu_expf;
+using lamina::kernels::silu_rn;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 using lamina::qwen35::kArgBlocks;
@@ -126,7 +132,7 @@ void Engine::group_old(const Layer& L, const int32_t* slot_of, int T, unsigned l
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
     const int Kp = (int) m->top_k;
     grouped_by_route = false;
-    if (!fast_k || T > 8 || m->g.n_expert != 256 || Kp != 8) return false;
+    if (!fast_k || T > 8 || m->g.n_expert != K::kRouteA3BExperts || Kp != K::kRouteA3BPicks) return false;
     if (slot_of)
         q36k::k_route_group<true><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride,
                                                              grp_ptr, grp_start, n_groups, ent_dst, ent_tok);

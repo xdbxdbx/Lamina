@@ -1,6 +1,6 @@
-// Numerical contract: pinned ggml/src/ggml-cuda/rope.cu, rope_multi/rope_yarn.
-// Text positions are equal across the four IMRoPE sections, so section routing
-// reduces to the one position associated with each contiguous row.
+// Numerical contract: ggml/src/ggml-cuda/rope.cu's rope_multi (interleaved M-RoPE) and rope_yarn's scaling. A
+// pair takes its position through the M-RoPE table when one is set (mrope.hpp): equal in every section for text, a
+// picture's own h and w.
 // MIT License
 //
 // Copyright (c) 2023-2026 The ggml authors
@@ -105,6 +105,6 @@ void native_rope_apply_tokens(const float* x, float* out, int rows, int head_dim
         apply<false><<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table(), heads,
                                            pos_stride, k);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_rope_apply: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

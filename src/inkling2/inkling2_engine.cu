@@ -719,11 +719,13 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
         const K::BlockQ8_1 *iq = R.img, *ikk = R.img + (size_t) ki * TB, *iv = R.img + (size_t) vi * TB;
         // the five in one launch where their format has that kernel (the same values: a launch's own time once)
         const void *lq = ilp ? il_att[0] : nullptr, *lk = ilp ? il_att[ki] : nullptr, *lv = ilp ? il_att[vi] : nullptr;
-        const K::MmvqJob five[5] = {{L.wq.d, iq, R.qraw, (int) L.wq.n_out, lq},
-                                    {L.wgate.d, iq, R.graw, (int) L.wgate.n_out, lq},
-                                    {L.wrel.d, iq, R.rraw, (int) L.wrel.n_out, lq},
-                                    {L.wk.d, ikk, kraw, (int) L.wk.n_out, lk},
-                                    {L.wv.d, iv, vraw, (int) L.wv.n_out, lv}};
+        constexpr int kFive = 5;   // q, gate, rel, k, v
+        static_assert(kFive <= K::kMmaJobs && kFive <= K::kMmvqJobs, "the five in one launch");
+        const K::MmvqJob five[kFive] = {{L.wq.d, iq, R.qraw, (int) L.wq.n_out, lq},
+                                        {L.wgate.d, iq, R.graw, (int) L.wgate.n_out, lq},
+                                        {L.wrel.d, iq, R.rraw, (int) L.wrel.n_out, lq},
+                                        {L.wk.d, ikk, kraw, (int) L.wk.n_out, lk},
+                                        {L.wv.d, iv, vraw, (int) L.wv.n_out, lv}};
         bool as_one = fuse_products;
         for (const Mat* W : {&L.wq, &L.wgate, &L.wrel, &L.wk, &L.wv})
             as_one = as_one && W->type == L.wq.type && W->n_in == N;
@@ -731,13 +733,13 @@ void Engine::visit(int v, int T, Rows& R, int64_t p0) {
             bool took = false;
             run("a: the projections", [&] {
                 if (ilp && mma_q8 && T >= mma_rows) {   // (a window's five on the int8 tensor cores)
-                    K::MmaJob jobs[5];
-                    for (int i = 0; i < 5; ++i) jobs[i] = {five[i].weights, five[i].x_il, five[i].y, five[i].n_out};
-                    took = K::native_mma_q8_0(jobs, 5, N, T, st);
+                    K::MmaJob jobs[kFive];
+                    for (int i = 0; i < kFive; ++i) jobs[i] = {five[i].weights, five[i].x_il, five[i].y, five[i].n_out};
+                    took = K::native_mma_q8_0(jobs, kFive, N, T, st);
                 }
                 if (!took)
-                    took = ilp ? K::native_mmvq_il_jobs(8, five, 5, N, T, st)
-                               : K::native_mmvq_jobs((int) L.wq.type, five, 5, N, T, st);
+                    took = ilp ? K::native_mmvq_il_jobs(GgmlType::Q8_0, five, kFive, N, T, st)
+                               : K::native_mmvq_jobs((int) L.wq.type, five, kFive, N, T, st);
             });
             as_one = took;
         }

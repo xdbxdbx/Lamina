@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/lamina/kernels/qsa_decode_attn.hpp.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/launch.hpp"
@@ -45,7 +46,8 @@ struct Partials {
     long long m = 0, l = 0, stride = 0;
     int splits = 0;
 };
-// the cells of each of a query's splits: split k takes [k c, min((k + 1) c, n)), whole tiles while the cells last
+// the cells of each of a query's splits: split k takes [k c, min((k + 1) c, n)), c the cells over the splits, a tile's
+// at least (2,051 cells in 20 splits: 103 each)
 __host__ __device__ __forceinline__ int split_cells(int n, int splits) {
     const int c = (n + splits - 1) / splits;
     return c > PT ? c : PT;
@@ -116,10 +118,10 @@ attn_f16_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     const uint4 raw = src[u];
-                    const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+                    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
                     for (int v = 0; v < 4; ++v) {
-                        const float2 f = __half22float2(h2[v]);
+                        const float2 f = __half22float2(lamina::kernels::half2_from_bits(words[v]));
                         kf[8 * u + 2 * v] = f.x;
                         kf[8 * u + 2 * v + 1] = f.y;
                     }
@@ -336,35 +338,19 @@ __device__ __forceinline__ void scales_in(uint2* d, const uint16_t* src, bool ok
     if (ok) cp_async8(d, src);
     else *d = make_uint2(0u, 0u);
 }
-}   // namespace pf
+// limbs3's wk at w = 1: the three limbs' magic offsets taken off
+constexpr float LIMB_BIAS = -65793.0f * MAGIC_F;
 
-template <int G, bool SPLIT, bool KQ4, bool VQ4>
-__global__ void __launch_bounds__(pf::NT, 1)
-attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
-                const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale, float* __restrict__ attn,
-                int cap, Partials part) {
-    using namespace pf;
-    using SM = Smem<G, KQ4, VQ4>;
-    extern __shared__ __align__(16) uint8_t smem_raw[];
-    SM& sm = *reinterpret_cast<SM*>(smem_raw);
-    const int kvh = blockIdx.x;
-    const size_t qi = blockIdx.y;
-    const size_t head0 = qi * (size_t) (n_kv_heads * G) + (size_t) kvh * G;
-    q += head0 * HD;
-    if constexpr (!SPLIT) attn += head0 * HD;
-    ids += qi * (size_t) cap;
-    int n_ids = __ldg(steps + qi * kStepCount + kStepWidth);
-    if constexpr (SPLIT) {
-        const int c = split_cells(n_ids, part.splits), c0 = (int) blockIdx.z * c;
-        if (c0 >= n_ids) return;
-        ids += c0;
-        n_ids = min(c, n_ids - c0);
-    }
-    const int n_tiles = (n_ids + PT - 1) / PT;
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, tig = lane & 3;
-    const float kS = -65793.0f * MAGIC_F;
+// A thread's index, lane and warp, and its lane's row and column pair in the mma fragments, computed once in the kernel
+// for every role
+struct Place {
+    int t, lane, warp, gid, tig;
+};
 
-    // each query row's largest magnitude, and its scale 2^(e - 23) (|q| < 2^e) times the softmax scale
+// Each query row's largest magnitude, and its scale 2^(e - 23) (|q| < 2^e) times the softmax scale; rows G..15 zeros.
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void query_scales(Smem<G, KQ4, VQ4>& sm, Place me, const float* q, float scale) {
+    const int t = me.t, lane = me.lane, warp = me.warp;
     if constexpr (KQ4) {   // of the rotated rows: warp w rotates rows w and w + 8 into shared memory
         if (warp < 8) {
             for (int r = warp; r < G; r += 8) {
@@ -405,516 +391,602 @@ attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __re
             sm.qsc[r] = mx > 0.0f ? pow2f(exp_of(mx) - 126 - 23) * scale : 0.0f;
         }
     }
+}
+
+// Warps 8-11, the fetch, K and V together: warp 8 + f takes cells 16f .. 16f+15 of each tile (lane l & 15 looks up a
+// cell's row); tile i is issued, then tile i-1 signalled once its copies have landed.
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void fetch_tiles(Smem<G, KQ4, VQ4>& sm, Place me, const QsaAttnPools& p, const int32_t* ids,
+                                            int n_ids, int n_tiles, int kvh, int n_kv_heads, int page_size) {
+    using SM = Smem<G, KQ4, VQ4>;
+    static_assert(VQ4 || !KQ4, "a 4-bit K goes with a 4-bit V");
+    const int lane = me.lane, f = me.warp - 8, cl = 16 * f + (lane & 15);
+    const uint8_t* kc = KQ4 ? p.k_q4 : reinterpret_cast<const uint8_t*>(p.k_q);
+    const uint8_t* vc = VQ4 ? p.v_q4 : reinterpret_cast<const uint8_t*>(p.v_q);
+    auto row_of = [&](int id, int pg) { return (pg * n_kv_heads + kvh) * page_size + id % page_size; };
+    int row = -1, id1 = 0, pg1 = 0, id2 = 0;
+    if (cl < n_ids) {
+        const int id = ids[cl];
+        row = row_of(id, p.page_table[id / page_size]);
+    }
+    if (PT + cl < n_ids) {
+        id1 = ids[PT + cl];
+        pg1 = p.page_table[id1 / page_size];
+    }
+    if (2 * PT + cl < n_ids) id2 = ids[2 * PT + cl];
+    for (int i = 0; i < n_tiles; ++i) {
+        const int sk = i % KS, sv = i % VS, c0 = i * PT, n_here = min(PT, n_ids - c0);
+        if (i >= KS) bar_sync(EMPTY_K + sk, NKB);
+        if (i >= VS) bar_sync(EMPTY_V + sv, NVB);
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {   // a cell's 16 chunks of INT8 codes, or 8 of 4-bit ones (u < 4)
+            const int e = lane + 32 * u;
+            if constexpr (KQ4 == VQ4) {
+                if (KQ4 && u >= 4) continue;
+                constexpr int SH = KQ4 ? 3 : 4;
+                const int cw = e >> SH, j = e & ((1 << SH) - 1), c = 16 * f + cw;
+                const int r = __shfl_sync(0xffffffffu, row, cw);
+                if (c < n_here) {
+                    cp_async16(&sm.k[sk][c * SM::KB + ((j ^ ksw(c)) << 4)], kc + (size_t) r * SM::KB + j * 16);
+                    cp_async16(&sm.v[sv][c * SM::VB + ((j ^ (c & 7)) << 4)], vc + (size_t) r * SM::VB + j * 16);
+                }
+            } else {   // k8v4: K's 16 chunks a cell, V's 8
+                {
+                    const int cw = e >> 4, j = e & 15, c = 16 * f + cw;
+                    const int r = __shfl_sync(0xffffffffu, row, cw);
+                    if (c < n_here)
+                        cp_async16(&sm.k[sk][c * SM::KB + ((j ^ ksw(c)) << 4)], kc + (size_t) r * SM::KB + j * 16);
+                }
+                if (u < 4) {
+                    const int cw = e >> 3, j = e & 7, c = 16 * f + cw;
+                    const int r = __shfl_sync(0xffffffffu, row, cw);
+                    if (c < n_here)
+                        cp_async16(&sm.v[sv][c * SM::VB + ((j ^ (c & 7)) << 4)], vc + (size_t) r * SM::VB + j * 16);
+                }
+            }
+        }
+        const bool vl = lane >= 16;   // lanes 0-15 a cell's K scales, 16-31 its V scales
+        if constexpr (!KQ4 && !VQ4) {
+            uint2* sd = vl ? &sm.vs[sv][cl] : &sm.ks[sk][cl];
+            if (cl < n_here) cp_async8(sd, (vl ? p.v_scale : p.k_scale) + (size_t) row * (HD / KV_Q8_GROUP));
+            else *sd = make_uint2(0u, 0u);   // no scale for the multiply of a missing cell's stale codes
+        } else if (vl) {
+            scales_in(&sm.vs[sv][cl], cl < n_here ? p.v_q4s + (size_t) row * (HD / KV_Q4_GROUP) : nullptr, cl < n_here);
+        } else {
+            scales_in(&sm.ks[sk][cl],
+                      cl < n_here ? (KQ4 ? p.k_q4s + (size_t) row * (HD / KV_Q4_GROUP)
+                                         : p.k_scale + (size_t) row * (HD / KV_Q8_GROUP))
+                                  : nullptr,
+                      cl < n_here);
+        }
+        lamina::kernels::cp_commit();
+        if (i >= 1) {
+            lamina::kernels::cp_wait<1>();
+            bar_arrive(FULL_K + (i - 1) % KS, NKB);
+            bar_arrive(FULL_V + (i - 1) % VS, NVB);
+        }
+        row = cl < n_ids - c0 - PT ? row_of(id1, pg1) : -1;
+        id1 = id2;
+        pg1 = c0 + 2 * PT + cl < n_ids ? p.page_table[id2 / page_size] : 0;
+        id2 = c0 + 3 * PT + cl < n_ids ? ids[c0 + 3 * PT + cl] : 0;
+    }
+    lamina::kernels::cp_wait<0>();
+    bar_arrive(FULL_K + (n_tiles - 1) % KS, NKB);
+    bar_arrive(FULL_V + (n_tiles - 1) % VS, NVB);
+}
+
+// q's limbs as a score warp's A fragments: [limb][k-step][register], rows gid and gid + 8
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void query_limbs(const Smem<G, KQ4, VQ4>& sm, Place me, const float* q,
+                                            unsigned (&qa)[3][8][4]) {
+    const int gid = me.gid, tig = me.tig;
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float mx = sm.qmax[gid + 8 * r];
+        inv[r] = mx > 0.0f ? pow2f(23 - (exp_of(mx) - 126)) : 0.0f;
+    }
+#pragma unroll
+    for (int ks = 0; ks < 8; ++ks)
+#pragma unroll
+        for (int r = 0; r < 2; ++r)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int row = gid + 8 * r;
+                float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (row < G) {
+                    const int d = 32 * ks + 16 * hf + 4 * tig;
+                    if constexpr (KQ4) f = *reinterpret_cast<const float4*>(&sm.qr[row][d]);
+                    else f = *reinterpret_cast<const float4*>(q + (size_t) row * HD + d);
+                }
+                const float fv[4] = {f.x, f.y, f.z, f.w};
+                unsigned u[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    u[e] = (unsigned) max(-8388607, min(8388607, __float2int_rn(fv[e] * inv[r])));
+                pack3(u[0], u[1], u[2], u[3], qa[0][ks][r + 2 * hf], qa[1][ks][r + 2 * hf], qa[2][ks][r + 2 * hf]);
+            }
+}
+
+// A score warp's raw scores of K ring slot s with 4-bit K: blocks 2g and 2g + 1 of each dim group g, matrix 2n + kk
+// holding n-tile n's cells of block 2g + kk, a lane's word the codes of dims 4tig.. (low nibbles: k 4tig..) and
+// 16 + 4tig.. (high: k 16 + 4tig..)
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void tile_scores_q4(const Smem<G, KQ4, VQ4>& sm, Place me, const unsigned (&qa)[3][8][4],
+                                               int s, float (&sv)[2][4]) {
+    using SM = Smem<G, KQ4, VQ4>;
+    const int lane = me.lane, w = me.warp, tig = me.tig;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        unsigned r4[4], kw[4];   // kw: the scales of blocks 2g and 2g + 1 of the lane's cells
+        {
+            const int n = lane >> 4, blk = 2 * g + ((lane >> 3) & 1);
+            const int cb = 16 * w + 4 * ((lane & 7) >> 1) + 2 * n + (lane & 1);
+            ldsm4(r4, &sm.k[s][cb * SM::KB + ((blk ^ ksw(cb)) << 4)]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) kw[e] = reinterpret_cast<const unsigned*>(&sm.ks[s][16 * w + 4 * tig + e])[g];
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            int acc[3][2][4];
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int n = 0; n < 2; ++n)
+#pragma unroll
+                    for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
+#pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const unsigned x = r4[2 * n + kk];
+                const unsigned b0 = nib_s8(x & 0x0F0F0F0Fu), b1 = nib_s8((x >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
+                    else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
+                }
+            }
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii)
+                    sv[n][ii] =
+                        fmaf(limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, LIMB_BIAS),
+                             __half2float(__ushort_as_half((unsigned short) (kw[2 * n + (ii & 1)] >> (16 * kk)))),
+                             sv[n][ii]);
+        }
+    }
+}
+
+// The same with INT8 K: the four group scales of the lane's cells read once
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void tile_scores_q8(const Smem<G, KQ4, VQ4>& sm, Place me, const unsigned (&qa)[3][8][4],
+                                               int s, float (&sv)[2][4]) {
+    const int lane = me.lane, w = me.warp, tig = me.tig;
+    uint2 kr[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) kr[e] = sm.ks[s][16 * w + 4 * tig + e];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        unsigned b[2][4];
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            const int cb = 16 * w + 4 * ((lane & 7) >> 1) + 2 * n + (lane & 1);
+            ldsm4(b[n], &sm.k[s][cb * HD + (((4 * g + (lane >> 3)) ^ ksw(cb)) << 4)]);
+        }
+        int acc[3][2][4];
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+#pragma unroll
+            for (int n = 0; n < 2; ++n)
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
+                    else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
+                }
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii)
+                sv[n][ii] = fmaf(limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, LIMB_BIAS),
+                                 scale_of(kr[2 * n + (ii & 1)], g), sv[n][ii]);
+    }
+}
+
+// The online softmax of tile i (probability slot sp): the tile's maximum over the four score warps, the running
+// maxima and sums, the probabilities and the rows' rescales into shared memory
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void tile_softmax(Smem<G, KQ4, VQ4>& sm, Place me, float (&sv)[2][4], const float (&qs)[2],
+                                             int n_here, int i, float (&m_run)[2], float (&lp)[2]) {
+    const int w = me.warp, gid = me.gid, tig = me.tig, sp = i & 1;
+    float mx[2] = {-FLT_MAX, -FLT_MAX};
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+            const int r = ii >> 1, cell = 16 * w + 4 * tig + 2 * n + (ii & 1);
+            const float v = cell < n_here ? sv[n][ii] * qs[r] : -FLT_MAX;
+            sv[n][ii] = v;
+            mx[r] = fmaxf(mx[r], v);
+        }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+        mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+    }
+    if (tig == 0) {
+        sm.red[sp][w][gid] = mx[0];
+        sm.red[sp][w][gid + 8] = mx[1];
+    }
+    bar_sync(SRED, 128);
+    float al[2], pm[2], pv[2][4];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = gid + 8 * r;
+        const float tmax =
+            fmaxf(fmaxf(sm.red[sp][0][row], sm.red[sp][1][row]), fmaxf(sm.red[sp][2][row], sm.red[sp][3][row]));
+        const float m_new = fmaxf(m_run[r], tmax);
+        al[r] = __expf(m_run[r] - m_new);
+        pm[r] = __expf(tmax - m_new);
+        m_run[r] = m_new;
+    }
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii) {
+            const int r = ii >> 1, cell = 16 * w + 4 * tig + 2 * n + (ii & 1);
+            pv[r][2 * n + (ii & 1)] = cell < n_here ? __expf(sv[n][ii] - m_run[r]) : 0.0f;
+        }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) lp[r] = fmaf(lp[r], al[r], (pv[r][0] + pv[r][1]) + (pv[r][2] + pv[r][3]));
+    if (i >= 2) bar_sync(EMPTY_P + sp, NPB);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = gid + 8 * r;
+        *reinterpret_cast<float4*>(&sm.p[sp][row][p_at(row, 16 * w + 4 * tig)]) =
+            make_float4(pv[r][0], pv[r][1], pv[r][2], pv[r][3]);
+    }
+    if (w == 0 && tig == 0) {
+        sm.alpha[sp][gid] = al[0];
+        sm.alpha[sp][gid + 8] = al[1];
+        sm.pmax[sp][gid] = pm[0];
+        sm.pmax[sp][gid + 8] = pm[1];
+    }
+    bar_arrive(FULL_P + sp, NPB);
+}
+
+// Warps 0-3, the scores: cells 16w + 4tig .. +3 of each tile in this lane's C fragments (rows gid, gid + 8), then the
+// rows' sums of probabilities (SPLIT: and their final maxima) into shared memory
+template <bool SPLIT, int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void score_tiles(Smem<G, KQ4, VQ4>& sm, Place me, const float* q, int n_ids, int n_tiles) {
+    const int w = me.warp, gid = me.gid, tig = me.tig;
+    unsigned qa[3][8][4];
+    query_limbs(sm, me, q, qa);
+    const float qs[2] = {sm.qsc[gid], sm.qsc[gid + 8]};
+    float m_run[2] = {-FLT_MAX, -FLT_MAX}, lp[2] = {0.0f, 0.0f};
+    for (int i = 0; i < n_tiles; ++i) {
+        const int s = i % KS, n_here = min(PT, n_ids - i * PT);
+        bar_sync(FULL_K + s, NKB);
+        float sv[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        if constexpr (KQ4) tile_scores_q4(sm, me, qa, s, sv);
+        else tile_scores_q8(sm, me, qa, s, sv);
+        if (i + KS < n_tiles) bar_arrive(EMPTY_K + s, NKB);
+        tile_softmax(sm, me, sv, qs, n_here, i, m_run, lp);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        lp[r] += __shfl_xor_sync(0xffffffffu, lp[r], 1);
+        lp[r] += __shfl_xor_sync(0xffffffffu, lp[r], 2);
+    }
+    if (tig == 0) {
+        sm.lsum[w][gid] = lp[0];
+        sm.lsum[w][gid + 8] = lp[1];
+    }
+    if (SPLIT && w == 0 && tig == 0) {
+        sm.mfin[gid] = m_run[0];
+        sm.mfin[gid + 8] = m_run[1];
+    }
+    bar_sync(END, NPB);
+}
+
+// A value warp's tile from V ring slot s with 4-bit V: blocks 2g (dims 64g..: db 0 and 1) and 2g + 1 (db 2 and 3),
+// each with its own scales, so p * vs and its fixed point per block; a block's chunk through ldmatrix.trans gives the
+// words an INT8 chunk would for db 2hb (low nibbles) and 2hb + 1 (high).  A 4-bit scale has the sign of its block's
+// largest value, so p * vs is signed fixed point here, its top limb signed, as the scores' q is.  Probability slot sp
+// of tile i is released once read when a tile two ahead takes it.
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void tile_values_q4(const Smem<G, KQ4, VQ4>& sm, Place me, int g, int s, int sp, int i,
+                                               int n_tiles, float (&o)[4][2][4]) {
+    using SM = Smem<G, KQ4, VQ4>;
+    const int lane = me.lane, gid = me.gid, tig = me.tig;
+    float al[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) al[r] = sm.alpha[sp][gid + 8 * r];
+#pragma unroll
+    for (int hb = 0; hb < 2; ++hb) {
+        const int blk = 2 * g + hb;
+        // cell c's scale of block blk: half hb of word g of its eight
+        auto vsc = [&](int c) {
+            const unsigned wd = reinterpret_cast<const unsigned*>(&sm.vs[s][c])[g];
+            return __half2float(__ushort_as_half((unsigned short) (wd >> (16 * hb))));
+        };
+        float vmax = fmaxf(fabsf(vsc(lane)), fabsf(vsc(lane + 32)));
+        vmax = warp_max(vmax);
+        float inv[2], ps[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int eb = exp_of(sm.pmax[sp][gid + 8 * r] * vmax) - 126;
+            const bool ok = eb >= -103;
+            inv[r] = ok ? pow2f(23 - eb) : 0.0f;
+            ps[r] = ok ? pow2f(eb - 23) : 0.0f;
+        }
+        unsigned pa[3][2][4];   // [limb][k-step][register]
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const int c = 32 * kk + 16 * hf + 2 * tig;   // cells c, c+1, c+8, c+9
+                const float v0 = vsc(c), v1 = vsc(c + 1), v8 = vsc(c + 8), v9 = vsc(c + 9);
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const int row = gid + 8 * r;
+                    const float2 pa2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c)]);
+                    const float2 pb2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c + 8)]);
+                    const int x = r + 2 * hf;
+                    auto fx = [&](float y) {
+                        return (unsigned) max(-8388607, min(8388607, __float2int_rn(y * inv[r])));
+                    };
+                    pack3(fx(pa2.x * v0), fx(pa2.y * v1), fx(pb2.x * v8), fx(pb2.y * v9), pa[0][kk][x], pa[1][kk][x],
+                          pa[2][kk][x]);
+                }
+            }
+        if (hb == 1 && i + 2 < n_tiles) bar_arrive(EMPTY_P + sp, NPB);
+#pragma unroll
+        for (int hl = 0; hl < 2; ++hl) {   // low nibbles: db 2hb, high: 2hb + 1
+            const int db = 2 * hb + hl;
+            unsigned bv[2][2][2];   // [k-step][parity][b0, b1]
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk) {
+                const int cell = 32 * kk + 8 * (lane >> 3) + (lane & 7);
+                unsigned r4[4];
+                ldsm4t(r4, &sm.v[s][cell * SM::VB + ((blk ^ (cell & 7)) << 4)]);
+#pragma unroll
+                for (int m = 0; m < 4; ++m) r4[m] = nib_s8((r4[m] >> (4 * hl)) & 0x0F0F0F0Fu);
+                bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
+                bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
+                bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
+                bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
+            }
+            int acc[3][2][4];
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int par = 0; par < 2; ++par)
+#pragma unroll
+                    for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
+#pragma unroll
+            for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+                for (int j = 0; j < 3; ++j)
+#pragma unroll
+                    for (int par = 0; par < 2; ++par) {
+                        if (j < 2) mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
+                        else mma_s8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
+                    }
+#pragma unroll
+            for (int par = 0; par < 2; ++par)
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) {
+                    const int r = ii >> 1;
+                    o[db][par][ii] = fmaf(o[db][par][ii], al[r],
+                                          limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii], 65536.0f * ps[r],
+                                                 256.0f * ps[r], ps[r], LIMB_BIAS * ps[r]));
+                }
+        }
+    }
+}
+
+// The same with INT8 V: the fixed point of p * vs is 2^-23 of the tile's largest p times its largest V scale in this
+// group
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void tile_values_q8(const Smem<G, KQ4, VQ4>& sm, Place me, int g, int s, int sp, int i,
+                                               int n_tiles, float (&o)[4][2][4]) {
+    const int lane = me.lane, gid = me.gid, tig = me.tig;
+    float vmax = fmaxf(scale_of(sm.vs[s][lane], g), scale_of(sm.vs[s][lane + 32], g));
+    vmax = warp_max(vmax);
+    float inv[2], ps[2], al[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = gid + 8 * r;
+        const int eb = exp_of(sm.pmax[sp][row] * vmax) - 126;
+        const bool ok = eb >= -103;
+        inv[r] = ok ? pow2f(23 - eb) : 0.0f;
+        ps[r] = ok ? pow2f(eb - 23) : 0.0f;
+        al[r] = sm.alpha[sp][row];
+    }
+    unsigned pa[3][2][4];   // [limb][k-step][register]
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const int c = 32 * kk + 16 * hf + 2 * tig;   // cells c, c+1, c+8, c+9
+            const float v0 = scale_of(sm.vs[s][c], g), v1 = scale_of(sm.vs[s][c + 1], g);
+            const float v8 = scale_of(sm.vs[s][c + 8], g), v9 = scale_of(sm.vs[s][c + 9], g);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = gid + 8 * r;
+                const float2 pa2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c)]);
+                const float2 pb2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c + 8)]);
+                const int x = r + 2 * hf;
+                pack3(fx23(pa2.x * v0 * inv[r]), fx23(pa2.y * v1 * inv[r]), fx23(pb2.x * v8 * inv[r]),
+                      fx23(pb2.y * v9 * inv[r]), pa[0][kk][x], pa[1][kk][x], pa[2][kk][x]);
+            }
+        }
+    if (i + 2 < n_tiles) bar_arrive(EMPTY_P + sp, NPB);
+#pragma unroll
+    for (int db = 0; db < 4; ++db) {
+        unsigned bv[2][2][2];   // [k-step][parity][b0, b1]
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const int cell = 32 * kk + 8 * (lane >> 3) + (lane & 7);
+            unsigned r4[4];
+            ldsm4t(r4, &sm.v[s][cell * HD + (((4 * g + db) ^ (cell & 7)) << 4)]);
+            bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
+            bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
+            bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
+            bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
+        }
+        int acc[3][2][4];
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+#pragma unroll
+            for (int par = 0; par < 2; ++par)
+#pragma unroll
+                for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk)
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int par = 0; par < 2; ++par) mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
+#pragma unroll
+        for (int par = 0; par < 2; ++par)
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii) {
+                const int r = ii >> 1;
+                o[db][par][ii] = fmaf(o[db][par][ii], al[r],
+                                      limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii], 65536.0f * ps[r],
+                                             256.0f * ps[r], ps[r], LIMB_BIAS * ps[r]));
+            }
+    }
+}
+
+// Warps 4-7, the values: dims 64g .. 64g+63 as 16-dim blocks db; n-tile (db, par) column j is dim 64g + 16db + 2j +
+// par, and k index 4tig + e of a k-step's half hf is cell 16hf + {2tig, 2tig+1, 2tig+8, 2tig+9}[e] (as ldmatrix.trans
+// hands out V and two byte permutes rearrange it)
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void value_tiles(const Smem<G, KQ4, VQ4>& sm, Place me, int n_tiles, float (&o)[4][2][4]) {
+    const int g = me.warp - 4;
+#pragma unroll
+    for (int a = 0; a < 4; ++a)
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+#pragma unroll
+            for (int ii = 0; ii < 4; ++ii) o[a][b][ii] = 0.0f;
+    for (int i = 0; i < n_tiles; ++i) {
+        const int sp = i & 1, s = i % VS;
+        bar_sync(FULL_P + sp, NPB);
+        bar_sync(FULL_V + s, NVB);
+        if constexpr (VQ4) tile_values_q4(sm, me, g, s, sp, i, n_tiles, o);
+        else tile_values_q8(sm, me, g, s, sp, i, n_tiles, o);
+        if (i + VS < n_tiles) bar_arrive(EMPTY_V + s, NVB);
+    }
+}
+
+// SPLIT: a value warp's o as it is, with each row's maximum and sum, into the partials of query qi's split
+// blockIdx.z
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void store_partials(const Smem<G, KQ4, VQ4>& sm, Place me, const float (&o)[4][2][4],
+                                               const Partials& part, size_t qi, int kvh, int n_kv_heads) {
+    const int lane = me.lane, g = me.warp - 4, gid = me.gid, tig = me.tig;
+    float* base = part.acc + qi * part.stride;
+    const size_t hq = (size_t) blockIdx.z * n_kv_heads * G + (size_t) kvh * G;   // the block's first head
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = gid + 8 * r;
+        if (row >= G) continue;
+#pragma unroll
+        for (int db = 0; db < 4; ++db)
+            *reinterpret_cast<float4*>(&base[(hq + row) * HD + 64 * g + 16 * db + 4 * tig]) =
+                make_float4(o[db][0][2 * r], o[db][1][2 * r], o[db][0][2 * r + 1], o[db][1][2 * r + 1]);
+    }
+    if (g == 0 && lane < G) {
+        base[part.m + hq + lane] = sm.mfin[lane];
+        base[part.l + hq + lane] = (sm.lsum[0][lane] + sm.lsum[1][lane]) + (sm.lsum[2][lane] + sm.lsum[3][lane]);
+    }
+}
+
+// A value warp's o over its rows' sums into attn; VQ4: the rows into the K ring (free after the last tile), rotated
+// back, a warp a row
+template <int G, bool KQ4, bool VQ4>
+__device__ __forceinline__ void store_rows(Smem<G, KQ4, VQ4>& sm, Place me, const float (&o)[4][2][4], float* attn) {
+    const int lane = me.lane, g = me.warp - 4, gid = me.gid, tig = me.tig;
+    float* rows = VQ4 ? reinterpret_cast<float*>(&sm.k[0][0]) : attn;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const int row = gid + 8 * r;
+        if (row >= G) continue;
+        const float l = (sm.lsum[0][row] + sm.lsum[1][row]) + (sm.lsum[2][row] + sm.lsum[3][row]);
+#pragma unroll
+        for (int db = 0; db < 4; ++db) {   // dims 64g + 16db + 4tig + {0, 1, 2, 3}
+            float4 out = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (l > 0.0f)
+                out = make_float4(o[db][0][2 * r] / l, o[db][1][2 * r] / l, o[db][0][2 * r + 1] / l,
+                                  o[db][1][2 * r + 1] / l);
+            *reinterpret_cast<float4*>(&rows[(size_t) row * HD + 64 * g + 16 * db + 4 * tig]) = out;
+        }
+    }
+    if constexpr (VQ4) {
+        bar_sync(SRED, 128);
+        for (int row = g; row < G; row += 4) {
+            float v[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) v[i] = rows[row * HD + 32 * i + lane];
+            fwht256_warp(v, lane);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) attn[(size_t) row * HD + 32 * i + lane] = v[i];
+        }
+    }
+}
+}   // namespace pf
+
+template <int G, bool SPLIT, bool KQ4, bool VQ4>
+__global__ void __launch_bounds__(pf::NT, 1)
+attn_mma_kernel(const float* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
+                const int32_t* __restrict__ steps, int n_kv_heads, int page_size, float scale, float* __restrict__ attn,
+                int cap, Partials part) {
+    using namespace pf;
+    using SM = Smem<G, KQ4, VQ4>;
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    SM& sm = *reinterpret_cast<SM*>(smem_raw);
+    const int kvh = blockIdx.x;
+    const size_t qi = blockIdx.y;
+    const size_t head0 = qi * (size_t) (n_kv_heads * G) + (size_t) kvh * G;
+    q += head0 * HD;
+    if constexpr (!SPLIT) attn += head0 * HD;
+    ids += qi * (size_t) cap;
+    int n_ids = __ldg(steps + qi * kStepCount + kStepWidth);
+    if constexpr (SPLIT) {
+        const int c = split_cells(n_ids, part.splits), c0 = (int) blockIdx.z * c;
+        if (c0 >= n_ids) return;
+        ids += c0;
+        n_ids = min(c, n_ids - c0);
+    }
+    const int n_tiles = (n_ids + PT - 1) / PT;
+    const int t = threadIdx.x, lane = t & 31;
+    const Place me{t, lane, t >> 5, lane >> 2, lane & 3};
+    query_scales(sm, me, q, scale);
     __syncthreads();
     if (!SPLIT && n_tiles == 0) {
         for (int i = t; i < G * HD; i += NT) attn[i] = 0.0f;
         return;
     }
-
-    if (warp >= 8) {
-        // ======== fetch, K and V together: warp 8 + f takes cells 16f .. 16f+15 of each tile (lane l & 15 looks up
-        // a cell's row); tile i is issued, then tile i-1 signalled once its copies have landed
-        static_assert(VQ4 || !KQ4, "a 4-bit K goes with a 4-bit V");
-        const int f = warp - 8, cl = 16 * f + (lane & 15);
-        const uint8_t* kc = KQ4 ? p.k_q4 : reinterpret_cast<const uint8_t*>(p.k_q);
-        const uint8_t* vc = VQ4 ? p.v_q4 : reinterpret_cast<const uint8_t*>(p.v_q);
-        auto row_of = [&](int id, int pg) { return (pg * n_kv_heads + kvh) * page_size + id % page_size; };
-        int row = -1, id1 = 0, pg1 = 0, id2 = 0;
-        if (cl < n_ids) {
-            const int id = ids[cl];
-            row = row_of(id, p.page_table[id / page_size]);
-        }
-        if (PT + cl < n_ids) {
-            id1 = ids[PT + cl];
-            pg1 = p.page_table[id1 / page_size];
-        }
-        if (2 * PT + cl < n_ids) id2 = ids[2 * PT + cl];
-        for (int i = 0; i < n_tiles; ++i) {
-            const int sk = i % KS, sv = i % VS, c0 = i * PT, n_here = min(PT, n_ids - c0);
-            if (i >= KS) bar_sync(EMPTY_K + sk, NKB);
-            if (i >= VS) bar_sync(EMPTY_V + sv, NVB);
-#pragma unroll
-            for (int u = 0; u < 8; ++u) {   // a cell's 16 chunks of INT8 codes, or 8 of 4-bit ones (u < 4)
-                const int e = lane + 32 * u;
-                if constexpr (KQ4 == VQ4) {
-                    if (KQ4 && u >= 4) continue;
-                    constexpr int SH = KQ4 ? 3 : 4;
-                    const int cw = e >> SH, j = e & ((1 << SH) - 1), c = 16 * f + cw;
-                    const int r = __shfl_sync(0xffffffffu, row, cw);
-                    if (c < n_here) {
-                        cp_async16(&sm.k[sk][c * SM::KB + ((j ^ ksw(c)) << 4)], kc + (size_t) r * SM::KB + j * 16);
-                        cp_async16(&sm.v[sv][c * SM::VB + ((j ^ (c & 7)) << 4)], vc + (size_t) r * SM::VB + j * 16);
-                    }
-                } else {   // k8v4: K's 16 chunks a cell, V's 8
-                    {
-                        const int cw = e >> 4, j = e & 15, c = 16 * f + cw;
-                        const int r = __shfl_sync(0xffffffffu, row, cw);
-                        if (c < n_here)
-                            cp_async16(&sm.k[sk][c * SM::KB + ((j ^ ksw(c)) << 4)], kc + (size_t) r * SM::KB + j * 16);
-                    }
-                    if (u < 4) {
-                        const int cw = e >> 3, j = e & 7, c = 16 * f + cw;
-                        const int r = __shfl_sync(0xffffffffu, row, cw);
-                        if (c < n_here)
-                            cp_async16(&sm.v[sv][c * SM::VB + ((j ^ (c & 7)) << 4)], vc + (size_t) r * SM::VB + j * 16);
-                    }
-                }
-            }
-            const bool vl = lane >= 16;   // lanes 0-15 a cell's K scales, 16-31 its V scales
-            if constexpr (!KQ4 && !VQ4) {
-                uint2* sd = vl ? &sm.vs[sv][cl] : &sm.ks[sk][cl];
-                if (cl < n_here) cp_async8(sd, (vl ? p.v_scale : p.k_scale) + (size_t) row * (HD / KV_Q8_GROUP));
-                else *sd = make_uint2(0u, 0u);   // no scale for the multiply of a missing cell's stale codes
-            } else if (vl) {
-                scales_in(&sm.vs[sv][cl], cl < n_here ? p.v_q4s + (size_t) row * (HD / KV_Q4_GROUP) : nullptr,
-                          cl < n_here);
-            } else {
-                scales_in(&sm.ks[sk][cl],
-                          cl < n_here ? (KQ4 ? p.k_q4s + (size_t) row * (HD / KV_Q4_GROUP)
-                                             : p.k_scale + (size_t) row * (HD / KV_Q8_GROUP))
-                                      : nullptr,
-                          cl < n_here);
-            }
-            lamina::kernels::cp_commit();
-            if (i >= 1) {
-                lamina::kernels::cp_wait<1>();
-                bar_arrive(FULL_K + (i - 1) % KS, NKB);
-                bar_arrive(FULL_V + (i - 1) % VS, NVB);
-            }
-            row = cl < n_ids - c0 - PT ? row_of(id1, pg1) : -1;
-            id1 = id2;
-            pg1 = c0 + 2 * PT + cl < n_ids ? p.page_table[id2 / page_size] : 0;
-            id2 = c0 + 3 * PT + cl < n_ids ? ids[c0 + 3 * PT + cl] : 0;
-        }
-        lamina::kernels::cp_wait<0>();
-        bar_arrive(FULL_K + (n_tiles - 1) % KS, NKB);
-        bar_arrive(FULL_V + (n_tiles - 1) % VS, NVB);
-    } else if (warp < 4) {
-        // ======== scores: cells 16w + 4tig .. +3 of each tile in this lane's C fragments (rows gid, gid + 8)
-        const int w = warp;
-        unsigned qa[3][8][4];   // q's limbs as A fragments: [limb][k-step][register]
-        {
-            float inv[2];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const float mx = sm.qmax[gid + 8 * r];
-                inv[r] = mx > 0.0f ? pow2f(23 - (exp_of(mx) - 126)) : 0.0f;
-            }
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks)
-#pragma unroll
-                for (int r = 0; r < 2; ++r)
-#pragma unroll
-                    for (int hf = 0; hf < 2; ++hf) {
-                        const int row = gid + 8 * r;
-                        float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
-                        if (row < G) {
-                            const int d = 32 * ks + 16 * hf + 4 * tig;
-                            if constexpr (KQ4) f = *reinterpret_cast<const float4*>(&sm.qr[row][d]);
-                            else f = *reinterpret_cast<const float4*>(q + (size_t) row * HD + d);
-                        }
-                        const float fv[4] = {f.x, f.y, f.z, f.w};
-                        unsigned u[4];
-#pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            u[e] = (unsigned) max(-8388607, min(8388607, __float2int_rn(fv[e] * inv[r])));
-                        pack3(u[0], u[1], u[2], u[3], qa[0][ks][r + 2 * hf], qa[1][ks][r + 2 * hf],
-                              qa[2][ks][r + 2 * hf]);
-                    }
-        }
-        const float qs[2] = {sm.qsc[gid], sm.qsc[gid + 8]};
-        float m_run[2] = {-FLT_MAX, -FLT_MAX}, lp[2] = {0.0f, 0.0f};
-        for (int i = 0; i < n_tiles; ++i) {
-            const int s = i % KS, sp = i & 1, n_here = min(PT, n_ids - i * PT);
-            bar_sync(FULL_K + s, NKB);
-            uint2 kr[4];   // INT8: the four group scales of the lane's cells (4-bit K: read per group below)
-            if constexpr (!KQ4)
-#pragma unroll
-                for (int e = 0; e < 4; ++e) kr[e] = sm.ks[s][16 * w + 4 * tig + e];
-            float sv[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
-#pragma unroll
-            for (int g = 0; g < 4; ++g) {
-                if constexpr (KQ4) {
-                    // blocks 2g and 2g + 1: matrix 2n + kk holds n-tile n's cells of block 2g + kk, a lane's word the
-                    // codes of dims 4tig.. (low nibbles: k 4tig..) and 16 + 4tig.. (high: k 16 + 4tig..)
-                    unsigned r4[4], kw[4];   // kw: the scales of blocks 2g and 2g + 1 of the lane's cells
-                    {
-                        const int n = lane >> 4, blk = 2 * g + ((lane >> 3) & 1);
-                        const int cb = 16 * w + 4 * ((lane & 7) >> 1) + 2 * n + (lane & 1);
-                        ldsm4(r4, &sm.k[s][cb * SM::KB + ((blk ^ ksw(cb)) << 4)]);
-                    }
-#pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        kw[e] = reinterpret_cast<const unsigned*>(&sm.ks[s][16 * w + 4 * tig + e])[g];
-#pragma unroll
-                    for (int kk = 0; kk < 2; ++kk) {
-                        int acc[3][2][4];
-#pragma unroll
-                        for (int j = 0; j < 3; ++j)
-#pragma unroll
-                            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                                for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
-#pragma unroll
-                        for (int n = 0; n < 2; ++n) {
-                            const unsigned x = r4[2 * n + kk];
-                            const unsigned b0 = nib_s8(x & 0x0F0F0F0Fu), b1 = nib_s8((x >> 4) & 0x0F0F0F0Fu);
-#pragma unroll
-                            for (int j = 0; j < 3; ++j) {
-                                if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
-                                else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
-                            }
-                        }
-#pragma unroll
-                        for (int n = 0; n < 2; ++n)
-#pragma unroll
-                            for (int ii = 0; ii < 4; ++ii)
-                                sv[n][ii] = fmaf(
-                                    limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, kS),
-                                    __half2float(
-                                        __ushort_as_half((unsigned short) (kw[2 * n + (ii & 1)] >> (16 * kk)))),
-                                    sv[n][ii]);
-                    }
-                } else {
-                    unsigned b[2][4];
-#pragma unroll
-                    for (int n = 0; n < 2; ++n) {
-                        const int cb = 16 * w + 4 * ((lane & 7) >> 1) + 2 * n + (lane & 1);
-                        ldsm4(b[n], &sm.k[s][cb * HD + (((4 * g + (lane >> 3)) ^ ksw(cb)) << 4)]);
-                    }
-                    int acc[3][2][4];
-#pragma unroll
-                    for (int j = 0; j < 3; ++j)
-#pragma unroll
-                        for (int n = 0; n < 2; ++n)
-#pragma unroll
-                            for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
-#pragma unroll
-                    for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                        for (int j = 0; j < 3; ++j)
-#pragma unroll
-                            for (int n = 0; n < 2; ++n) {
-                                if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
-                                else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
-                            }
-#pragma unroll
-                    for (int n = 0; n < 2; ++n)
-#pragma unroll
-                        for (int ii = 0; ii < 4; ++ii)
-                            sv[n][ii] =
-                                fmaf(limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, kS),
-                                     scale_of(kr[2 * n + (ii & 1)], g), sv[n][ii]);
-                }
-            }
-            if (i + KS < n_tiles) bar_arrive(EMPTY_K + s, NKB);
-            // online softmax: the tile's maximum over the four warps
-            float mx[2] = {-FLT_MAX, -FLT_MAX};
-#pragma unroll
-            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) {
-                    const int r = ii >> 1, cell = 16 * w + 4 * tig + 2 * n + (ii & 1);
-                    const float v = cell < n_here ? sv[n][ii] * qs[r] : -FLT_MAX;
-                    sv[n][ii] = v;
-                    mx[r] = fmaxf(mx[r], v);
-                }
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
-                mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
-            }
-            if (tig == 0) {
-                sm.red[sp][w][gid] = mx[0];
-                sm.red[sp][w][gid + 8] = mx[1];
-            }
-            bar_sync(SRED, 128);
-            float al[2], pm[2], pv[2][4];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int row = gid + 8 * r;
-                const float tmax =
-                    fmaxf(fmaxf(sm.red[sp][0][row], sm.red[sp][1][row]), fmaxf(sm.red[sp][2][row], sm.red[sp][3][row]));
-                const float m_new = fmaxf(m_run[r], tmax);
-                al[r] = __expf(m_run[r] - m_new);
-                pm[r] = __expf(tmax - m_new);
-                m_run[r] = m_new;
-            }
-#pragma unroll
-            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) {
-                    const int r = ii >> 1, cell = 16 * w + 4 * tig + 2 * n + (ii & 1);
-                    pv[r][2 * n + (ii & 1)] = cell < n_here ? __expf(sv[n][ii] - m_run[r]) : 0.0f;
-                }
-#pragma unroll
-            for (int r = 0; r < 2; ++r) lp[r] = fmaf(lp[r], al[r], (pv[r][0] + pv[r][1]) + (pv[r][2] + pv[r][3]));
-            if (i >= 2) bar_sync(EMPTY_P + sp, NPB);
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int row = gid + 8 * r;
-                *reinterpret_cast<float4*>(&sm.p[sp][row][p_at(row, 16 * w + 4 * tig)]) =
-                    make_float4(pv[r][0], pv[r][1], pv[r][2], pv[r][3]);
-            }
-            if (w == 0 && tig == 0) {
-                sm.alpha[sp][gid] = al[0];
-                sm.alpha[sp][gid + 8] = al[1];
-                sm.pmax[sp][gid] = pm[0];
-                sm.pmax[sp][gid + 8] = pm[1];
-            }
-            bar_arrive(FULL_P + sp, NPB);
-        }
-#pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            lp[r] += __shfl_xor_sync(0xffffffffu, lp[r], 1);
-            lp[r] += __shfl_xor_sync(0xffffffffu, lp[r], 2);
-        }
-        if (tig == 0) {
-            sm.lsum[w][gid] = lp[0];
-            sm.lsum[w][gid + 8] = lp[1];
-        }
-        if (SPLIT && w == 0 && tig == 0) {
-            sm.mfin[gid] = m_run[0];
-            sm.mfin[gid + 8] = m_run[1];
-        }
-        bar_sync(END, NPB);
+    if (me.warp >= 8) {
+        fetch_tiles(sm, me, p, ids, n_ids, n_tiles, kvh, n_kv_heads, page_size);
+    } else if (me.warp < 4) {
+        score_tiles<SPLIT>(sm, me, q, n_ids, n_tiles);
     } else {
-        // ======== values: dims 64g .. 64g+63 as 16-dim blocks db; n-tile (db, par) column j is dim
-        // 64g + 16db + 2j + par, and k index 4tig + e of a k-step's half hf is cell 16hf + {2tig, 2tig+1, 2tig+8,
-        // 2tig+9}[e] (as ldmatrix.trans hands out V and two byte permutes rearrange it)
-        const int g = warp - 4;
         float o[4][2][4];
-#pragma unroll
-        for (int a = 0; a < 4; ++a)
-#pragma unroll
-            for (int b = 0; b < 2; ++b)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) o[a][b][ii] = 0.0f;
-        for (int i = 0; i < n_tiles; ++i) {
-            const int sp = i & 1, s = i % VS;
-            bar_sync(FULL_P + sp, NPB);
-            bar_sync(FULL_V + s, NVB);
-            if constexpr (VQ4) {
-                // blocks 2g (dims 64g..: db 0 and 1) and 2g + 1 (db 2 and 3), each with its own scales, so p * vs and
-                // its fixed point per block; a block's chunk through ldmatrix.trans gives the words an INT8 chunk
-                // would for db 2hb (low nibbles) and 2hb + 1 (high).  A 4-bit scale has the sign of its block's
-                // largest value, so p * vs is signed fixed point here, its top limb signed, as the scores' q is
-                float al[2];
-#pragma unroll
-                for (int r = 0; r < 2; ++r) al[r] = sm.alpha[sp][gid + 8 * r];
-#pragma unroll
-                for (int hb = 0; hb < 2; ++hb) {
-                    const int blk = 2 * g + hb;
-                    // cell c's scale of block blk: half hb of word g of its eight
-                    auto vsc = [&](int c) {
-                        const unsigned wd = reinterpret_cast<const unsigned*>(&sm.vs[s][c])[g];
-                        return __half2float(__ushort_as_half((unsigned short) (wd >> (16 * hb))));
-                    };
-                    float vmax = fmaxf(fabsf(vsc(lane)), fabsf(vsc(lane + 32)));
-                    vmax = warp_max(vmax);
-                    float inv[2], ps[2];
-#pragma unroll
-                    for (int r = 0; r < 2; ++r) {
-                        const int eb = exp_of(sm.pmax[sp][gid + 8 * r] * vmax) - 126;
-                        const bool ok = eb >= -103;
-                        inv[r] = ok ? pow2f(23 - eb) : 0.0f;
-                        ps[r] = ok ? pow2f(eb - 23) : 0.0f;
-                    }
-                    unsigned pa[3][2][4];   // [limb][k-step][register]
-#pragma unroll
-                    for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                        for (int hf = 0; hf < 2; ++hf) {
-                            const int c = 32 * kk + 16 * hf + 2 * tig;   // cells c, c+1, c+8, c+9
-                            const float v0 = vsc(c), v1 = vsc(c + 1), v8 = vsc(c + 8), v9 = vsc(c + 9);
-#pragma unroll
-                            for (int r = 0; r < 2; ++r) {
-                                const int row = gid + 8 * r;
-                                const float2 pa2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c)]);
-                                const float2 pb2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c + 8)]);
-                                const int x = r + 2 * hf;
-                                auto fx = [&](float y) {
-                                    return (unsigned) max(-8388607, min(8388607, __float2int_rn(y * inv[r])));
-                                };
-                                pack3(fx(pa2.x * v0), fx(pa2.y * v1), fx(pb2.x * v8), fx(pb2.y * v9), pa[0][kk][x],
-                                      pa[1][kk][x], pa[2][kk][x]);
-                            }
-                        }
-                    if (hb == 1 && i + 2 < n_tiles) bar_arrive(EMPTY_P + sp, NPB);
-#pragma unroll
-                    for (int hl = 0; hl < 2; ++hl) {   // low nibbles: db 2hb, high: 2hb + 1
-                        const int db = 2 * hb + hl;
-                        unsigned bv[2][2][2];   // [k-step][parity][b0, b1]
-#pragma unroll
-                        for (int kk = 0; kk < 2; ++kk) {
-                            const int cell = 32 * kk + 8 * (lane >> 3) + (lane & 7);
-                            unsigned r4[4];
-                            ldsm4t(r4, &sm.v[s][cell * SM::VB + ((blk ^ (cell & 7)) << 4)]);
-#pragma unroll
-                            for (int m = 0; m < 4; ++m) r4[m] = nib_s8((r4[m] >> (4 * hl)) & 0x0F0F0F0Fu);
-                            bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
-                            bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
-                            bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
-                            bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
-                        }
-                        int acc[3][2][4];
-#pragma unroll
-                        for (int j = 0; j < 3; ++j)
-#pragma unroll
-                            for (int par = 0; par < 2; ++par)
-#pragma unroll
-                                for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
-#pragma unroll
-                        for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                            for (int j = 0; j < 3; ++j)
-#pragma unroll
-                                for (int par = 0; par < 2; ++par) {
-                                    if (j < 2) mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-                                    else mma_s8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-                                }
-#pragma unroll
-                        for (int par = 0; par < 2; ++par)
-#pragma unroll
-                            for (int ii = 0; ii < 4; ++ii) {
-                                const int r = ii >> 1;
-                                o[db][par][ii] = fmaf(o[db][par][ii], al[r],
-                                                      limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii],
-                                                             65536.0f * ps[r], 256.0f * ps[r], ps[r], kS * ps[r]));
-                            }
-                    }
-                }
-            } else {
-                // the fixed point of p * vs: 2^-23 of the tile's largest p times its largest V scale in this group
-                float vmax = fmaxf(scale_of(sm.vs[s][lane], g), scale_of(sm.vs[s][lane + 32], g));
-                vmax = warp_max(vmax);
-                float inv[2], ps[2], al[2];
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const int row = gid + 8 * r;
-                    const int eb = exp_of(sm.pmax[sp][row] * vmax) - 126;
-                    const bool ok = eb >= -103;
-                    inv[r] = ok ? pow2f(23 - eb) : 0.0f;
-                    ps[r] = ok ? pow2f(eb - 23) : 0.0f;
-                    al[r] = sm.alpha[sp][row];
-                }
-                unsigned pa[3][2][4];   // [limb][k-step][register]
-#pragma unroll
-                for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                    for (int hf = 0; hf < 2; ++hf) {
-                        const int c = 32 * kk + 16 * hf + 2 * tig;   // cells c, c+1, c+8, c+9
-                        const float v0 = scale_of(sm.vs[s][c], g), v1 = scale_of(sm.vs[s][c + 1], g);
-                        const float v8 = scale_of(sm.vs[s][c + 8], g), v9 = scale_of(sm.vs[s][c + 9], g);
-#pragma unroll
-                        for (int r = 0; r < 2; ++r) {
-                            const int row = gid + 8 * r;
-                            const float2 pa2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c)]);
-                            const float2 pb2 = *reinterpret_cast<const float2*>(&sm.p[sp][row][p_at(row, c + 8)]);
-                            const int x = r + 2 * hf;
-                            pack3(fx23(pa2.x * v0 * inv[r]), fx23(pa2.y * v1 * inv[r]), fx23(pb2.x * v8 * inv[r]),
-                                  fx23(pb2.y * v9 * inv[r]), pa[0][kk][x], pa[1][kk][x], pa[2][kk][x]);
-                        }
-                    }
-                if (i + 2 < n_tiles) bar_arrive(EMPTY_P + sp, NPB);
-#pragma unroll
-                for (int db = 0; db < 4; ++db) {
-                    unsigned bv[2][2][2];   // [k-step][parity][b0, b1]
-#pragma unroll
-                    for (int kk = 0; kk < 2; ++kk) {
-                        const int cell = 32 * kk + 8 * (lane >> 3) + (lane & 7);
-                        unsigned r4[4];
-                        ldsm4t(r4, &sm.v[s][cell * HD + (((4 * g + db) ^ (cell & 7)) << 4)]);
-                        bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
-                        bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
-                        bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
-                        bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
-                    }
-                    int acc[3][2][4];
-#pragma unroll
-                    for (int j = 0; j < 3; ++j)
-#pragma unroll
-                        for (int par = 0; par < 2; ++par)
-#pragma unroll
-                            for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
-#pragma unroll
-                    for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                        for (int j = 0; j < 3; ++j)
-#pragma unroll
-                            for (int par = 0; par < 2; ++par)
-                                mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-#pragma unroll
-                    for (int par = 0; par < 2; ++par)
-#pragma unroll
-                        for (int ii = 0; ii < 4; ++ii) {
-                            const int r = ii >> 1;
-                            o[db][par][ii] = fmaf(o[db][par][ii], al[r],
-                                                  limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii],
-                                                         65536.0f * ps[r], 256.0f * ps[r], ps[r], kS * ps[r]));
-                        }
-                }
-            }
-            if (i + VS < n_tiles) bar_arrive(EMPTY_V + s, NVB);
-        }
+        value_tiles(sm, me, n_tiles, o);
         bar_sync(END, NPB);
-        if constexpr (SPLIT) {   // o as it is, with each row's maximum and sum
-            float* base = part.acc + qi * part.stride;
-            const size_t hq = (size_t) blockIdx.z * n_kv_heads * G + (size_t) kvh * G;   // the block's first head
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int row = gid + 8 * r;
-                if (row >= G) continue;
-#pragma unroll
-                for (int db = 0; db < 4; ++db)
-                    *reinterpret_cast<float4*>(&base[(hq + row) * HD + 64 * g + 16 * db + 4 * tig]) =
-                        make_float4(o[db][0][2 * r], o[db][1][2 * r], o[db][0][2 * r + 1], o[db][1][2 * r + 1]);
-            }
-            if (g == 0 && lane < G) {
-                base[part.m + hq + lane] = sm.mfin[lane];
-                base[part.l + hq + lane] =
-                    (sm.lsum[0][lane] + sm.lsum[1][lane]) + (sm.lsum[2][lane] + sm.lsum[3][lane]);
-            }
-        } else {
-            // VQ4: the rows into the K ring (free after the last tile), rotated back below
-            float* rows = VQ4 ? reinterpret_cast<float*>(&sm.k[0][0]) : attn;
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const int row = gid + 8 * r;
-                if (row >= G) continue;
-                const float l = (sm.lsum[0][row] + sm.lsum[1][row]) + (sm.lsum[2][row] + sm.lsum[3][row]);
-#pragma unroll
-                for (int db = 0; db < 4; ++db) {   // dims 64g + 16db + 4tig + {0, 1, 2, 3}
-                    float4 out = make_float4(0.f, 0.f, 0.f, 0.f);
-                    if (l > 0.0f)
-                        out = make_float4(o[db][0][2 * r] / l, o[db][1][2 * r] / l, o[db][0][2 * r + 1] / l,
-                                          o[db][1][2 * r + 1] / l);
-                    *reinterpret_cast<float4*>(&rows[(size_t) row * HD + 64 * g + 16 * db + 4 * tig]) = out;
-                }
-            }
-            if constexpr (VQ4) {   // a warp a row
-                bar_sync(SRED, 128);
-                for (int row = g; row < G; row += 4) {
-                    float v[8];
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) v[i] = rows[row * HD + 32 * i + lane];
-                    fwht256_warp(v, lane);
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) attn[(size_t) row * HD + 32 * i + lane] = v[i];
-                }
-            }
-        }
+        if constexpr (SPLIT) store_partials(sm, me, o, part, qi, kvh, n_kv_heads);
+        else store_rows(sm, me, o, attn);
     }
-}
-
-// x * sigmoid(raw) as native_qsa_gate_apply computes it: its TU's fast-math instructions
-__device__ __forceinline__ float gated(float x, float raw) {
-    float r;
-    asm("{\n\t.reg .f32 e;\n\tmul.ftz.f32 e, %2, 0fBFB8AA3B;\n\tex2.approx.ftz.f32 e, e;\n\t"
-        "add.ftz.f32 e, e, 0f3F800000;\n\trcp.approx.ftz.f32 e, e;\n\tmul.ftz.f32 %0, %1, e;\n\t}"
-        : "=f"(r)
-        : "f"(x), "f"(raw));
-    return r;
 }
 
 // The decode's merge: a block per (head, query), 4 groups of 64 threads adding every 4th split's sums, a thread 4
@@ -988,8 +1060,8 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
     }
 }
 
-// A decode query's splits at most: SPLIT_MAX (more cost the merge and each block's setup more than they gain), whole
-// tiles.
+// A decode query's splits at most: SPLIT_MAX (more cost the merge and each block's setup more than they gain), and no
+// more than the capacity's tiles (split_cells gives a split a tile's cells at least).
 int64_t max_splits(int64_t cap) { return std::max<int64_t>(1, std::min<int64_t>(SPLIT_MAX, (cap + PT - 1) / PT)); }
 // n_q queries' splits: a block of the INT8 kernel takes an SM, so all queries' blocks in one wave
 int decode_splits(int64_t cap, int64_t n_q, int64_t n_kv) {
@@ -1117,8 +1189,11 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
+// a query's partials (Partials: every split's sums, maxima and totals), rounded up to whole float4s: the next query's
+// sums are read as float4
 uint64_t qsa_decode_attn_scratch_floats(int64_t cap, const QsaShapes& s) {
-    return (uint64_t) max_splits(cap) * (uint64_t) s.n_head * (HD + 2) + 64;
+    const uint64_t floats = (uint64_t) max_splits(cap) * (uint64_t) s.n_head * (HD + 2);
+    return (floats + 3) / 4 * 4;
 }
 
 }   // namespace lamina::kernels

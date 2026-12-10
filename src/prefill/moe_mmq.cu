@@ -2,6 +2,7 @@
 // from the pinned ggml the build already takes; src/prefill/ggml_cuda_host.cu supplies the few host symbols of
 // ggml-cuda.cu it references.
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -96,7 +97,7 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
-    h[i] = g / (1.0f + __expf(-g)) * u;
+    h[i] = lamina::kernels::silu_fast(g) * u;
 }
 
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
@@ -240,7 +241,7 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
             u[3] = b.w;
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) h[k] = g[k] / (1.0f + __expf(-g[k])) * u[k];
+        for (int k = 0; k < 4; ++k) h[k] = lamina::kernels::silu_fast(g[k]) * u[k];
         xi = make_float4(h[0], h[1], h[2], h[3]);
     }
     if constexpr (rotated) xi = rotate128(xi, signs, i0, n_ff, scale);

@@ -35,6 +35,10 @@
 
 namespace {
 using lamina::kernels::block128_sum;
+using lamina::kernels::gated;
+using lamina::kernels::sigmoid_expf;
+using lamina::kernels::silu_expf;
+using lamina::kernels::silu_rn;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 using lamina::qwen35::kChunkCells;   // (the constants q36_engine.cu's kernel block takes)

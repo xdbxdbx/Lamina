@@ -1,8 +1,8 @@
-// include/lamina/kernels/draft_proxy.hpp - the drafter's head argmax through a 2-bit copy of its rows (basalt 29e7176's
-// two-stage argmax, for the Q6_K and Q8_0 heads): every row is scored from the copy (32-weight groups of four levels
-// and a half scale: 800 bytes a row of 2560 against Q6_K's 2100 and Q8_0's 2720), the rows whose score is near the
-// best are scored exactly (bitwise native_mmvq's logits), and the exact best is the draft.  Its softmax probability
-// takes the rescored rows' exact terms and the others' approximate ones.
+// include/lamina/kernels/draft_proxy.hpp - the drafter's head argmax through a 2-bit copy of its rows
+// (jesdga95/basalt's two-stage argmax, for the Q6_K and Q8_0 heads): every row is scored from the copy (32-weight
+// groups of four levels and a half scale: 800 bytes a row of 2560 against Q6_K's 2100 and Q8_0's 2720), the rows whose
+// score is near the best are scored exactly (bitwise native_mmvq's logits), and the exact best is the draft.  Its
+// softmax probability takes the rescored rows' exact terms and the others' approximate ones.
 #pragma once
 
 #include "lamina/core/geometry.hpp"

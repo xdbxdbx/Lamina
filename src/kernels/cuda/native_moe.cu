@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -41,8 +42,9 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     output[col] = sum;
 }
 constexpr int kMaxK = 15;
-// A shared expert's row times its scalar gate, in shared_expert_gate_rows' instructions (shared_expert.cu builds
-// without fast math: nothing flushes to zero): sigmoid(logit) as __fdividef(1, 1 + __expf(-logit)), then the product.
+// A shared expert's row times its scalar gate, in shared_expert_gate_rows' instructions: its sigmoid_fast(logit) as
+// shared_expert.cu, built without fast math, compiles it (nothing flushes to zero; the reciprocal is div.approx's
+// instruction), then the product.
 // The explicit rounding keeps ptxas from fusing the product into the sum after it.
 __device__ __forceinline__ float gated_shared(float row, float logit) {
     float e, d, g, y;
@@ -126,7 +128,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared,
                                                                                            output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_moe_combine: %s", cudaGetErrorString(error));
 }
 void native_moe_gather_combine(const float* gpu_rows, const float* host_rows, const int32_t* dst, const int32_t* count,
                                const int32_t* dst2, const int32_t* count2, const int32_t* dst3, const int32_t* count3,
@@ -142,6 +144,6 @@ void native_moe_gather_combine(const float* gpu_rows, const float* host_rows, co
                                                                         dst3, count3, weights, shared, shared_gate,
                                                                         output, n_embd, int(k));
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) cuda_failed("native_moe_gather_combine: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

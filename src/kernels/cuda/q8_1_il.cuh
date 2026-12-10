@@ -16,40 +16,25 @@
 namespace lamina::kernels {
 namespace {
 
-// ---- writers: a kernel's output rows as q8_1 beside their floats (native_mmvq.hpp's Q81Out), native_quantize_q8_1's
-// bytes and native_quantize_q8_1_il's copy: the block's absolute maximum by max (exact in any order), its scale
-// __fdividef(amax, 127) - div.approx, what '/' is in the fast-math quantizer - kept finite, the codes by q8_1_quant,
-// the sum by the codes.
-
-// code word p (codes 4p .. 4p + 3) and, from p == 0, the scale and sum of block b of column c
-__device__ __forceinline__ void q8_1_out_word(const Q81Out& o, int c, int b, int p, uint32_t w, half2 ds) {
-    BlockQ8_1* const blk = static_cast<BlockQ8_1*>(o.q) + (std::size_t) c * o.nb + b;
-    *reinterpret_cast<uint32_t*>(blk->qs + 4 * p) = w;
-    if (o.il.bm != nullptr) {
-        o.il.bm[(std::size_t) (8 * b + p) * o.cp + c] = (int) w;
-        o.il.pm[(std::size_t) (p * o.nb + b) * o.cp + c] = (int) w;
-    }
-    if (p != 0) return;
-    blk->ds = ds;
-    if (o.il.d != nullptr) o.il.d[(std::size_t) b * o.cp + c] = __low2float(ds);
-}
-__device__ __forceinline__ uint32_t q8_1_pack(int8_t c0, int8_t c1, int8_t c2, int8_t c3) {
-    return (uint32_t) (uint8_t) c0 | (uint32_t) (uint8_t) c1 << 8 | (uint32_t) (uint8_t) c2 << 16 |
-           (uint32_t) (uint8_t) c3 << 24;
-}
+// ---- the writer: a kernel's output rows as q8_1 beside their floats (native_mmvq.hpp's Q81Out),
+// native_quantize_q8_1's bytes (q8_1_warp_block) and native_quantize_q8_1_il's copy.
 
 /// The warp's 32 values (lane l: value l) as block b of column c of `o`.  Every lane of the warp calls it.
 __device__ __forceinline__ void q8_1_out_lanes(const Q81Out& o, int c, int b, float x, int lane) {
-    float amax = fabsf(x);
-#pragma unroll
-    for (int s = 16; s > 0; s >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, s));
-    const float d = q8_1_finite(__fdividef(amax, 127.0f));
-    const int8_t q = q8_1_quant(x, d, amax);
-    const half2 ds = q8_1_warp_ds(d, q);
-    const int u = (int) (uint8_t) q;   // four lanes' codes as one word, on the first of them
-    const int8_t q1 = (int8_t) __shfl_down_sync(0xffffffffu, u, 1), q2 = (int8_t) __shfl_down_sync(0xffffffffu, u, 2),
-                 q3 = (int8_t) __shfl_down_sync(0xffffffffu, u, 3);
-    if ((lane & 3) == 0) q8_1_out_word(o, c, b, lane >> 2, q8_1_pack(q, q1, q2, q3), ds);
+    BlockQ8_1* const blk = static_cast<BlockQ8_1*>(o.q) + (std::size_t) c * o.nb + b;
+    const Q81Code code = q8_1_warp_block(x, [&] { return blk; }, lane, lane == 0);
+    if (o.il.bm == nullptr) return;
+    // code word p (codes 4p .. 4p + 3), four lanes' codes, on the first of them
+    const int u = (int) (uint8_t) code.q;
+    const uint32_t w = (uint32_t) u | (uint32_t) (uint8_t) __shfl_down_sync(kFullMask, u, 1) << 8 |
+                       (uint32_t) (uint8_t) __shfl_down_sync(kFullMask, u, 2) << 16 |
+                       (uint32_t) (uint8_t) __shfl_down_sync(kFullMask, u, 3) << 24;
+    const int p = lane >> 2;
+    if ((lane & 3) == 0) {
+        o.il.bm[(std::size_t) (8 * b + p) * o.cp + c] = (int) w;
+        o.il.pm[(std::size_t) (p * o.nb + b) * o.cp + c] = (int) w;
+    }
+    if (lane == 0 && o.il.d != nullptr) o.il.d[(std::size_t) b * o.cp + c] = __low2float(code.ds);
 }
 
 // NC columns of the block-major (PM false) or position-major copy: u(b, p, o) = int p of q8_1 block b of every column,

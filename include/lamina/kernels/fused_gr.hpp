@@ -68,7 +68,8 @@ bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// The read of `n_tok` tokens (1-8) of compiled shape `shape` (core::kCompiledShapes): `a[t]` is token t's arguments
 /// (its own R, pending write, lo, rs, inject, mixed, est; the weight pointers, gate_ema, est_norm, est_gates and eps
 /// must be the same for every t).  `scratch` is `fused_gr_scratch_bytes()` (every shape's), zeroed once when allocated
-/// (the kernels leave it zeroed); reads that share it must run in stream order.
+/// (the kernels reset its counters after use and write its sums before they read them); reads that share it must run
+/// in stream order.
 constexpr int kFusedGrMaxT = kMmvqMaxCols;
 size_t fused_gr_scratch_bytes();
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,

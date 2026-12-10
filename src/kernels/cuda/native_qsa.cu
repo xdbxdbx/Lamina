@@ -22,6 +22,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_qsa.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -108,9 +109,7 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= std::size_t(n_head) * head_dim) return;
     const std::size_t head = i / head_dim, channel = i % head_dim;
-    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
-    const float sigmoid = 1.0f / (1.0f + expf(-raw));
-    output[i] = attn[i] * sigmoid;
+    output[i] = gated(attn[i], q_full[head * 2 * head_dim + head_dim + channel]);
 }
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))

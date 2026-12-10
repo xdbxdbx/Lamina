@@ -3,9 +3,10 @@
 // A CTA takes TM tiles of 16 weight rows (mma's M) and walks their K in stages of SB weight blocks, ST in flight: all
 // its threads copy a stage of its rows into shared memory with 16-byte cp.async, a row's bytes from the 16-byte
 // boundary below them (a row of a non-multiple of 16 starts `shift` bytes into its copy). A tile's UPT warps take a
-// unit of the stage each and decode it into A fragments; the window's tokens are mma's N (8, zero-padded), read from
-// the interleaved q8_1 copy (a fragment's 32 ints contiguous) a stage ahead. A tile's warps' sums are added in warp
-// order. Each column's arithmetic is its own, so a token's result does not depend on how many tokens the window holds.
+// unit of the stage each and decode it into A fragments; the window's tokens are mma's N (8: the columns past the
+// copy's cp read as zeros), read from the interleaved q8_1 copy (a fragment's 32 ints contiguous) a stage ahead. A
+// tile's warps' sums are added in warp order. Each column's arithmetic is its own, so a token's result does not
+// depend on how many tokens the window holds.
 //
 // mma.m16n8k16 / m16n8k32 .s8 fragments (lane = 4 g + t): A row g (and g + 8), k 4t..4t+3 (and 16 + 4t..); B column g,
 // k 4t..4t+3 (and 16 + 4t..); C rows g / g + 8, columns 2t, 2t + 1.
@@ -21,6 +22,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 #include <unordered_map>
 
 namespace lamina::kernels {
@@ -59,7 +61,8 @@ template <bool AL> __device__ __forceinline__ int rd(const uint8_t* p) {
 __device__ __forceinline__ float half_lo(int w) { return __half2float(__ushort_as_half((unsigned short) w)); }
 __device__ __forceinline__ float half_hi(int w) { return __half2float(__ushort_as_half((unsigned short) (w >> 16))); }
 
-// The window's tokens: the interleaved q8_1 copy of 2-8 columns, cp of them (2, 4, 8; zero-padded)
+// The window's tokens: the interleaved q8_1 copy of 2-8 columns, cp of them (2, 4, 8: those past the window's
+// columns unwritten, their sums never stored), the columns past cp read as zeros
 struct Acts {
     const int* bm;     // bm[(kb 8 + i) cp + c]: int i of column c's block kb
     const float* dl;   // dl[kb cp + c]: its scale
@@ -428,10 +431,10 @@ __launch_bounds__(F::UPT * 32, kSmCtas) __global__ void native_mma_held_kernel(c
 }
 // several matrices of one n_in: job blockIdx.y, its tiles up to its rows
 struct Jobs {
-    const uint8_t* w[5];
-    Acts a[5];
-    float* y[5];
-    int n_out[5];
+    const uint8_t* w[kMmaJobs];
+    Acts a[kMmaJobs];
+    float* y[kMmaJobs];
+    int n_out[kMmaJobs];
 };
 template <class F, int TM, int ST>
 __launch_bounds__(TM* F::UPT * 32) __global__ void native_mma_jobs_kernel(Jobs j, int n_in, int ncols) {
@@ -503,12 +506,16 @@ void launch(const void* w, const Acts& a, float* y, int n_in, int n_out, int nco
 struct Rule {
     int type, min_out, n0, tm, st;
 };
+constexpr int kQ6K = GgmlType::Q6_K, kQ5K = GgmlType::Q5_K, kQ4K = GgmlType::Q4_K, kIQ4XS = GgmlType::IQ4_XS;
+// clang-format off
 constexpr Rule kRules[] = {
-    {14, 65536, 2, 2, 2}, {14, 12288, 2, 1, 2}, {14, 8192, 2, 2, 2}, {14, 4096, 2, 1, 2}, {14, 2048, 2, 1, 3},   // Q6_K
-    {13, 12288, 6, 1, 2}, {13, 8192, 5, 2, 2},  {13, 4096, 6, 1, 3}, {13, 2048, 6, 1, 2},                        // Q5_K
-    {12, 12288, 5, 1, 2}, {12, 8192, 5, 2, 2},  {12, 4096, 5, 1, 3}, {12, 2048, 6, 1, 2},                        // Q4_K
-    {23, 12288, 6, 1, 2}, {23, 8192, 5, 1, 2},  {23, 4096, 6, 1, 3},   // IQ4_XS
+    {kQ6K, 65536, 2, 2, 2}, {kQ6K, 12288, 2, 1, 2}, {kQ6K, 8192, 2, 2, 2}, {kQ6K, 4096, 2, 1, 2},
+    {kQ6K, 2048, 2, 1, 3},
+    {kQ5K, 12288, 6, 1, 2}, {kQ5K, 8192, 5, 2, 2}, {kQ5K, 4096, 6, 1, 3}, {kQ5K, 2048, 6, 1, 2},
+    {kQ4K, 12288, 5, 1, 2}, {kQ4K, 8192, 5, 2, 2}, {kQ4K, 4096, 5, 1, 3}, {kQ4K, 2048, 6, 1, 2},
+    {kIQ4XS, 12288, 6, 1, 2}, {kIQ4XS, 8192, 5, 1, 2}, {kIQ4XS, 4096, 6, 1, 3},
 };
+// clang-format on
 
 template <class F>
 bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -516,7 +523,7 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
     // stages from 16-byte boundaries: Q6_K's rows of 4-byte multiples (their blocks' parity in rd<AL>), the others'
     // rows and stages of 16-byte multiples
     const size_t row_bytes = (size_t) n_in / F::VALUES * F::BLOCK;
-    const unsigned al = F::BLOCK == 210 ? 4u : 16u;
+    const unsigned al = std::is_same_v<F, Q6K> ? 4u : 16u;
     if ((uintptr_t) w % al != 0 || row_bytes % al != 0) return false;
     if (r.tm == 2) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
     else if (r.st == 3) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
@@ -528,7 +535,7 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
 
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream) {
-    if (ncols < 2 || ncols > 8) return false;
+    if (ncols < 2 || ncols > kMmvqMaxCols) return false;
     const Rule* r = nullptr;
     for (const Rule& e : kRules)
         if (e.type == ggml_type && n_out >= e.min_out) {
@@ -551,7 +558,7 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
 bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
     constexpr int TM = 1, ST = 2, smem = ST * 16 * TM * Q80::PITCH + Q80::UPT * TM * 512;
     static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
-    if (jobs == nullptr || ncols < 2 || ncols > 8 || n_jobs < 1 || n_jobs > 5 || n_in <= 0 ||
+    if (jobs == nullptr || ncols < 2 || ncols > kMmvqMaxCols || n_jobs < 1 || n_jobs > kMmaJobs || n_in <= 0 ||
         n_in % (Q80::SB * Q80::VALUES) != 0)
         return false;
     Jobs j{};

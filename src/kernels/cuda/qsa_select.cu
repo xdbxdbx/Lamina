@@ -27,6 +27,8 @@ constexpr int BATCH_TILE = 32 * BATCH_BT;                // key blocks in shared
 constexpr int BATCH_QC = BATCH_W * BATCH_QT;             // queries a unit (a warp's slots: 32 KB)
 constexpr int QD = IDX_HEADS * IDX_DIM;                  // a query's floats
 constexpr int kBatchMinQueries = 12;                     // fewer (decode windows): block_scores_kernel
+constexpr float kTailBonus = 1e9f;   // the incomplete tail block's score: selected first, as the reference's causal
+                                     // decode input has it
 constexpr int TOPK_T = 1024, TOPK_W = TOPK_T / 32;
 constexpr int TOPK_ROWS = 32;       // rows of TOPK_T blocks held in registers
 constexpr int TOPK_TAB_ROWS = 64;   // the (row, warp) tables' least rows: in the histograms' room
@@ -126,7 +128,7 @@ block_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
 #pragma unroll
                     for (int kb = 0; kb < SCORE_KB; ++kb) {
                         if (bg + kb > last) break;
-                        o[bg + kb] = kb == tail_kb && n_kv % R != 0 ? score[kb] + 1e9f : score[kb];
+                        o[bg + kb] = kb == tail_kb && n_kv % R != 0 ? score[kb] + kTailBonus : score[kb];
                     }
                 }
             }
@@ -224,7 +226,7 @@ block_scores_reg_kernel(const float* __restrict__ pooled, const float* __restric
                 float score = 0.0f;
 #pragma unroll
                 for (int h = 0; h < IDX_HEADS; ++h) score += d[h] > 0.0f ? d[h] : 0.0f;
-                w_out[b] = b == w_bid && w_tail ? score + 1e9f : score;
+                w_out[b] = b == w_bid && w_tail ? score + kTailBonus : score;
             }
         }
     }
@@ -385,14 +387,13 @@ batch_scores_kernel(const float* __restrict__ pooled, const float* __restrict__ 
                         d = warp_sum(d);
                         score += d > 0.0f ? d : 0.0f;
                     }
-                    if (lane == 0) out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + 1e9f : score;
+                    if (lane == 0)
+                        out[(int64_t) qi * max_blocks + n_bid[a]] = n_kv[a] % R != 0 ? score + kTailBonus : score;
                 }
             }
         }
     }
 }
-
-/// (warp_sum: warp.cuh's)
 
 // The exclusive prefixes of a and b over the block's threads in thread order, and their totals.
 __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb, int& ta, int& tb, int* s_w) {
@@ -437,9 +438,42 @@ __device__ __forceinline__ void block_exclusive2(int a, int b, int& ea, int& eb,
     __syncthreads();
 }
 
-// The selection: the `width` cells of the largest block scores (a block's score
-// counts for each of its cells), ties to the lowest cell, emitted ascending.  A radix select, 8 bits at a time, over
-// the order keys, with a histogram per warp.  The complete blocks go in rows of TOPK_T: thread t has block
+// The radix select's digit from the pass's 256 bins (warp 0, every lane's): the largest d >= 1 with above + (cells
+// with a digit >= d) >= width, else 0, and the cells of the digits above it; lane l holds the bins 255 - 8l down to
+// 248 - 8l
+__device__ __forceinline__ void select_digit(const int* hist, int above, int64_t width, int lane, int& digit, int& gt) {
+    int v[8], s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = hist[255 - (lane * 8 + i)];
+        s += v[i];
+    }
+    int incl = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(kFullMask, incl, o);
+        if (lane >= o) incl += y;
+    }
+    int run = incl - s, below = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        run += v[i];
+        if (255 - (lane * 8 + i) >= 1 && above + run < width) ++below;
+    }
+    digit = 255 - warp_sum(below);
+    gt = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        if (255 - (lane * 8 + i) > digit) gt += v[i];
+    gt = warp_sum(gt);
+}
+
+// the cells of a block of w that `left` places take
+__device__ __forceinline__ int fit(int left, int w) { return left < 0 ? 0 : (left > w ? w : left); }
+
+// The selection: the `width` cells of the largest block scores (a block's score counts for each of its cells), ties to
+// the lowest cell, emitted ascending.  A radix select, 8 bits at a time, over the order keys, with a histogram per
+// warp.  The complete blocks go in rows of TOPK_T: thread t has block
 // row * TOPK_T + t, the first TOPK_ROWS rows in registers (read once, 131K cells), the others from memory in each
 // pass.  A block's cells then land at (cells above the threshold before it) + min(cells at it before it, budget):
 // ballots within a (row, warp), one scan over the (row, warp) totals.  The tail block (n_bid) is thread 0's.
@@ -510,32 +544,8 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         }
         __syncthreads();
         if (warp == 0) {
-            // the digit: the largest d >= 1 with above + (cells with a digit >= d) >= width, else 0; lane l holds the
-            // bins 255 - 8l down to 248 - 8l
-            int v[8], s = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                v[i] = hist[255 - (lane * 8 + i)];
-                s += v[i];
-            }
-            int incl = s;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(kFullMask, incl, o);
-                if (lane >= o) incl += y;
-            }
-            int run = incl - s, below = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                run += v[i];
-                if (255 - (lane * 8 + i) >= 1 && above + run < width) ++below;
-            }
-            const int digit = 255 - warp_sum(below);
-            int gt = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (255 - (lane * 8 + i) > digit) gt += v[i];
-            gt = warp_sum(gt);
+            int digit, gt;
+            select_digit(hist, above, width, lane, digit, gt);
             if (lane == 0) {
                 s_digit = digit;
                 s_above = above + gt;
@@ -604,7 +614,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         const int gb = tab_gt[i * 32 + warp] + R * __popc(mg & lt);
         const int eb = tab_eq[i * 32 + warp] + R * __popc(me & lt);
         const int pos = gb + (eb < budget ? eb : budget);
-        const int take = g ? R : (budget - eb < 0 ? 0 : (budget - eb > R ? R : budget - eb));
+        const int take = g ? R : fit(budget - eb, R);
         const int64_t b = (int64_t) i * TOPK_T + t;
         for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (b * R + c);
     };
@@ -620,10 +630,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     if (t == 0 && tail_w > 0) {   // the tail block comes last
         const uint32_t k = order_key(sc[n_bid]);
         const int pos = gt_all + (eq_all < budget ? eq_all : budget);
-        const int take =
-            k > thr
-                ? tail_w
-                : (k == thr ? (budget - eq_all < 0 ? 0 : (budget - eq_all > tail_w ? tail_w : budget - eq_all)) : 0);
+        const int take = k > thr ? tail_w : (k == thr ? fit(budget - eq_all, tail_w) : 0);
         for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (n_bid * R + c);
     }
     __syncthreads();
@@ -739,32 +746,8 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         hist[t] = s;
         __syncthreads();
         if (warp == 0) {
-            // block_topk_kernel's digit: the largest d >= 1 with above + (cells with a digit >= d) >= width, else 0;
-            // lane l holds the bins 255 - 8l down to 248 - 8l
-            int v[8], sum = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                v[i] = hist[255 - (lane * 8 + i)];
-                sum += v[i];
-            }
-            int incl = sum;
-#pragma unroll
-            for (int o = 1; o < 32; o <<= 1) {
-                const int y = __shfl_up_sync(kFullMask, incl, o);
-                if (lane >= o) incl += y;
-            }
-            int run = incl - sum, below = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                run += v[i];
-                if (255 - (lane * 8 + i) >= 1 && above + run < width) ++below;
-            }
-            const int digit = 255 - warp_sum(below);
-            int gt = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i)
-                if (255 - (lane * 8 + i) > digit) gt += v[i];
-            gt = warp_sum(gt);
+            int digit, gt;
+            select_digit(hist, above, width, lane, digit, gt);
             if (lane == 0) {
                 s_digit = digit;
                 s_above = above + gt;
@@ -870,7 +853,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
             gb += R * __popc(mg & lt);
             eb += R * __popc(me & lt);
             const int pos = gb + (eb < budget ? eb : budget);
-            const int take = g ? R : (budget - eb < 0 ? 0 : (budget - eb > R ? R : budget - eb));
+            const int take = g ? R : fit(budget - eb, R);
             for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (b * R + j);
         }
         g_run += rg;
@@ -878,10 +861,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     }
     if (t == 0 && tail_w > 0) {   // the tail block comes last
         const int pos = g_run + (e_run < budget ? e_run : budget);
-        const int take =
-            tkey > thr
-                ? tail_w
-                : (tkey == thr ? (budget - e_run < 0 ? 0 : (budget - e_run > tail_w ? tail_w : budget - e_run)) : 0);
+        const int take = tkey > thr ? tail_w : (tkey == thr ? fit(budget - e_run, tail_w) : 0);
         for (int j = 0; j < take; ++j) out[pos + j] = (int32_t) (n_bid * R + j);
     }
 }

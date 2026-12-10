@@ -4,11 +4,10 @@
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose
 // default is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } (`common/common.h`
-// at 3cf03257) - ONE penalties stage, first, and TEMPERATURE AFTER THE TRUNCATION FILTERS.  (Issue #53: this file
-// used to apply the penalties a second time after the temperature, and min_p before top_p - both taken from the
-// order of the `case` labels in `common/sampling.cpp`, which is not the order the chain runs.)  Every order
-// produces a valid token, so only a comparison at the distribution level can tell them apart; the parity test
-// does that against an independently computed distribution.
+// at 3cf03257) - ONE penalties stage, first, and TEMPERATURE AFTER THE TRUNCATION FILTERS (issue #53); the order of
+// the `case` labels in `common/sampling.cpp` is not the order the chain runs.  Every order produces a valid token, so
+// only a comparison at the distribution level can tell them apart; the parity test does that against an
+// independently computed distribution.
 //
 // `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (on sm_90+ without penalties,
 // `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has
@@ -17,8 +16,8 @@
 //     GPU, each keeps its own top_k, and `sampler_split_merge_kernel` merges those lists and runs the tail;
 //   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run): one
 //     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
-//   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the kernel of engine 0.1.20, kept as the reference.
-// The two new ones share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
+//   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
+// The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "lamina/core/emulate.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -36,6 +35,9 @@
 
 namespace lamina::kernels {
 namespace {
+
+constexpr int kRowThreads = 1024;   // the one-block-a-row kernels' threads: their per-warp arrays hold 32 warps
+constexpr int kRowWarps = kRowThreads / 32;
 
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
 // The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones - dividing
@@ -58,23 +60,14 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
 ///
-/// **WHY THIS IS A SEPARATE KERNEL AND NOT A BRANCH.**  `sampler_kernel` is launched as a grid over TOKENS
-/// with 64 threads and a `if (t >= n_tokens) return;` at the top.  The decode path has `n_tokens == 1`, so
-/// that launch was `<<<1, 64>>>`, 63 threads exited on the first line, and ONE THREAD walked all 248,320
-/// logits in a dependent loop on one SM of 48.  Measured in isolation: **3.11 ms per token**, 5.7% of an
-/// ~54 ms token, and the whole of a profile's `sample` phase - the two synchronisations around it are 0.03 ms
-/// each.
+/// The grid is over tokens and the BLOCK over the vocabulary: a block reduction needs every thread of the block, so
+/// the scan cannot run in a launch whose threads are tokens, where one thread would walk a row's 248,320 logits in a
+/// dependent loop on one SM.
 ///
-/// The obvious repair is to parallelise the scan inside `sampler_kernel`, and it is WRONG: with one thread
-/// per token, a block reduction over the vocabulary has nothing to reduce, and the threads that returned
-/// early are not there for `__syncthreads` or `__shfl_down_sync`.  The first attempt did exactly that and
-/// produced the token `5120` thirty-two times.  The grid has to be over tokens with the BLOCK over the
-/// vocabulary, which is a different launch configuration and therefore a different kernel.
-///
-/// **THE TIE RULE IS UNCHANGED AND THAT IS THE WHOLE CORRECTNESS ARGUMENT.**  The serial scan walked `v`
-/// ascending with `if (s > bv)`, so the LOWEST index wins a tie.  Each thread keeps that rule over its own
-/// strided subset and the reduction resolves two candidates by taking the larger value and, on equality, the
-/// SMALLER index - the same total order, so `sampler_parity` and the logits against llama.cpp see no change.
+/// **THE TIE RULE IS THE CORRECTNESS ARGUMENT.**  A serial scan walking `v` ascending with `if (s > bv)` lets the
+/// LOWEST index win a tie.  Each thread keeps that rule over its own strided subset and the reduction resolves two
+/// candidates by taking the larger value and, on equality, the SMALLER index - the same total order, which
+/// `sampler_parity` and the logits against llama.cpp hold it to.
 __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                                       int history_len, const SamplerParams p, int* __restrict__ out) {
     const int t = blockIdx.x;
@@ -88,10 +81,10 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     }
 
     // PENALTY MEMBERSHIP AS A BITMAP.  The history touches at most `hlen` tokens of a quarter-million
-    // vocabulary, but the naive `history_count` per candidate per argmax round costs O(k x n_vocab x hlen)
-    // integer compares (~318 M per token at k=20, hlen=64 - measured 45 -> 31 tok/s on a real workload).
-    // A shared bitmap gives an O(1) membership test, and only the (at most hlen) hits pay the count scan;
-    // the counts - and therefore every sampled value - are exactly what the per-candidate scan produced.
+    // vocabulary, but a `history_count` per candidate per argmax round would cost O(k x n_vocab x hlen)
+    // integer compares (~318 M per token at k=20, hlen=64).  A shared bitmap gives an O(1) membership test, and
+    // only the (at most hlen) hits pay the count scan; the counts - and therefore every sampled value - are the
+    // per-candidate scan's.
     extern __shared__ unsigned int penal_bits[];
     const int bits_words = (int) ((n_vocab + 31) / 32);
     // The gate needs a NON-EMPTY WINDOW (`hlen > 0`): the launch sizes the shared bitmap only when penalties
@@ -129,8 +122,8 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             best = oi;
         }
     }
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     if (lane == 0) {
         sv[warp] = bv;
@@ -155,10 +148,10 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 }
 
 /// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER (sm_90+, S19), FOR THE CALLS WITHOUT PENALTIES.**  One block per
-/// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound, 40 us per
-/// call on an RTX 5070, for every verify window and every draft step.  Here a cluster of `kAmCtas` CTAs shares the
-/// row, each thread keeps four loads in flight, and the CTAs' results meet in CTA 0's shared memory (distributed
-/// shared memory): 6 us (decode_cluster_parity --bench).
+/// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound.  Here a
+/// cluster of `kAmCtas` CTAs shares the row, each thread keeps four loads in flight, and the CTAs' results meet in
+/// CTA 0's shared memory (distributed shared memory).  sample_tokens' unpenalized greedy rows take it (Hy4-flash's
+/// and Inkling 2's greedy picks; Flash-Next's windows pick through argmax_rows).
 ///
 /// The answer is a function of the row alone, so it is the one-block kernel's bit for bit: the LOWEST index whose value
 /// is the largest non-NaN value above -inf (each thread walks its elements in ascending order with a strict `>`, and
@@ -193,8 +186,8 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
                                                                             int n_vocab, int* __restrict__ out) {
 #if LAMINA_AM_CLUSTER
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     __shared__ float cv[kAmCtas];   // on CTA 0: each CTA's result
     __shared__ int ci[kAmCtas];
     unsigned rank;
@@ -253,19 +246,127 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(cons
 #endif
 }
 
-/// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The kernel below replaced a version that ran the whole chain
-/// in ONE THREAD per token (`<<<ceil(T/64), 64>>>`, so a 4-token window fielded four threads): `top_k` alone
-/// was `k` sequential scans of the vocabulary with an inner sweep over the already-taken list - 20 x 248,320
-/// iterations of dependent work on one SM - and a verify window measured **1.6 s in the sampler**, which made
-/// every temperature-bearing request ~30x slower than a greedy one.  The selection is `k` argmax rounds, and
-/// an argmax over the vocabulary parallelises exactly like `sampler_greedy_kernel` (block over the vocab), so
-/// the rounds run back to back inside a block-per-token launch: the per-token cost falls to
-/// `k x n_vocab / 1024` plus `k` block reductions.
+/// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised (`hit_count(v)`: v's
+/// count in the penalty window), round i's pick at sel_ids[i] and its logit at sel_logit[i]; `sv` and `si` a round's
+/// per-warp results
+template <class Hits>
+__device__ __forceinline__ void taken_rounds(const float* l, int n_vocab, int k, const SamplerParams& p,
+                                             const Hits& hit_count, int* sel_ids, float* sel_logit, float* sv,
+                                             int* si) {
+    for (int i = 0; i < k; ++i) {
+        // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
+        // the greedy kernel, whose tie rule this reduction shares).
+        float bv = __int_as_float(0xff800000);   // -inf
+        int best = n_vocab;
+        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+            bool taken = false;
+            for (int j = 0; j < i; ++j)
+                if (sel_ids[j] == v) {
+                    taken = true;
+                    break;
+                }
+            if (taken) continue;
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            if (s > bv) {
+                bv = s;
+                best = v;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(kFullMask, bv, off);
+            const int oi = __shfl_down_sync(kFullMask, best, off);
+            if (ov > bv || (ov == bv && oi < best)) {
+                bv = ov;
+                best = oi;
+            }
+        }
+        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+        if (lane == 0) {
+            sv[warp] = bv;
+            si[warp] = best;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            const int nw = (int) ((blockDim.x + 31) >> 5);
+            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+            int wi = lane < nw ? si[lane] : n_vocab;
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down_sync(kFullMask, wv, off);
+                const int oi = __shfl_down_sync(kFullMask, wi, off);
+                if (ov > wv || (ov == wv && oi < wi)) {
+                    wv = ov;
+                    wi = oi;
+                }
+            }
+            if (lane == 0) {
+                sel_ids[i] = (wi < n_vocab) ? wi : 0;
+                sel_logit[i] = wv;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/// sampler_kernel's tail on the k kept: token t's pick
+__device__ __forceinline__ int sampled_pick(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p,
+                                            float inv_t, int t) {
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    if (p.top_p < 1.0f) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
+        double cum = 0.0;
+        int cut = k;
+        for (int i = 0; i < k; ++i) {
+            cum += exp((double) sel_logit[i] - (double) mx) / sum;
+            if (cum >= (double) p.top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        n_keep = cut;
+    }
+    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
+    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
+    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
+    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
+    if (p.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + logf(p.min_p);
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) {
+                n_keep = i;
+                break;
+            }
+    }
+    // temperature only: the penalties were applied once, before the selection (llama.cpp's chain has one penalties
+    // stage)
+    auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
+    float smx = scaled(0);
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
+    double sum = 0.0;
+    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
+    int pick = sel_ids[n_keep - 1];
+    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+    double cum = 0.0;
+    for (int i = 0; i < n_keep; ++i) {
+        cum += exp((double) scaled(i) - (double) smx) / sum;
+        if ((double) u < cum) {
+            pick = sel_ids[i];
+            break;
+        }
+    }
+    return pick;
+}
+
+/// **THE SAMPLED PATH, ONE BLOCK PER TOKEN.**  The selection is `k` argmax rounds, and an argmax over the
+/// vocabulary parallelises exactly like `sampler_greedy_kernel` (block over the vocab), so the rounds run back to
+/// back inside a block-per-token launch: per token `k x n_vocab / 1024` plus `k` block reductions.
 ///
-/// THE SEMANTICS ARE THE SERIAL ONES, EXACTLY.  Each round's argmax resolves ties to the LOWEST index (the
-/// serial scan's strict `>` keeps the first maximum it meets), so the kept sequence - both its set and its
-/// order - is unchanged; `top_p`'s cut reads that order in double arithmetic as before; temperature and the
-/// Philox draw apply after the cut.  `sampler_parity` pins all of it against the host reference.
+/// THE SEMANTICS ARE A SERIAL SCAN'S, EXACTLY.  Each round's argmax resolves ties to the LOWEST index (a serial
+/// scan's strict `>` keeps the first maximum it meets), so the kept sequence - both its set and its order - is the
+/// serial one; `top_p`'s cut reads that order in double arithmetic; temperature and the Philox draw apply after the
+/// cut.  `sampler_parity` pins all of it against the host reference.
 ///
 /// **KEPT AS THE REFERENCE, BEHIND `LAMINA_OLD_SAMPLER=1`.**  Two costs remain in it: the `taken`
 /// sweep is O(k) per logit per round, O(k^2 x n_vocab) per row (47 M shared-memory compares at k = 20, 500 M at
@@ -322,111 +423,15 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     // top_p cut below is defined over.
     __shared__ int sel_ids[KMAX];
     __shared__ float sel_logit[KMAX];
-    __shared__ float sv[32];
-    __shared__ int si[32];
-    for (int i = 0; i < k; ++i) {
-        // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
-        // the greedy kernel, whose tie rule this reduction shares).
-        float bv = __int_as_float(0xff800000);   // -inf
-        int best = n_vocab;
-        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            bool taken = false;
-            for (int j = 0; j < i; ++j)
-                if (sel_ids[j] == v) {
-                    taken = true;
-                    break;
-                }
-            if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
-            if (s > bv) {
-                bv = s;
-                best = v;
-            }
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(kFullMask, bv, off);
-            const int oi = __shfl_down_sync(kFullMask, best, off);
-            if (ov > bv || (ov == bv && oi < best)) {
-                bv = ov;
-                best = oi;
-            }
-        }
-        const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-        if (lane == 0) {
-            sv[warp] = bv;
-            si[warp] = best;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const int nw = (int) ((blockDim.x + 31) >> 5);
-            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
-            int wi = lane < nw ? si[lane] : n_vocab;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(kFullMask, wv, off);
-                const int oi = __shfl_down_sync(kFullMask, wi, off);
-                if (ov > wv || (ov == wv && oi < wi)) {
-                    wv = ov;
-                    wi = oi;
-                }
-            }
-            if (lane == 0) {
-                sel_ids[i] = (wi < n_vocab) ? wi : 0;
-                sel_logit[i] = wv;
-            }
-        }
-        __syncthreads();
-    }
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
+    taken_rounds(l, n_vocab, k, p, hit_count, sel_ids, sel_logit, sv, si);
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
-    // redundantly over `sel_*` - the arithmetic is the serial kernel's, instruction for instruction - so they
-    // agree on `pick` and thread 0 writes it.
-    int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
-    if (p.top_p < 1.0f) {
-        double sum = 0.0;
-        for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
-        double cum = 0.0;
-        int cut = k;
-        for (int i = 0; i < k; ++i) {
-            cum += exp((double) sel_logit[i] - (double) mx) / sum;
-            if (cum >= (double) p.top_p) {
-                cut = i + 1;
-                break;
-            }
-        }
-        n_keep = cut;
-    }
-    // ---- min_p on top_p's survivors: the descending prefix whose probability is at least `min_p` of the top
-    // token's.  In logit space the threshold is `sel_logit[0] + logf(min_p)` - equivalent to `p >= min_p * p_max`
-    // without the overflow an exp of raw logits risks.  0 disables, and the head itself always survives
-    // (`expf(0) == 1 >= min_p` for min_p in 0..1), so the count never reaches zero.
-    if (p.min_p > 0.0f) {
-        const float thresh = sel_logit[0] + logf(p.min_p);
-        for (int i = 0; i < n_keep; ++i)
-            if (sel_logit[i] < thresh) {
-                n_keep = i;
-                break;
-            }
-    }
-    // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
-    // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
-    auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
-    float smx = scaled(0);
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
-    double sum = 0.0;
-    for (int i = 0; i < n_keep; ++i) sum += exp((double) scaled(i) - (double) smx);
-    int pick = sel_ids[n_keep - 1];
-    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
-    double cum = 0.0;
-    for (int i = 0; i < n_keep; ++i) {
-        cum += exp((double) scaled(i) - (double) smx) / sum;
-        if ((double) u < cum) {
-            pick = sel_ids[i];
-            break;
-        }
-    }
+    // redundantly over `sel_*` - the same instructions in every thread - so they agree on `pick` and thread 0 writes
+    // it.
+    const int pick = sampled_pick(sel_ids, sel_logit, k, p, inv_t, t);
     if (threadIdx.x == 0) out[t] = pick;
 }
 
@@ -542,9 +547,10 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
 /// same list in the same order.  An empty round leaves (-inf, id 0) as before, and every round after it is empty
 /// in both versions (nothing after -inf beats -inf).  O(k x n_vocab) per row instead of O(k^2 x n_vocab), then warp
 /// 0 runs the tail.  `LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split path cannot run.
-__global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab,
-                                                                 const int* __restrict__ history, int history_len,
-                                                                 const SamplerParams p, int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                        const int* __restrict__ history,
+                                                                        int history_len, const SamplerParams p,
+                                                                        int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
 
@@ -576,8 +582,8 @@ __global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
-    __shared__ float sv[32];
-    __shared__ int si[32];
+    __shared__ float sv[kRowWarps];
+    __shared__ int si[kRowWarps];
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     float prev_v = __int_as_float(0x7f800000);   // +inf and id -1: round 0 takes every logit
     int prev_i = -1;
@@ -630,8 +636,8 @@ __global__ void __launch_bounds__(1024) sampler_one_block_kernel(const float* __
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
-// ---- THE SPLIT top_k.  `sampler_kernel` and the one-block kernel keep a row on ONE SM of 170 (5090) and walk its
-// 248,320 logits k times.  Here a warp keeps the top_k of 1,024 logits held in registers, four warps make a block of
+// ---- THE SPLIT top_k.  `sampler_kernel` and the one-block kernel keep a row on ONE SM and walk its 248,320 logits
+// k times.  Here a warp keeps the top_k of 1,024 logits held in registers, four warps make a block of
 // 4,096 logits that merges their lists, and a row is 61 such blocks over the whole GPU; one warp per row then
 // merges the 61 lists and runs the tail.  Exact, because the first k of a union are within the first k of each part
 // and a merge of ordered lists is ordered - the selection order being a strict total order (above).
@@ -803,7 +809,7 @@ __global__ void __launch_bounds__(32) sampler_split_merge_kernel(const int2* __r
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex);
 }
 
-// Which sampled path runs, read once: `LAMINA_OLD_SAMPLER=1` is `sampler_kernel` (engine 0.1.20),
+// Which sampled path runs, read once: `LAMINA_OLD_SAMPLER=1` is `sampler_kernel`,
 // `LAMINA_SAMPLER_ONE_BLOCK=1` the one-block kernel; by default the split top_k wherever it applies.
 enum class SampledPath { Split, OneBlock, Old };
 
@@ -955,16 +961,15 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             const char* v = std::getenv("LAMINA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
-        // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
-        const int gthreads = 1024;
+        // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
-            sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
+            sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, history,
-                                                                                    history_len, p, out);
+        sampler_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, history, history_len, p, out);
     } else {
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
@@ -984,7 +989,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks,
                                                                                               n_vocab, p, k, out);
         } else {
-            sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
     }

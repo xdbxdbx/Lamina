@@ -11,6 +11,7 @@
 // products in FP16.  The output, divided by the sum and times sigmoid(gate), goes to `out` [T][H][256].
 #pragma once
 
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
 
 #include <cuda_fp16.h>
@@ -24,6 +25,7 @@ namespace q36a {
 using lamina::kernels::cp_async16;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
+using lamina::kernels::gated;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
@@ -313,13 +315,11 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa_prompt(const float* __restri
         const int dn = n * 8 + 2 * tig;
         if (okA) {
             const float2 g = *reinterpret_cast<const float2*>(gate + qA + dn);
-            *reinterpret_cast<float2*>(out + qA + dn) =
-                make_float2(o[n][0] * iA / (1.0f + expf(-g.x)), o[n][1] * iA / (1.0f + expf(-g.y)));
+            *reinterpret_cast<float2*>(out + qA + dn) = make_float2(gated(o[n][0] * iA, g.x), gated(o[n][1] * iA, g.y));
         }
         if (okB) {
             const float2 g = *reinterpret_cast<const float2*>(gate + qB + dn);
-            *reinterpret_cast<float2*>(out + qB + dn) =
-                make_float2(o[n][2] * iB / (1.0f + expf(-g.x)), o[n][3] * iB / (1.0f + expf(-g.y)));
+            *reinterpret_cast<float2*>(out + qB + dn) = make_float2(gated(o[n][2] * iB, g.x), gated(o[n][3] * iB, g.y));
         }
     }
 }
@@ -342,7 +342,7 @@ __global__ void __launch_bounds__(kHD) k_fa_merge(Parts parts, int n_parts, int 
         o += oz[(size_t) r * kHD + d] * w;
     }
     const size_t i = (size_t) r * kHD + d;
-    out[i] = (l > 0.f ? o / l : 0.f) / (1.0f + expf(-gate[i]));
+    out[i] = gated(l > 0.f ? o / l : 0.f, gate[i]);
 }
 
 }   // namespace q36a

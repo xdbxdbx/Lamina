@@ -10,12 +10,12 @@ inline constexpr int kMmvqMaxCols = 8;
 
 namespace lamina::kernels {
 
-// Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
-// and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
-// 3cf03257f219afbe7334045ff7c6a06ac68c627d, sm_120 generic MMVQ.
+// GGUF weight rows against q8_1 activations: Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
+// by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S by iq_mmvq
+// (iq_kernels.hpp). The activations are quantized as ggml's quantize_q8_1 (the build's ggml) writes them.
 // All pointers are device pointers, at least 4-byte aligned, with no overlap.
 // All calls enqueue on the explicit non-null CUDA stream; no allocation or wait.
-// The translation unit must use --use_fast_math, as the pinned CUDA oracle does.
+// The translation unit must use --use_fast_math, as ggml-cuda's build does.
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8.
@@ -28,7 +28,7 @@ namespace lamina::kernels {
 // IQ4_XS=136 bytes per 256 elements; Q2_0 is 18 bytes per 64 elements.
 // Q4_0/IQ4_NL=18, Q5_0=22, Q8_0=34 bytes per 32 elements.
 // Q8_1 scratch has 36 bytes per 32 elements, with no extra row padding here.
-// Input floats must be finite, and their block scales/sums representable in FP16.
+// A block's scale or sum past FP16's range is stored as the largest finite half (q8_1_finite.hpp).
 std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 
 // Layout for ncols > 1. true (default): the ncols == 1 layout, every column bitwise equal to a single-column call.
@@ -37,9 +37,8 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
 
-// One quantization may serve multiple weight matrices sharing the same input.
-// Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
-// not reconstruct that sum from the quantized integers.
+// One quantization may serve multiple weight matrices sharing the same input. A q8_1 block stores its FP16 scale d
+// and, as ggml's quantizers do, d times the sum of its 32 codes.
 // silu(gate) * up (n_in x ncols floats each), rounded to q8_1 as native_quantize_q8_1 rounds: the Qwen3.6 path's
 // hidden rows in one kernel.
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1, int n_in, int ncols, void* stream);
@@ -47,10 +46,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
 
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
-// dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
-// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
-// and launch helpers; only the
-// capability query returns false.
+// dependency in the engine (lamina/artifact/ggml_type.hpp): the formats above. Unsupported IDs throw in the
+// byte-count and launch helpers; only the capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
@@ -76,7 +73,8 @@ bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, 
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 
 // 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
-// columns), 4 (3-4) or 8 (5-8), zero-padded; nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
+// columns), 4 (3-4) or 8 (5-8), the columns from ncols to CP never written (their products never stored);
+// nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
 // pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
@@ -119,5 +117,8 @@ bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the tables), and with `one` 1 column too;
 // rows other than 0 keep the tensor-core kernels out.
 void native_mmvq_il_tune(int rows, bool one);
+// Off: no native_mmvq_il call takes the tensor cores, whatever its `tensor_cores`: a column's values then do not
+// depend on the column count (Flash-Next's --window-exact; the process's, until set again).  On by default.
+void native_mmvq_il_tensor_cores(bool on);
 
 }   // namespace lamina::kernels

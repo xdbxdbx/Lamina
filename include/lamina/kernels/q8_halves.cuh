@@ -25,8 +25,8 @@ __device__ __forceinline__ void q8_widen4(uint32_t u, __half2 d2, __half2& lo, _
     const uint32_t x = u ^ 0x80808080u;
     const uint32_t a = __byte_perm(x, 0x64646464u, 0x4140), b = __byte_perm(x, 0x64646464u, 0x4342);
     const __half2 bias = __float2half2_rn(1152.f);
-    lo = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&a), bias), d2);
-    hi = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&b), bias), d2);
+    lo = __hmul2(__hsub2(half2_from_bits(a), bias), d2);
+    hi = __hmul2(__hsub2(half2_from_bits(b), bias), d2);
 }
 
 }   // namespace lamina::kernels

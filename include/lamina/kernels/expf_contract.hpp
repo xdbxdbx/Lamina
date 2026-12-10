@@ -5,8 +5,9 @@
 // table scaled by k's high bits, 2^(r/32) a cubic.  Within 0.502 ULP.  The C runtimes' expf differ (MSVC's UCRT is not
 // glibc's), so the CPU pool takes this one where the GPU must match it bit for bit.  Each operation is its own
 // statement, and on the device its own __d*_rn intrinsic, so no compiler contracts or reorders one.  The host form
-// is compiled in native_expert.cpp only (no FMA instructions there: nothing to contract); swiglu_expf_parity checks it
-// against the device form over every float.
+// is compiled in native_expert.cpp only, which the x86-64 builds compile without FMA instructions (nothing to
+// contract; an arm64 compiler's default contraction may fuse its products); swiglu_expf_parity checks it against the
+// device form over every float.
 #pragma once
 
 #include <cmath>

@@ -50,14 +50,14 @@ __device__ __forceinline__ void hit_plan_block(const int32_t* __restrict__ ids, 
     int32_t* tok = plan + at.tok();
     auto* ptr = (unsigned long long*) (plan + at.ptr());
     if (lead) {
-        int grp = 0, at = 0;
+        int grp = 0, begin = 0;   // the group's index and its first entry's place
         for (int j = 0; j < i; ++j)
             if (s_size[j] > 0) {
                 ++grp;
-                at += s_size[j];
+                begin += s_size[j];
             }
-        s_start[i] = at;
-        start[grp] = at;
+        s_start[i] = begin;
+        start[grp] = begin;
         ptr[grp] = slot_ptr[slot];
     }
     __syncthreads();

@@ -238,17 +238,17 @@ MtpDrafter::~MtpDrafter() {
 
 const float* MtpDrafter::f32(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kF32) return (const float*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kF32) return (const float*) (wsrc_->dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const uint16_t* MtpDrafter::bf16(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kBf16) return (const uint16_t*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kBf16) return (const uint16_t*) (wsrc_->dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const void* MtpDrafter::q8(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kQ8_0) return dense_.as<uint8_t>() + t.off;
+        if (t.name == name && t.kind == kQ8_0) return wsrc_->dense_.as<uint8_t>() + t.off;
     return nullptr;
 }
 
@@ -843,6 +843,54 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     return true;
 }
 
+bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string& err) {
+    if (from.g_ == nullptr || from.dense_ == nullptr || from.experts_ == nullptr || from.wsrc_ != &from) {
+        err = "mtp: a lane's drafter needs the loaded draft layer";
+        return false;
+    }
+    g_ = from.g_;
+    ss_ = &ss;
+    max_t_ = from.max_t_;
+    wsrc_ = &from;
+    tensors_ = from.tensors_;
+    blob_ = from.blob_;
+    nat_ = from.nat_;
+    if (!make_state(err) || !make_buffers(from.window_, err)) return false;
+    if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
+        !sh_fork_.create(cudaEventDisableTiming) || !sh_join_.create(cudaEventDisableTiming)) {
+        err = "mtp: streams";
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::bind_lane(const float* window_R, std::string& err) {
+    const MtpDrafter& w = *wsrc_;
+    if (&w == this || w.head_ == nullptr) {
+        err = "mtp: a lane's drafter binds after the draft layer's own bind";
+        return false;
+    }
+    embed_ = w.embed_;
+    head_ = w.head_;
+    n_vocab_ = w.n_vocab_;
+    n_dvocab_ = w.n_dvocab_;
+    window_R_ = window_R;
+    if (w.proxy_ != nullptr && proxy_scratch_ == nullptr) {   // the 2-bit copy's scratch is a round's own
+        const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
+        if (!proxy_scratch_.alloc(sb) || cudaMemset(proxy_scratch_, 0, sb) != cudaSuccess) {
+            err = "mtp: a lane's draft head scratch does not fit";
+            return false;
+        }
+        vram_ += sb;
+    }
+    if (w.proxy_ == nullptr && head_logits_ == nullptr &&
+        !head_logits_.alloc((size_t) kRestRows * (size_t) n_vocab_ * sizeof(float))) {
+        err = "mtp: a lane's draft logits do not fit";
+        return false;
+    }
+    return true;
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
                       std::string& err) {
     embed_ = &embed;
@@ -1053,8 +1101,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     ra.n_expert = (int) g.n_expert;
     ra.k = (int) K;
     verify_router(ra, cs);
-    moe_group_resident(ids_, (int) (T * K), (int) K, experts_.as<uint8_t>(), (int64_t) blob_, grp_ptr_, grp_start_,
-                       grp_counts_, hit_dst_, hit_slot_, cs);
+    moe_group_resident(ids_, (int) (T * K), (int) K, wsrc_->experts_.as<uint8_t>(), (int64_t) blob_, grp_ptr_,
+                       grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
     if (nat_.gu_type >= 0) {
         native_expert_grouped(nat_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
                               (int64_t) T * K, nat_xq_, (int64_t) (N / 32) * kQ8_1Bytes, hit_scratch_, parts_, cs);
@@ -1078,17 +1126,18 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-    const bool sub = dhead_ != nullptr;
+    const MtpDrafter& w = *wsrc_;   // the draft head's rows and their copy: the weights' owner's
+    const bool sub = w.dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-    if (proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
-        draft_proxy_top1(head_->type(), proxy_.as<uint8_t>(), dhead_.as<uint8_t>(), xq_, nv, dvocab_.as<int32_t>(),
-                         out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
+    if (w.proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
+        draft_proxy_top1(head_->type(), w.proxy_.as<uint8_t>(), w.dhead_.as<uint8_t>(), xq_, nv,
+                         w.dvocab_.as<int32_t>(), out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
     } else {
         float* logits = head_logits_.as<float>();
-        native_mmvq(head_->type(), sub ? dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
+        native_mmvq(head_->type(), sub ? w.dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
         argmax_rows(logits, T, (int) nv, arg_scratch_, out_ids_, cs);
         row_top_prob_split(logits, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        if (sub) map_ids(out_ids_, dvocab_.as<int32_t>(), T, cs);
+        if (sub) map_ids(out_ids_, w.dvocab_.as<int32_t>(), T, cs);
     }
     return true;
 }
@@ -1214,11 +1263,12 @@ void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
 }
 
 void MtpDrafter::stage_cell(int row, int64_t cell) {
-    using lamina::kernels::kStepCount;
-    io_.step.h[row * kStepCount + 0] = (int32_t) cell;
-    io_.step.h[row * kStepCount + 1] = (int32_t) (cell + 1);
-    io_.step.h[row * kStepCount + 2] = (int32_t) ((cell + 1) / 4);
-    io_.step.h[row * kStepCount + 3] = (int32_t) (cell + 1);
+    using namespace lamina::kernels;
+    int32_t* st = io_.step.h + row * kStepCount;
+    st[kStepPos] = (int32_t) cell;
+    st[kStepNKv] = (int32_t) (cell + 1);
+    st[kStepNBid] = (int32_t) ((cell + 1) / g_->idx_block);
+    st[kStepWidth] = (int32_t) (cell + 1);   // the draft layer's attention is dense: every cell
     const int64_t NH = g_->n_head;
     for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
 }

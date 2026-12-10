@@ -18,8 +18,10 @@
 
 namespace lamina::kernels {
 
-/// The uniform number of draw `counter` under `seed`, in [0, 1): Philox 4x32-10 over (counter, seed), the upper 24
-/// bits of its first word (so the value never rounds to 1).  Counter-based: a draw is a function of (seed, position)
+/// The uniform number of draw `counter` under `seed`, in [0, 1): ten rounds of a Philox-shaped mix of the block
+/// (counter, seed), the upper 24 bits of its first word (so the value never rounds to 1).  Not Philox 4x32-10: its
+/// multipliers are Philox's key increments and round i's key is (i, 0), so its statistics are its own (untested);
+/// other constants would change every seeded text.  Counter-based: a draw is a function of (seed, position)
 /// and not of how many came before, so a batch samples in any order, a run repeats, and the host can read the number
 /// a position will be drawn with before its window runs (core/draft_pass.hpp).  One definition for the kernels and
 /// the host: integer arithmetic and an exact conversion, the same bits on both.
@@ -78,7 +80,7 @@ void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the
 // drafts: row t is exactly the history plain decode counts when it picks the token after `window[t]`, so drafting
-// cannot change which tokens are penalised.  Row 0 alone is the single row the engine staged before 0.1.19.
+// cannot change which tokens are penalised.
 inline void penalty_rows(const int32_t* tail, int64_t n_tail, const int32_t* window, int T, int h, int32_t* out) {
     for (int t = 0; t < T; ++t) {
         int32_t* row = out + (size_t) t * (size_t) h;

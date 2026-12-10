@@ -117,6 +117,11 @@ bool ServeInput::ready() {
     return q_->eof || !q_->lines.empty();
 }
 
+bool ServeInput::ended() {
+    std::lock_guard<std::mutex> lk(q_->mu);
+    return q_->eof && q_->lines.empty();
+}
+
 bool ServeInput::wait_until(std::chrono::steady_clock::time_point until) {
     std::unique_lock<std::mutex> lk(q_->mu);
     return q_->cv.wait_until(lk, until, [&] { return q_->eof || !q_->lines.empty(); });

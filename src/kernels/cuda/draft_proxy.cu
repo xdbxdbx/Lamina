@@ -6,6 +6,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -15,8 +16,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace lamina::kernels {
 namespace {
@@ -379,13 +378,12 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) cuda_failed("%s: %s", what, cudaGetErrorString(e));
 }
 
-// a compiled shape's index, or std::invalid_argument naming `what`
+// a compiled shape's index, or a refusal naming `what`
 int shape_or_throw(int shape, const char* what) {
-    if (shape < 0 || shape >= lamina::core::kShapeCount)
-        throw std::invalid_argument(std::string(what) + ": no compiled shape " + std::to_string(shape));
+    if (shape < 0 || shape >= lamina::core::kShapeCount) refuse("%s: no compiled shape %d", what, shape);
     return shape;
 }
 // a row's uint4 of codes in compiled shape `shape`
@@ -412,7 +410,7 @@ size_t draft_proxy_scratch_bytes(int64_t n_rows) {
 
 void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream, int shape) {
     if ((ggml_type != GgmlType::Q6_K && ggml_type != GgmlType::Q8_0) || n_rows <= 0)
-        throw std::invalid_argument("draft_proxy_pack: unsupported");
+        refuse("draft_proxy_pack: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
     const int64_t tiles = tiles_of(n_rows);
     cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows, shape), (cudaStream_t) stream);
     lamina::core::with_shape(shape, [&](auto sh) {
@@ -421,8 +419,11 @@ void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* pro
         uint16_t* sc = (uint16_t*) ((char*) proxy + (size_t) tiles * Row<SH>::W4 * 32 * 16);
         const unsigned blocks = (unsigned) ((n_rows * Row<SH>::G + 127) / 128);
         if (ggml_type == GgmlType::Q6_K)
-            pack_kernel<SH, 14><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
-        else pack_kernel<SH, 8><<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+            pack_kernel<SH, GgmlType::Q6_K>
+                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
+        else
+            pack_kernel<SH, GgmlType::Q8_0>
+                <<<blocks, 128, 0, (cudaStream_t) stream>>>((const uint8_t*) rows, n_rows, wq, sc);
     });
     check("draft_proxy_pack");
 }
@@ -431,7 +432,7 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
                       const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream, int shape) {
     const int64_t tiles = tiles_of(n_rows);
     if (n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
-        throw std::invalid_argument("draft_proxy_top1: n_rows out of range");
+        refuse("draft_proxy_top1: %lld rows out of range", (long long) n_rows);
     shape_or_throw(shape, "draft_proxy_top1");
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * w4_of(shape) * 32 * 16);
@@ -446,11 +447,11 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
         score_kernel<SH>
             <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax);
         if (ggml_type == GgmlType::Q6_K)
-            rescore_kernel<SH, 14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
-                                                              blk, gmax, gmax + 1, out_id, out_prob);
+            rescore_kernel<SH, GgmlType::Q6_K><<<RS_BLOCKS, RS_T, 0, s>>>(
+                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
         else
-            rescore_kernel<SH, 8><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
-                                                             blk, gmax, gmax + 1, out_id, out_prob);
+            rescore_kernel<SH, GgmlType::Q8_0><<<RS_BLOCKS, RS_T, 0, s>>>(
+                (const uint8_t*) rows, x, (int) tiles, map, cand, part, blk, gmax, gmax + 1, out_id, out_prob);
     });
     check("draft_proxy_top1");
 }

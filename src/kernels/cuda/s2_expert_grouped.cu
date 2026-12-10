@@ -1,6 +1,6 @@
 // src/kernels/cuda/s2_expert_grouped.cu - the grouped GPU experts.  Read the header first.
 //
-// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/expert.cpp), one warp per output row:
+// THE ARITHMETIC IS THE CPU Q2_0 KERNELS' (src/kernels/cpu/expert.cpp), a warp two output rows at a time:
 //
 //     sum_j (c_j - 1) * d_w * xhat_j * d_x   ==   d_w * d_x * ( sum_j c_j*xhat_j  -  sum_j xhat_j )
 //
@@ -11,9 +11,9 @@
 // and the partials are reduced through shuffle, not in the CPU's order: the two agree to float rounding, not to
 // the bit.
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/dp4a.hpp"
-#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -21,6 +21,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "q8_0_scaled.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -53,7 +54,7 @@ __global__ void swiglu_kernel(float* __restrict__ gate_up, long long n_pairs) {
     if (i >= n_pairs) return;
     const float g = gate_up[i];
     const float u = gate_up[n_pairs + i];
-    gate_up[i] = (g / (1.0f + __expf(-g))) * u;
+    gate_up[i] = silu_rn(g) * u;
 }
 
 __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gate_up, long long n_pairs,
@@ -65,24 +66,8 @@ __global__ void swiglu_quantize_q8_0_scaled_kernel(const float* __restrict__ gat
     const long long idx = b * 32 + lane;
     const float g = gate_up[idx];
     const float u = gate_up[n_pairs + idx];
-    const float xv = (g / (1.0f + __expf(-g))) * u;
-    uint8_t* out = blocks + b * kQ8_0Bytes;
-
-    float amax = fabsf(xv);
-    amax = warp_max(amax);
-    const float s = amax > 0.f ? amax / 127.f : 0.f;
-    const float inv = s > 0.f ? 1.f / s : 0.f;
-    if (lane == 0) {
-        scales[b] = s;
-        const uint16_t d16bits = f16_from_f32(s);
-        out[0] = (uint8_t) (d16bits & 0xFF);
-        out[1] = (uint8_t) (d16bits >> 8);
-    }
-    const float t = xv * inv;
-    const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-    int v = (int) r;
-    v = v < -127 ? -127 : (v > 127 ? 127 : v);
-    out[2 + lane] = (uint8_t) (int8_t) v;
+    const float xv = silu_rn(g) * u;
+    q8_0_scaled_warp_block(xv, blocks + b * kQ8_0Bytes, scales + b, lane);
 }
 
 // ---- THE DOT PRODUCT'S INTEGERS FROM FEW INSTRUCTIONS.
@@ -429,8 +414,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
                                                 (int) cap_entries);
         check("moe_grouped_s2/gu");
     }
-    // #783 PR-k (stuchapin909): SwiGLU and the scaled Q8_0 quantize of its result in one kernel; LAMINA_S2_SWIGLU_Q8=0
-    // keeps the two launches
+    // SwiGLU and the scaled Q8_0 quantize of its result in one kernel (upstream #783); LAMINA_S2_SWIGLU_Q8=0 keeps the
+    // two launches
     static const bool swiglu_q8 = [] {
         const char* e = std::getenv("LAMINA_S2_SWIGLU_Q8");
         return e == nullptr || e[0] != '0';

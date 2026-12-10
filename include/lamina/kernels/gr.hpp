@@ -24,7 +24,8 @@ struct GrShapes {
 /// The `2*sigmoid` is what CENTRES the gate on 1, so a zero injection is a plain residual add - the source
 /// comment says so outright and `gr_write`'s test asserts it.  Note the block output is added to EVERY stream
 /// identically; only the weight is per-stream.  `n_tok` tokens in one launch: token t's stack at R + t * hc * n_embd
-/// (R_out alike), its block output at block_out + t * n_embd, its injection at inject + t * hc.
+/// (R_out alike), its block output at block_out + t * n_embd, its injection at inject + t * hc; no token writes
+/// nothing.
 void gr_write(const float* R, const float* block_out, const float* inject, const GrShapes& s, float* R_out,
               void* stream, int n_tok = 1);
 

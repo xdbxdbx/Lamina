@@ -182,12 +182,19 @@ void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
 }
 
 int FlashEngine::start() {
+    // --window-exact: every window's projections on the dp4a kernels, a row's values those of a window of one (the
+    // process's setting, which an earlier run in lamina's process may have left otherwise)
+    lamina::kernels::native_mmvq_il_tensor_cores(!o.window_exact);
+    if (o.window_exact)
+        std::fprintf(stderr, "lamina: --window-exact: each window row computed as alone (no tensor-core products, a "
+                             "query's attention a launch of its own); slower, for tests\n");
     if (const int rc = select_gpus(); rc != 0) return rc;
     if (const int rc = read_model(); rc != 0) return rc;
     if (const int rc = make_session(); rc != 0) return rc;
     if (const int rc = open_ple(); rc != 0) return rc;
     if (const int rc = place_experts(); rc != 0) return rc;
     if (const int rc = load_drafter(); rc != 0) return rc;
+    if (const int rc = make_lanes(); rc != 0) return rc;
     if (const int rc = probe_tiers(); rc != 0) return rc;
     if (const int rc = make_host(); rc != 0) return rc;
     if (const int rc = size_cache(); rc != 0) return rc;
@@ -619,7 +626,7 @@ int FlashEngine::make_session() {
         return 1;
     }
     kv_pools.emplace();
-    ss_free.emplace(SessionFree{ss});
+    ss_free.emplace(ss);
     // the engine's own non-blocking stream: on WDDM the legacy default stream costs ~8x a launch
     if (!main_stream.create(cudaStreamNonBlocking)) {
         std::fprintf(stderr, "lamina: cannot create the main stream\n");
@@ -853,6 +860,88 @@ int FlashEngine::load_drafter() {
                      "FOLDER  (or from %s)\n",
                      kDraftLayerScript, kDraftLayerUrl);
     }
+    return 0;
+}
+
+// --batch: the lanes, each a session carved as `ss` (its own GDN, QSA, indexer and PLE state) and with --batch-mtp a
+// drafter of its own over the draft layer's weights; each made for its lane (the elastic K/V's owner) at the least
+// first mapping, the cells growing with the others'.  More lanes than a window has rows are said and run as many; lanes
+// that do not fit end the start.
+int FlashEngine::make_lanes() {
+    int n = o.batch;
+    if (n <= 1) return 0;
+    if (!o.serve) {
+        std::fprintf(stderr, "lamina: --batch is --serve's: ignored\n");
+        return 0;
+    }
+    if (o.spec_split) {
+        std::fprintf(stderr, "lamina: --batch is not taken with --spec-split (a lane window has no token groups)\n");
+        return 2;
+    }
+    const int most = std::min(lamina::kernels::kVerifyMaxT, o.max_window());
+    if (n > most) {
+        std::fprintf(stderr, "lamina: --batch %d: %d lanes at most here (a verify window's rows), %d run\n", n, most,
+                     most);
+        n = most;
+    }
+    if (n < 2) return 0;
+    const bool drafts = o.batch_mtp && !rv.mtp.empty();
+    if (o.batch_mtp && !drafts)
+        std::fprintf(stderr, "lamina: --batch-mtp needs the draft layer: each lane verifies its token alone\n");
+    size_t free0 = 0, total = 0;
+    lamina::core::device_mem_info(&free0, &total);
+    const int64_t init = lamina::core::qsa_kv_elastic_init();
+    lamina::core::qsa_set_kv_elastic(kv_elastic, 1);   // (a lane's states map their least at first)
+    bool ok = true;
+    for (int i = 0; i < n && ok; ++i) {
+        auto L = std::make_unique<Lane>();
+        lamina::core::qsa_set_kv_elastic_owner(i);
+        if (!L->buf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
+            std::fprintf(stderr, "lamina: lane %d's session does not fit\n", i);
+            ok = false;
+        } else if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, L->buf.get(), L->ss) == 0) {
+            std::fprintf(stderr, "lamina: lane %d's session_init failed\n", i);
+            L->free.emplace(L->ss);
+            ok = false;
+        } else {
+            L->free.emplace(L->ss);
+            L->ss.ple = ss.ple;
+            L->ss.ple.hist = L->ss.ple_hist;
+            lamina::core::session_zero(L->ss, g, main_cs);
+            const size_t pos_bytes = mrope_host.size() * sizeof(int32_t);
+            if (!L->rows.alloc((size_t) o.max_window() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float))) {
+                std::fprintf(stderr, "lamina: lane %d's rows do not fit\n", i);
+                ok = false;
+            } else if (pos_bytes > 0 &&
+                       (!L->positions.alloc(pos_bytes) || cudaMemcpy(L->positions, mrope_host.data(), pos_bytes,
+                                                                     cudaMemcpyHostToDevice) != cudaSuccess)) {
+                std::fprintf(stderr, "lamina: lane %d's image positions do not fit\n", i);
+                ok = false;
+            } else if (drafts) {
+                L->mtp = std::make_unique<lamina::core::MtpDrafter>();
+                if (!L->mtp->load_lane(mtp, L->ss, err)) {
+                    std::fprintf(stderr, "lamina: lane %d: %s\n", i, err.c_str());
+                    ok = false;
+                }
+            }
+        }
+        lanes.push_back(std::move(L));
+    }
+    lamina::core::qsa_set_kv_elastic_owner(-1);
+    lamina::core::qsa_set_kv_elastic(kv_elastic, init);
+    // a lane that does not fit ends the start: its elastic ranges, once reserved, would grow with every other state's
+    if (!ok) {
+        std::fprintf(stderr,
+                     "lamina: --batch %d does not fit beside the model here: fewer lanes, or a shorter "
+                     "--max-context\n",
+                     n);
+        return 1;
+    }
+    if (cudaStreamSynchronize(main_stream.get()) != cudaSuccess) return 1;
+    size_t free1 = 0;
+    lamina::core::device_mem_info(&free1, &total);
+    std::fprintf(stderr, "lamina: %d lanes%s, %.0f MiB of VRAM (their sessions%s)\n", n, drafts ? " with drafters" : "",
+                 (double) (free0 > free1 ? free0 - free1 : 0) / kMiB, drafts ? ", the drafters' K/V and buffers" : "");
     return 0;
 }
 
@@ -2101,6 +2190,7 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
     ver.set_pcie_share(pcie_share() > 0);
     if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err))
         return false;
+    ver.set_exact_rows(o.window_exact);   // (--window-exact: each query's attention alone)
     // the split head's input: its GPU's kernel reads the main GPU's rows over its peer access (core::PeerLinks), none
     // through mapped memory (LAMINA_P2P_HEAD=0, an A/B)
     if (split_head != nullptr && split_head->on()) {

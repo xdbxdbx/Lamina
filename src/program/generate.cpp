@@ -151,6 +151,8 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                                {"prefill-profile", &o.prefill_profile, false},
                                {"serve", &o.serve, false},
                                {"vision", &o.vision, false},
+                               {"batch-mtp", &o.batch_mtp, false},
+                               {"window-exact", &o.window_exact, false},
                                {"stats", &o.stats, false}};
     try {
         for (int i = 1; i < argc; ++i) {
@@ -333,6 +335,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 have_tokens = true;
             } else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
             else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+            else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next(a.c_str()));
             else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
             else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
             else if (a == "--ple-io") o.ple_io = next("--ple-io");

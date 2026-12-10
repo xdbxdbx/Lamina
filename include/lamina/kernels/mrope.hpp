@@ -8,8 +8,9 @@
 //
 // The table: nullptr (the default) keeps every kernel exactly as before - the position a caller passes is the
 // rotary position.  Set, it is a DEVICE int32 [cells][3] (t, h, w) and the position a caller passes is read as a
-// CELL index; pair i rotates by tab[cell * 3 + mrope_sector(i)].  Every caller in the engine passes cell indices
-// (pos_base is 0 everywhere), so the table covers the prompt path, the verify window and the MTP drafter at once.
+// CELL index; pair i rotates by mrope_pos(tab, cell, i), tab[cell * 3 + i % 3].  Every caller in the engine passes
+// cell indices (pos_base is 0 everywhere), so the table covers the prompt path, the verify window and the MTP drafter
+// at once.
 // The pointer must be set before any CUDA graph is captured (kernels take it as an argument); the contents may
 // change between requests.
 #pragma once

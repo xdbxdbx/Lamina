@@ -4,10 +4,9 @@
 // that reads ggml's blocks takes its activation in that form (quantize_act.hpp): Q8_0 for Q2_0, Q8_K for the K-quants
 // and IQ4_XS (`quantize_q8_K` below).
 #include "lamina/artifact/ggml_type.hpp"
-#include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/warp.cuh"
+#include "q8_0_scaled.cuh"
 
 #include <cuda_runtime.h>
 
@@ -20,47 +19,13 @@ namespace {
 
 constexpr int QK8_0 = 32;
 
-// THE fp16 CONVERSION LIVES IN `lamina/kernels/f16_bits.hpp`, and this file used to carry its own copy.
-//
-// The private copy was wrong in a way no fixture here could see: it tested `if (exp >= 31)` to
-// detect an out-of-range exponent, which conflates an f32 INF/NAN (raw exponent 255) with a FINITE value too
-// large for fp16.  Every finite overflow - 1e30, 65536, 1e45 - came back as a NaN instead of saturating to
-// inf, and this file's fixture is O(1) throughout, so it passed.  A numpy-generated oracle caught it on its
-// first run.  Three copies of a converter whose failure mode is silent wrong bits was two copies too many.
-
-/// The Q2_0 blob experts' quantizer (quantize_act.hpp): ggml's 34-byte Q8_0 blocks { fp16 d ; int8 qs[32] } and a
-/// parallel fp32 scale array carrying the scale unrounded, which the kernels multiply by instead of the block's fp16
-/// `d` (2^-11 apart, relatively).  Its rounding is the CPU Q2_0 kernels' (cpu/expert.hpp's act_quant: multiply by the
-/// reciprocal, round half away from zero), not ggml's Q8_0 quantizer's (a division, `rint`).
-// A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
-// serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
+/// The Q2_0 blob experts' quantizer (quantize_act.hpp): a warp a block (q8_0_scaled.cuh), lane i on value i
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
                                             float* __restrict__ scales, long long n_blocks) {
     const long long b = ((long long) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int i = (int) (threadIdx.x & 31);
     if (b >= n_blocks) return;
-    const float xi = x[b * QK8_0 + i];
-    uint8_t* out = blocks + b * kQ8_0Bytes;
-
-    float amax = fmaxf(0.0f, fabsf(xi));
-    amax = warp_max(amax);
-    // VERBATIM from `cpu/expert.cpp:144-145`, including the `amax > 0` guard, so the fp32 value written here
-    // is bit-identical to the `s` the CPU path used.
-    const float s = amax > 0.f ? amax / 127.f : 0.f;
-    const float inv = s > 0.f ? 1.f / s : 0.f;
-    if (i == 0) {
-        scales[b] = s;
-        const uint16_t d16bits = f16_from_f32(s);
-        out[0] = (uint8_t) (d16bits & 0xFF);
-        out[1] = (uint8_t) (d16bits >> 8);
-    }
-    // VERBATIM from `cpu/expert.cpp:159-162`: reciprocal multiply, then `t + copysign(0.5, t)` truncated
-    // toward zero, which is `lround`'s rule - round half away from zero.
-    const float t = xi * inv;
-    const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-    int v = (int) r;
-    v = v < -127 ? -127 : (v > 127 ? 127 : v);
-    out[2 + i] = (uint8_t) (int8_t) v;
+    q8_0_scaled_warp_block(x[b * QK8_0 + i], blocks + b * kQ8_0Bytes, scales + b, i);
 }
 
 // ===================== Q8_K =====================

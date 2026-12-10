@@ -29,7 +29,7 @@ __global__ void halves_kernel(const float* __restrict__ src, const int32_t* __re
     const float4 a = *reinterpret_cast<const float4*>(s), b = *reinterpret_cast<const float4*>(s + 8);
     auto h2 = [](float x, float y) {
         const __half2 v = __floats2half2_rn(fminf(fmaxf(x, -kHalfMax), kHalfMax), fminf(fmaxf(y, -kHalfMax), kHalfMax));
-        return *reinterpret_cast<const unsigned*>(&v);
+        return half2_bits(v);
     };
     dst[i] = make_uint4(h2(a.x, b.x), h2(a.y, b.y), h2(a.z, b.z), h2(a.w, b.w));
 }

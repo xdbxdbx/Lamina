@@ -223,7 +223,15 @@ the model's chat template (from its GGUF, or the config's `chat_template_file`, 
 the GGUF too), and runs the engine on a thread of its own process: the engine takes prompts as token ids and writes
 tokens as each pass accepts them, through in-process channels that carry the line protocol `lamina-engine --serve`
 speaks on stdin and stdout. The server turns the tokens back into text, reasoning and tool calls, streamed.
-Flash-Next runs one request at a time, the others wait; when the engine stops, the server starts it again.
+Flash-Next runs one request at a time, the others wait, unless the config's `parallel` (2 to 8) gives it lanes:
+sessions beside its own, each holding a conversation, whose requests decode together, a verify window holding each
+lane's token and, with `--batch-mtp`, its drafts from a draft layer of its own (the weights shared). What is per token
+runs once for all of them; each lane's recurrent state, K/V and attention are its own. A request's prompt is read in
+the engine's own session, with the prompt cache, while the lanes decode between its chunks; after its first token
+its state moves into a free lane. A lane keeps its conversation after its request. The request that continues it
+takes it back from there with `--batch-mtp`, or when the engine runs without a draft layer; otherwise it is read again
+through the prompt cache, since the draft layer's K/V holds nothing of what the lane generated. Every lane's K/V grows
+with the others', so the context holds N + 1 copies of it. When the engine stops, the server starts it again.
 
 ## Exactness
 
@@ -234,6 +242,16 @@ computed changes the rounding a little, and the adaptive tiers move experts as t
 greedy request can part at a near-tie. Runs repeat bitwise with `--adapt-every 0`, or with `--deterministic-adapt`
 (each update settled before the next, a little slower); `--expert-math exact` (K-quant files) also makes the output
 independent of where each expert is computed.
+
+A verify window's row rounds by the window it is in: its projections take the int8 tensor cores from two rows on,
+its attention splits a query's cells among fewer blocks the more queries the window holds, and the CPU pool's kernels
+for an expert several rows share are not the ones for a row alone. So a Flash-Next lane's greedy text, which shares
+its windows with other lanes, can part from the same request alone at a near tie, as two solo runs with different
+drafts can. `tools/flash_lanes_gate.py --exact` requires them equal token for token under the test settings, which
+pin each of those: `--window-exact` (every row computed as in a window of one: no tensor-core products, each query's
+attention a launch of its own), `LAMINA_IQ_MT_MIN=1` (the CPU pool's kernels the same for one row as for several),
+`--adapt-every 0`, `--pcie-frac 0`, no GPU tier, `--no-prefill-borrow` and `--no-kv-grow` (no expert changes place
+while the runs go on). That gate has not been run on a GPU yet.
 
 ## Qwen3.6-35B-A3B and Qwen3.8-27B
 

@@ -1,10 +1,12 @@
 // include/lamina/kernels/warp.cuh - the kernels' warp-level helpers: sums and maxima over a warp's 32 lanes (the XOR
 // butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, the
-// ldmatrix, cp.async and mma instructions of the tensor-core kernels, and a bf16 dot of 8.
+// ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a bf16 dot of 8.
 #pragma once
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include <cstring>
 
 namespace lamina::kernels {
 
@@ -29,7 +31,8 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-/// The largest of a warp's (value, index) pairs, the lower index of equals: every lane's (the XOR butterfly)
+/// The largest of a warp's (value, index) pairs, the lower index of equals: every lane's (the XOR butterfly), for
+/// values without NaN (a NaN compares false both ways, so lanes could keep different pairs)
 __device__ __forceinline__ void warp_argmax(float& v, int& i) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -42,8 +45,8 @@ __device__ __forceinline__ void warp_argmax(float& v, int& i) {
     }
 }
 
-/// The sum over a block of up to 1,024 threads, every thread's: each warp's sum, then the first warp's sum of those
-/// (`sh` 32 floats of shared memory; the barriers before and after it)
+/// The sum over a block of up to 1,024 threads, a multiple of 32 (the shuffles take every lane), every thread's: each
+/// warp's sum, then the first warp's sum of those (`sh` 32 floats of shared memory; the barriers before and after it)
 __device__ __forceinline__ float block_sum_wide(float v, float* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     v = warp_sum(v);
@@ -120,10 +123,23 @@ __device__ __forceinline__ void mma16832_s8(int (&d)[4], const unsigned (&a)[4],
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-/// two floats as the halves of a word, rounded to nearest (an mma operand's)
+/// A __half2 as the word of its bits, and back: copied, neither read through the other's address
+__device__ __forceinline__ unsigned half2_bits(__half2 v) {
+    unsigned u;
+    memcpy(&u, &v, sizeof u);
+    return u;
+}
+__device__ __forceinline__ __half2 half2_from_bits(unsigned u) {
+    __half2 v;
+    memcpy(&v, &u, sizeof v);
+    return v;
+}
+/// two floats as the halves of a word, rounded to nearest (an mma operand's): converted into the word itself, as
+/// __floats2half2_rn's instruction (sm_80 and later); a copy out of a __half2 reshapes its callers' code
 __device__ __forceinline__ unsigned h2(float a, float b) {
-    const __half2 v = __floats2half2_rn(a, b);
-    return *reinterpret_cast<const unsigned*>(&v);
+    unsigned u;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(u) : "f"(a), "f"(b));
+    return u;
 }
 
 /// `acc` plus 8 bf16 packed in a uint4 (the first in w.x's low half) against 8 floats held as two float4: one fmaf
