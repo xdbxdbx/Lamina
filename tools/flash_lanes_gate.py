@@ -11,7 +11,8 @@ For each lane count N (a fresh engine each):
    the long one too, equal to alone;
 4. the protocol's edges: BGEN max_new 1 ends at its admission (BADM 0); a BGEN into a busy slot is refused with
    "ERR BGEN"; BSTOP ends a lane with BDONE cancel; the stopped conversation sent again with its tokens continues
-   from the lane that holds it (the engine's log says so: not read again) and equals the same request alone;
+   from the lane that holds it (the engine's log says so: not read again) with --batch-mtp or an engine without the
+   draft layer, else is read again through the prompt cache, and equals the same request alone;
 5. with --batch-mtp, where the lanes have rows for drafts: each lane's drafts accepted (its log line) at no less than
    3/4 of the share the same request's drafts have alone (a lane drafter's K/V copied wrong lowers it, which the tokens
    alone cannot show).
@@ -177,13 +178,20 @@ for N, mtp in runs:
     bts += [int(l.split()[2]) for l in seen if l.startswith("BT 0 ")]
     check("lanes %d: BSTOP ends the lane" % N, seen[-1].split()[3] == "cancel", seen[-1])
     out = first + bts
-    # the stopped conversation again, with what it generated: it continues from its lane (the engine's log says
-    # "lane N's conversation continues here"), and its tokens are the request's alone
+    # the stopped conversation again, with what it generated: it comes back from its lane where the lanes draft or the
+    # engine has no draft layer (the engine's log says "lane N's conversation continues here"), else it is read again
+    # through the prompt cache (the draft layer's K/V holds nothing of a lane's own cells); its tokens are the
+    # request's alone either way
+    drafting = re.search(r"draft layer loaded", log_from(log, 0)[0]) is not None
     at = log_end(log)
     more = eng.solo(prompts[1] + out, 64, a.keys)[0]
     text, _ = log_from(log, at)
-    check("lanes %d: the stopped conversation continues from its lane, not read again" % N,
-          re.search(r"lane \d+'s conversation continues here", text) is not None)
+    back = re.search(r"lane \d+'s conversation continues here", text) is not None
+    if mtp or not drafting:
+        check("lanes %d: the stopped conversation continues from its lane, not read again" % N, back)
+    else:
+        check("lanes %d: the stopped conversation is read again (the lanes do not draft, the engine does)" % N,
+              not back and re.search(r"%d prompt tokens \(\d+ reused\)" % len(prompts[1] + out), text) is not None)
     whole = eng.solo(prompts[1], len(out) + 64, a.keys)[0]
     parity("lanes %d: a stopped lane's conversation continued, against it alone" % N, out + more, whole)
     eng.close()
