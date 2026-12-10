@@ -182,6 +182,12 @@ void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
 }
 
 int FlashEngine::start() {
+    // --window-exact: every window's projections on the dp4a kernels, a row's values those of a window of one (the
+    // process's setting, which an earlier run in lamina's process may have left otherwise)
+    lamina::kernels::native_mmvq_il_tensor_cores(!o.window_exact);
+    if (o.window_exact)
+        std::fprintf(stderr, "lamina: --window-exact: each window row computed as alone (no tensor-core products, a "
+                             "query's attention a launch of its own); slower, for tests\n");
     if (const int rc = select_gpus(); rc != 0) return rc;
     if (const int rc = read_model(); rc != 0) return rc;
     if (const int rc = make_session(); rc != 0) return rc;
@@ -2179,6 +2185,7 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
     ver.set_pcie_share(pcie_share() > 0);
     if (!ver.init(wt, native_embed, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.max_window(), err))
         return false;
+    ver.set_exact_rows(o.window_exact);   // (--window-exact: each query's attention alone)
     // the split head's input: its GPU's kernel reads the main GPU's rows over its peer access (core::PeerLinks), none
     // through mapped memory (LAMINA_P2P_HEAD=0, an A/B)
     if (split_head != nullptr && split_head->on()) {

@@ -1965,7 +1965,9 @@ int il_rows(int type, int ncols, int n_out) {
 
 int g_tune_rows = 0;       // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table),
 bool g_tune_one = false;   // and 1 column through these kernels too
+bool g_no_mma = false;     // native_mmvq_il_tensor_cores(false): the dp4a kernels for every column count
 }   // namespace
+void native_mmvq_il_tensor_cores(bool on) { g_no_mma = !on; }
 void native_mmvq_il_tune(int rows, bool one) {
     g_tune_rows = rows;
     g_tune_one = one;
@@ -1986,7 +1988,7 @@ bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores) {
-    if (ncols >= 2 && tensor_cores && !g_tune_rows &&
+    if (ncols >= 2 && tensor_cores && !g_no_mma && !g_tune_rows &&
         native_mma(ggml_type, weights, x_il, y, n_in, n_out, ncols, stream))
         return;
     const bool il = il_format(ggml_type);

@@ -634,6 +634,8 @@ private:
     bool router(const FlashLayer& L, int grp, float* xm);
     // a lane window's (lanes_): the stateful steps per lane, over its rows
     bool ple_block_lanes(bool pending);
+    // the attention of `n` queries from row `t0` over `st`'s cells: one launch, or with set_exact_rows one a query
+    void attend(const QsaState& st, int t0, int n);
     bool gdn_lanes(const FlashLayer& L, float* xm);
     bool qsa_lanes(const FlashLayer& L, float* xm);
     bool ring_branches(int64_t l, int grp);
@@ -956,11 +958,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
     qsa_kv_append_steps(st, g, ver.step_ + tb * kStepCount, (int) kStepCount, ver.kcur_ + tb * NKV * HD,
                         ver.vcur_ + tb * NKV * HD, n, cs);
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    const QsaAttnPools pools = qsa_attn_pools(st);
-    qsa_decode_attn_batch(ver.qcur_ + tb * NH * HD, pools, ver.sel_ + (size_t) tb * ver.cap_,
-                          ver.step_ + tb * kStepCount, ver.cap_, s,
-                          ver.attn_scratch_ + (size_t) tb * ver.attn_scratch_floats_, ver.attn32_ + tb * NH * HD, n, cs,
-                          ver.qfull_ + tb * NH * 2 * HD);
+    attend(st, tb, n);
     if (reads_q8(wo)) quant(ver.attn32_ + tb * NH * HD, NH * HD, n);
     proj(wo, ver.attn32_ + tb * NH * HD, ver.bo_ + tb * N, NH * HD, N, n, cs);
     return true;
@@ -1077,15 +1075,21 @@ bool Verifier::WindowRecorder::qsa_lanes(const FlashLayer& L, float* xm) {
                             ver.kcur_ + o * NKV * HD, ver.vcur_ + o * NKV * HD, r.n, cs);
     }
     if (!wait(ver.bjoin_) || !wait(ver.pjoin_)) return false;
-    for (const LaneRows& r : *lanes_) {
-        const size_t o = (size_t) r.row0;
-        qsa_decode_attn_batch(ver.qcur_ + o * NH * HD, qsa_attn_pools(lane(r).qsa_states[qi]), ver.sel_ + o * ver.cap_,
-                              ver.step_ + o * kStepCount, ver.cap_, s, ver.attn_scratch_ + o * ver.attn_scratch_floats_,
-                              ver.attn32_ + o * NH * HD, r.n, cs, ver.qfull_ + o * NH * 2 * HD);
-    }
+    for (const LaneRows& r : *lanes_) attend(lane(r).qsa_states[qi], r.row0, r.n);
     if (reads_q8(wo)) quant(ver.attn32_, NH * HD, T);
     proj(wo, ver.attn32_, ver.bo_, NH * HD, N, T, cs);
     return true;
+}
+
+void Verifier::WindowRecorder::attend(const QsaState& st, int t0, int n) {
+    const QsaAttnPools pools = qsa_attn_pools(st);
+    const int step = ver.exact_rows_ ? 1 : n;
+    for (int t = t0; t < t0 + n; t += step) {
+        const size_t o = (size_t) t;
+        qsa_decode_attn_batch(ver.qcur_ + o * NH * HD, pools, ver.sel_ + o * ver.cap_, ver.step_ + o * kStepCount,
+                              ver.cap_, s, ver.attn_scratch_ + o * ver.attn_scratch_floats_, ver.attn32_ + o * NH * HD,
+                              step, cs, ver.qfull_ + o * NH * 2 * HD);
+    }
 }
 
 // the branches that need only the FFN read fork here; they are recorded after the router, whose blocks are

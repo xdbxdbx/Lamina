@@ -192,6 +192,13 @@ public:
         profile_ = on;
     }
     void print_profile() const;
+    /// Every row of a window as alone (--window-exact, tests): each query's attention a launch of its own, so its
+    /// split of the cells does not depend on how many queries the window holds (the projections' part is
+    /// native_mmvq_il_tensor_cores').  Set before capture_all.
+    void set_exact_rows(bool on) {
+        before_capture("set_exact_rows");
+        exact_rows_ = on;
+    }
     /// Each layer's router also runs on an estimate of its FFN input from the previous layer's state, on a side branch
     /// of the graph: the layer's FFN read of that state, its gates their running average over the windows, and the
     /// router's logits corrected by a running average of their error.  Once the CPU's rows of a layer are in, `fn`
@@ -458,6 +465,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;        // opt-in (--spec-split): exact but slower, see the overlap study
+    bool exact_rows_ = false;   // (set_exact_rows)
     bool pcie_share_ = false;   // (set_pcie_share; off as the sink's, as --pcie-frac 0)
     /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
     bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }

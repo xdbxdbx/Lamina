@@ -231,6 +231,11 @@ struct Options {
     /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
     int batch = 0;
     bool batch_mtp = false;
+    /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
+    /// it - the projections on the dp4a kernels (native_mmvq_il_tensor_cores), each query's attention a launch of its
+    /// own (Verifier::set_exact_rows) - so a lane's greedy text is its solo text once the experts' places are fixed
+    /// too (docs/HOW_IT_WORKS.md, Exactness)
+    bool window_exact = false;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state
     /// each conversation keeps in host memory (0 = every request starts from an empty sequence; a request continues
     /// from the longest prefix the session, one of the live conversation's checkpoints or a parked conversation
