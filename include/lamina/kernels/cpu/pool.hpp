@@ -187,6 +187,8 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                                 void* ctx = nullptr);
     static constexpr int kMaxSplitMulti = 96;
+    /// Parts a thread over a layer's experts (the two-phase path's, and the one phase's in each half)
+    static constexpr int kPartsPerThread = 3;
     /// The same layer as ONE phase (mode 7): every expert's gate/up parts, then every expert's down parts; the thread
     /// that finishes an expert's last gate/up part quantizes its h, and that expert's down parts wait for it.  No
     /// barrier between the halves and no serial quantization on the host in between.  The same bytes as

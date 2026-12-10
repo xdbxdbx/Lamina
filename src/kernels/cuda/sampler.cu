@@ -9,16 +9,16 @@
 // only a comparison at the distribution level can tell them apart; the parity test does that against an
 // independently computed distribution.
 //
-// `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (on sm_90+ without penalties,
-// `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has
-// three implementations that pick the same token, bit for bit:
+// `sampler_greedy_kernel` is the greedy pick, one block per token over the vocabulary (the plain argmax's callers
+// take argmax_rows: verify_kernels.hpp).  The sampled chain has three implementations that pick the same token, bit
+// for bit:
 //   - the SPLIT top_k (default): `sampler_split_part_kernel` cuts each row into 4,096-logit blocks over the whole
 //     GPU, each keeps its own top_k, and `sampler_split_merge_kernel` merges those lists and runs the tail;
-//   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run): one
-//     block per token, `top_k` block-argmax rounds, each over the logits after the previous pick;
+//   - `sampler_one_block_kernel` (`LAMINA_SAMPLER_ONE_BLOCK=1`, and the fallback when the split cannot run or the
+//     caller gives it no scratch): one block per token, `top_k` block-argmax rounds, each over the logits after the
+//     previous pick;
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
 // The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
-#include "lamina/core/emulate.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -26,12 +26,11 @@
 #include <cuda_runtime.h>
 
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <vector>
 
 namespace lamina::kernels {
 namespace {
@@ -39,23 +38,117 @@ namespace {
 constexpr int kRowThreads = 1024;   // the one-block-a-row kernels' threads: their per-warp arrays hold 32 warps
 constexpr int kRowWarps = kRowThreads / 32;
 
-// `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
-// The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones - dividing
-// unconditionally is the natural reading of the source paper and it INVERTS the penalty on half the
+// The penalty application, transcribed from `llama_sampler_penalties_apply` (its `count` an id's occurrences in the
+// window, `count_in_history`).  The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones -
+// dividing unconditionally is the natural reading of the source paper and it INVERTS the penalty on half the
 // vocabulary.  The presence penalty is `float(count > 0)`, a boolean, not the count.
-__device__ __forceinline__ int history_count(const int* __restrict__ h, int n, int v) {
-    int c = 0;
-    for (int i = 0; i < n; ++i)
-        if (h[i] == v) ++c;
-    return c;
-}
-
 __device__ __forceinline__ float apply_penalties(float logit, int count, const SamplerParams& p) {
     if (count <= 0) return logit;
     if (logit <= 0.0f) logit *= p.penalty_repeat;
     else logit /= p.penalty_repeat;
     logit -= (float) count * p.penalty_freq + (count > 0 ? 1.0f : 0.0f) * p.penalty_present;
     return logit;
+}
+
+/// Row t's penalty window: the last `penalty_last_n` entries of its history (hlen of them; none without a history)
+__device__ __forceinline__ const int* penalty_tail(const int* history, int history_len, int t, const SamplerParams& p,
+                                                   int& hlen) {
+    hlen = 0;
+    if (history == nullptr) return nullptr;
+    hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+    if (hlen < 0) hlen = 0;
+    return history + (size_t) t * history_len + (history_len - hlen);   // the window is the TAIL
+}
+
+/// The sorted window's length: the power of two at or above `hlen` (the bitonic sort's), 2^30 at most (a window
+/// sample_tokens refuses: past any GPU's shared memory)
+__host__ __device__ __forceinline__ int sorted_len(int hlen) {
+    int n = 1;
+    while (n < hlen && n < (1 << 30)) n <<= 1;
+    return n;
+}
+
+/// The bitmap's words: a bit an id of the vocabulary
+__host__ __device__ __forceinline__ int window_bits(int n_vocab) { return (n_vocab + 31) / 32; }
+
+/// The longest window a hit's count scans in its copy; a longer one is sorted.  A tuning bound: up to it the scans
+/// cost a row less than the sort's barriers.
+constexpr int kScanWindow = 64;
+
+/// The window's copy in words: sorted (sorted_len's) past kScanWindow entries
+__host__ __device__ __forceinline__ int window_words(int hlen) { return hlen > kScanWindow ? sorted_len(hlen) : hlen; }
+
+/// **PENALTY MEMBERSHIP AS A BITMAP, COUNTS FROM THE SORTED WINDOW.**  The window touches at most `hlen` ids of a
+/// quarter-million vocabulary: the bitmap over the vocabulary is every candidate's O(1) test, and a hit's count is
+/// its run in a sorted copy of the window, two binary searches, where a scan of the window a hit cost D x W compares
+/// a row on one SM (6 ms a greedy row at a window of 4,096, 111 ms a one-block top_k of 20); a window of up to
+/// kScanWindow entries is scanned in its copy, unsorted.  The counts, and so every sampled value, are the scan's.
+/// Both live in the one-block-a-row kernels' dynamic shared memory: the bitmap (window_bits' words), then the window
+/// (window_words').  Row t's, built by the whole block: returns the copy's length (every thread the same; 0: no
+/// window).  It needs a NON-EMPTY window: the launch sizes the shared memory only when penalties are on, so a caller
+/// handing over a history buffer with `penalty_last_n == 0` must not touch it.
+__device__ __forceinline__ int penalty_window(const int* history, int history_len, int t, int n_vocab,
+                                              const SamplerParams& p, unsigned* smem) {
+    int hlen = 0;
+    const int* h = penalty_tail(history, history_len, t, p, hlen);
+    const int words = window_bits(n_vocab);
+    if (h == nullptr || hlen <= 0 || words <= 0) return 0;
+    int* s = reinterpret_cast<int*>(smem + words);
+    const int n = window_words(hlen);
+    for (int i = threadIdx.x; i < words; i += blockDim.x) smem[i] = 0u;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s[i] = i < hlen ? h[i] : INT_MAX;   // INT_MAX: no id
+    __syncthreads();
+    for (int i = threadIdx.x; i < hlen; i += blockDim.x)
+        if (h[i] >= 0 && h[i] < n_vocab)   // an id outside the vocabulary is never a candidate
+            atomicOr(&smem[h[i] >> 5], 1u << (h[i] & 31));
+    for (int k = 2; n > kScanWindow && k <= n; k <<= 1)   // bitonic, ascending
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const int x = i ^ j;
+                if (x > i) {
+                    const int a = s[i], b = s[x];
+                    if ((a > b) == ((i & k) == 0)) {
+                        s[i] = b;
+                        s[x] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    __syncthreads();   // the bitmap and an unsorted copy
+    return n;
+}
+
+/// v's occurrences in the window penalty_window left in `smem` (`n`: its return)
+__device__ __forceinline__ int window_count(const unsigned* smem, int n_vocab, int n, int v) {
+    if (n == 0 || !(smem[v >> 5] & (1u << (v & 31)))) return 0;
+    const int* s = reinterpret_cast<const int*>(smem + window_bits(n_vocab));
+    if (n <= kScanWindow) {
+        int c = 0;
+        for (int i = 0; i < n; ++i) c += s[i] == v;
+        return c;
+    }
+    int lo = 0, hi = n;   // the first entry >= v
+    while (lo < hi) {
+        const int m = (lo + hi) >> 1;
+        if (s[m] < v) lo = m + 1;
+        else hi = m;
+    }
+    int end = lo;   // the first entry > v
+    hi = n;
+    while (end < hi) {
+        const int m = (end + hi) >> 1;
+        if (s[m] <= v) end = m + 1;
+        else hi = m;
+    }
+    return end - lo;
+}
+
+/// v's occurrences in the window h[0, n), counted by the whole warp, a stride a lane (every lane passes the same v)
+__device__ __forceinline__ int warp_history_count(const int* __restrict__ h, int n, int v) {
+    int c = 0;
+    for (int i = (int) (threadIdx.x & 31); i < n; i += 32) c += h[i] == v;
+    return warp_sum(c);
 }
 
 /// **THE GREEDY ARGMAX, ONE BLOCK PER TOKEN, COVERING THE VOCABULARY.**
@@ -68,47 +161,21 @@ __device__ __forceinline__ float apply_penalties(float logit, int count, const S
 /// LOWEST index win a tie.  Each thread keeps that rule over its own strided subset and the reduction resolves two
 /// candidates by taking the larger value and, on equality, the SMALLER index - the same total order, which
 /// `sampler_parity` and the logits against llama.cpp hold it to.
-__global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                                      int history_len, const SamplerParams p, int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_greedy_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                     const int* __restrict__ history, int history_len,
+                                                                     const SamplerParams p, int* __restrict__ out) {
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
-    int hlen = 0;
-    if (hrow) {
-        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
-        if (hlen < 0) hlen = 0;
-        hrow += history_len - hlen;   // the window is the TAIL
-    }
-
-    // PENALTY MEMBERSHIP AS A BITMAP.  The history touches at most `hlen` tokens of a quarter-million
-    // vocabulary, but a `history_count` per candidate per argmax round would cost O(k x n_vocab x hlen)
-    // integer compares (~318 M per token at k=20, hlen=64).  A shared bitmap gives an O(1) membership test, and
-    // only the (at most hlen) hits pay the count scan; the counts - and therefore every sampled value - are the
-    // per-candidate scan's.
-    extern __shared__ unsigned int penal_bits[];
-    const int bits_words = (int) ((n_vocab + 31) / 32);
-    // The gate needs a NON-EMPTY WINDOW (`hlen > 0`): the launch sizes the shared bitmap only when penalties
-    // are on, so a caller handing over a history buffer with `penalty_last_n == 0` must not touch it.
-    const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
-    if (use_bits) {
-        for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
-        __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
-        __syncthreads();
-    }
-    auto hit_count = [&](int v) -> int {
-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
-    };
+    extern __shared__ unsigned int penal_smem[];
+    const int window = penalty_window(history, history_len, t, n_vocab, p, penal_smem);
 
     // `n_vocab` is the "no candidate" index: it loses every comparison to a real one, so a thread with no
     // elements contributes nothing rather than contributing a bogus zero.
     float bv = __int_as_float(0xff800000);   // -inf
     int best = n_vocab;
     for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+        const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v],
+                                        window_count(penal_smem, n_vocab, window, v), p);
         if (s > bv) {
             bv = s;
             best = v;
@@ -147,112 +214,12 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     }
 }
 
-/// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER (sm_90+, S19), FOR THE CALLS WITHOUT PENALTIES.**  One block per
-/// token reads its 1 MB row (248,320 logits) on one SM with one load in flight per thread: latency-bound.  Here a
-/// cluster of `kAmCtas` CTAs shares the row, each thread keeps four loads in flight, and the CTAs' results meet in
-/// CTA 0's shared memory (distributed shared memory).  sample_tokens' unpenalized greedy rows take it (Hy4-flash's
-/// and Inkling 2's greedy picks; Flash-Next's windows pick through argmax_rows).
-///
-/// The answer is a function of the row alone, so it is the one-block kernel's bit for bit: the LOWEST index whose value
-/// is the largest non-NaN value above -inf (each thread walks its elements in ascending order with a strict `>`, and
-/// every merge takes the larger value or, on equality, the smaller index - an order-free rule), and 0 when there is
-/// none (all -inf / NaN), as there.  NaN never wins a `>`.
-///
-/// Barriers: a relaxed cluster arrive at entry, waited before the remote store (CTA 0 must be running); each CTA's
-/// result goes to slot `rank` of CTA 0, released by the next arrive; CTAs 1.. then exit (a cluster wait counts the
-/// threads that have not exited) and CTA 0 waits, reads its own slots, and writes the token.
-constexpr int kAmCtas = 8;   // CTAs per token (the portable cluster size)
-constexpr int kAmThreads = 1024;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define LAMINA_AM_CLUSTER 1
-#else
-#define LAMINA_AM_CLUSTER 0   // older targets: a trap, never launched (sample_greedy_cluster checks)
-#endif
-#if LAMINA_AM_CLUSTER
-__device__ __forceinline__ void am_take(float s, int v, float& bv, int& best) {
-    if (s > bv) {
-        bv = s;
-        best = v;
-    }
-}
-__device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best) {
-    if (ov > bv || (ov == bv && oi < best)) {
-        bv = ov;
-        best = oi;
-    }
-}
-#endif
-// grid (kAmCtas, n_tokens), cluster (kAmCtas, 1, 1), kAmThreads threads
-__global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
-                                                                            int n_vocab, int* __restrict__ out) {
-#if LAMINA_AM_CLUSTER
-    __shared__ float sv[kRowWarps];
-    __shared__ int si[kRowWarps];
-    __shared__ float cv[kAmCtas];   // on CTA 0: each CTA's result
-    __shared__ int ci[kAmCtas];
-    unsigned rank;
-    asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(rank));
-    asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-    const float* l = logits + (size_t) blockIdx.y * n_vocab;
-    float bv = __int_as_float(0xff800000);   // -inf; `n_vocab` is "no candidate", as in sampler_greedy_kernel
-    int best = n_vocab;
-    constexpr int S = kAmCtas * kAmThreads;
-    int v = (int) rank * kAmThreads + (int) threadIdx.x;
-    for (; v + 3 * S < n_vocab; v += 4 * S) {   // four independent loads, then taken in ascending order
-        const float x0 = l[v], x1 = l[v + S], x2 = l[v + 2 * S], x3 = l[v + 3 * S];
-        am_take(x0, v, bv, best);
-        am_take(x1, v + S, bv, best);
-        am_take(x2, v + 2 * S, bv, best);
-        am_take(x3, v + 3 * S, bv, best);
-    }
-    for (; v < n_vocab; v += S) am_take(l[v], v, bv, best);
-    for (int off = 16; off > 0; off >>= 1)
-        am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    if (lane == 0) {
-        sv[warp] = bv;
-        si[warp] = best;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        bv = sv[lane];
-        best = si[lane];
-        for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-    }
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");   // CTA 0 runs
-    if (threadIdx.x == 0) {
-        uint64_t a;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &cv[rank]), "r"(0u));
-        *reinterpret_cast<float*>(a) = bv;
-        asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(a) : "l"((uint64_t) &ci[rank]), "r"(0u));
-        *reinterpret_cast<int*>(a) = best;
-    }
-    asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
-    if (rank != 0) return;
-    asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory");
-    if (warp == 0) {
-        bv = lane < kAmCtas ? cv[lane] : __int_as_float(0xff800000);
-        best = lane < kAmCtas ? ci[lane] : n_vocab;
-        for (int off = 16; off > 0; off >>= 1)
-            am_merge(__shfl_down_sync(kFullMask, bv, off), __shfl_down_sync(kFullMask, best, off), bv, best);
-        if (lane == 0) out[blockIdx.y] = (best < n_vocab) ? best : 0;
-    }
-#else
-    (void) logits;
-    (void) n_vocab;
-    (void) out;
-    __trap();
-#endif
-}
-
-/// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised (`hit_count(v)`: v's
-/// count in the penalty window), round i's pick at sel_ids[i] and its logit at sel_logit[i]; `sv` and `si` a round's
-/// per-warp results
-template <class Hits>
+/// sampler_kernel's top_k: k rounds of a block argmax over the logits not taken yet, penalised by the window
+/// penalty_window left in `penal_smem` (`window`: its return), round i's pick at sel_ids[i] and its logit at
+/// sel_logit[i]; `sv` and `si` a round's per-warp results
 __device__ __forceinline__ void taken_rounds(const float* l, int n_vocab, int k, const SamplerParams& p,
-                                             const Hits& hit_count, int* sel_ids, float* sel_logit, float* sv,
-                                             int* si) {
+                                             const unsigned* penal_smem, int window, int* sel_ids, float* sel_logit,
+                                             float* sv, int* si) {
     for (int i = 0; i < k; ++i) {
         // `n_vocab` is the "no candidate" index: it loses every comparison to a real one (same convention as
         // the greedy kernel, whose tie rule this reduction shares).
@@ -266,7 +233,8 @@ __device__ __forceinline__ void taken_rounds(const float* l, int n_vocab, int k,
                     break;
                 }
             if (taken) continue;
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v],
+                                            window_count(penal_smem, n_vocab, window, v), p);
             if (s > bv) {
                 bv = s;
                 best = v;
@@ -372,9 +340,10 @@ __device__ __forceinline__ int sampled_pick(const int* sel_ids, const float* sel
 /// sweep is O(k) per logit per round, O(k^2 x n_vocab) per row (47 M shared-memory compares at k = 20, 500 M at
 /// 64), and the double-precision tail runs on all 1,024 threads where one warp suffices - GeForce issues FP64 at
 /// 1/64 of FP32.  The kernels after this one remove both and select the same list in the same order.
-__global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
-                               const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out) {
+__global__ void __launch_bounds__(kRowThreads) sampler_kernel(const float* __restrict__ logits, int n_vocab,
+                                                              int n_tokens, const int* __restrict__ history,
+                                                              int history_len, const SamplerParams p,
+                                                              int* __restrict__ out) {
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
@@ -383,34 +352,9 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     // the truncation filters - the survivors are chosen on the raw logits and only then scaled.
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
 
-    // The penalty window is the last `penalty_last_n` entries of this row's history (disabled at this
-    // launch: `sample_tokens` refuses a non-zero `penalty_last_n` without a history buffer).
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
-    int hlen = 0;
-    if (hrow) {
-        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
-        if (hlen < 0) hlen = 0;
-        hrow += history_len - hlen;   // the window is the TAIL
-    }
-
-    // the membership bitmap, as in `sampler_greedy_kernel` - see the cost note there.  The gate needs an
-    // NON-EMPTY WINDOW too: the launch sizes the bitmap only when penalties are on, so a caller that hands over
-    // a stale history buffer with `penalty_last_n == 0` must not touch it.
-    extern __shared__ unsigned int penal_bits[];
-    const int bits_words = (int) ((n_vocab + 31) / 32);
-    const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
-    if (use_bits) {
-        for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
-        __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
-        __syncthreads();
-    }
-    auto hit_count = [&](int v) -> int {
-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
-    };
+    // the penalty window (`sample_tokens` refuses a non-zero `penalty_last_n` without a history buffer)
+    extern __shared__ unsigned int penal_smem[];
+    const int window = penalty_window(history, history_len, t, n_vocab, p, penal_smem);
 
     // top_k in 1..kTopKMax is taken as given; 0 ("off") and anything wider mean the widest shortlist the kernel
     // keeps.  Every row writes out[t]: a verify window reads all of them.
@@ -425,7 +369,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     __shared__ float sel_logit[KMAX];
     __shared__ float sv[kRowWarps];
     __shared__ int si[kRowWarps];
-    taken_rounds(l, n_vocab, k, p, hit_count, sel_ids, sel_logit, sv, si);
+    taken_rounds(l, n_vocab, k, p, penal_smem, window, sel_ids, sel_logit, sv, si);
 
     // ---- top_p over the top_k list (penalised logits, descending as the selection produced them), then min_p,
     // then temperature and one Philox draw - llama.cpp's order (issue #53).  Every thread computes the same chain
@@ -554,29 +498,8 @@ __global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const fl
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
 
-    // the penalty window and its membership bitmap, exactly as in `sampler_kernel`
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
-    int hlen = 0;
-    if (hrow) {
-        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
-        if (hlen < 0) hlen = 0;
-        hrow += history_len - hlen;   // the window is the TAIL
-    }
-    extern __shared__ unsigned int penal_bits[];
-    const int bits_words = (int) ((n_vocab + 31) / 32);
-    const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
-    if (use_bits) {
-        for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
-        __syncthreads();
-        for (int i = threadIdx.x; i < hlen; i += blockDim.x)
-            if (hrow[i] >= 0 && hrow[i] < n_vocab)   // an id outside the vocabulary is never a candidate
-                atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
-        __syncthreads();
-    }
-    auto hit_count = [&](int v) -> int {
-        if (!use_bits || !(penal_bits[v >> 5] & (1u << (v & 31)))) return 0;
-        return history_count(hrow, hlen, v);
-    };
+    extern __shared__ unsigned int penal_smem[];
+    const int window = penalty_window(history, history_len, t, n_vocab, p, penal_smem);
 
     const int k = sampled_k(p.top_k, n_vocab);
     __shared__ int sel_ids[kSelMax];
@@ -591,7 +514,8 @@ __global__ void __launch_bounds__(kRowThreads) sampler_one_block_kernel(const fl
         float bv = __int_as_float(0xff800000);   // -inf
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
+            const float s = apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v],
+                                            window_count(penal_smem, n_vocab, window, v), p);
             if ((s < prev_v || (s == prev_v && v > prev_i)) && s > bv) {
                 bv = s;
                 best = v;
@@ -646,7 +570,7 @@ constexpr int kSplitWarpSpan = 32 * kSplitPerLane;   // 1,024 logits per warp
 constexpr int kSplitWarps = 4;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
-constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
+constexpr int kSplitMaxRows = 64;                               // rows per split launch
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -706,16 +630,13 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
     const int blo = (int) blockIdx.x * kSplitBlockSpan;
 
-    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
-    if (hrow) {
-        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
-        if (hlen < 0) hlen = 0;
-        hrow += history_len - hlen;   // the window is the TAIL
-    }
-    // The membership bitmap of THIS BLOCK'S 4,096 logits (512 bytes, not the vocabulary's 31 KB): the same test,
-    // and a hit pays the same exact count over the whole window.
+    const int* hrow = penalty_tail(history, history_len, t, p, hlen);
+    // The membership bitmap of THIS BLOCK'S 4,096 logits (512 bytes, not the vocabulary's 31 KB): the same test, and
+    // each hit's exact count over the whole window, taken before the logits load (warp_history_count, by the warp
+    // whose logits hold it) into `counts` by its offset in the block: the register loop below reads it alone.
     __shared__ unsigned int bits[kSplitBlockSpan / 32];
+    extern __shared__ int counts[];   // kSplitBlockSpan, launched with a window alone
     const bool use_bits = hrow != nullptr && hlen > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
@@ -726,6 +647,14 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
         __syncthreads();
+        constexpr int kWarpWords = kSplitWarpSpan / 32;   // word w holds offsets 32 w + lane
+        for (int w = warp * kWarpWords; w < (warp + 1) * kWarpWords; ++w)
+            for (unsigned hits = bits[w]; hits != 0; hits &= hits - 1) {
+                const int b = 32 * w + __ffs((int) hits) - 1;
+                const int c = warp_history_count(hrow, hlen, blo + b);
+                if (lane == 0) counts[b] = c;
+            }
+        __syncwarp();
     }
 
     // This warp's logits, penalised: `apply_penalties` with a zero count returns the logit unchanged, so only the
@@ -741,8 +670,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
-                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31)))) s[j] = apply_penalties(s[j], counts[b], p);
         }
     }
 
@@ -825,170 +753,80 @@ SampledPath sampled_path() {
     return path;
 }
 
-// A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
-// gets the one-block kernel, which needs no memory of its own.  The legacy stream cannot be captured.
-bool stream_capturing(void* stream) {
-    if (stream == nullptr) return false;
-    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing((cudaStream_t) stream, &st) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return true;
-    }
-    return st != cudaStreamCaptureStatusNone;
-}
-
-// The split's block lists, one buffer per (device, stream): launches on one stream run in order, so a stream reuses
-// its buffer with no sync, and two streams never share one.  Grown on demand (at least doubling, up to the size of
-// `kSplitMaxRows` rows at the widest vocabulary: 2 MB), never shrunk.  A grown-out buffer is retired, not freed: a
-// pointer handed out earlier (to another host thread on the same stream, say) may still be waiting for its launch,
-// and freeing it would need a sync that proves nothing about that thread.  Doubling keeps a slot's retired buffers
-// smaller than its live one, so a slot holds about 4 MB at most (0.5 MB for the engine's <= 16 rows).  nullptr
-// when the memory cannot be had, and the caller falls back to the one-block kernel; a failed grow is remembered, so
-// later calls of that size do not retry cudaMalloc each time.
-int2* split_scratch(void* stream, size_t entries) {
-    struct Slot {
-        int device;
-        void* stream;
-        int2* ptr;
-        size_t entries;
-        size_t failed;   // the smallest size cudaMalloc refused (0: none)
-    };
-    static std::mutex mu;
-    static std::vector<Slot> slots;
-    static std::vector<int2*> retired;
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(mu);
-    Slot* slot = nullptr;
-    for (Slot& s : slots)
-        if (s.device == device && s.stream == stream) slot = &s;
-    if (slot == nullptr) {
-        slots.push_back({device, stream, nullptr, 0, 0});
-        slot = &slots.back();
-    }
-    if (slot->entries >= entries) return slot->ptr;
-    if (slot->failed != 0 && entries >= slot->failed) return nullptr;
-    constexpr size_t kCap = (size_t) kSplitMaxRows * kSplitMaxBlocks * kSelMax;
-    size_t want = 2 * slot->entries < kCap ? 2 * slot->entries : kCap;
-    if (want < entries) want = entries;
-    int2* ptr = nullptr;
-    if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        want = entries;
-        if (cudaMalloc(&ptr, want * sizeof(int2)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            slot->failed = entries;
-            return nullptr;
-        }
-    }
-    if (slot->ptr != nullptr) retired.push_back(slot->ptr);
-    slot->ptr = ptr;
-    slot->entries = want;
-    return ptr;
-}
-
-// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+): the same token as
-// sample_tokens' one-block argmax, which takes it unless LAMINA_ARGMAX_MULTI=0.  False (nothing launched) where it
-// cannot run: a card or a build below sm_90.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
-    if (n_tokens <= 0 || n_vocab <= 0) return true;
-    if (n_tokens > kMaxGridYZ) return false;
-    // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - sm_90+ (the card's,
-    // or LAMINA_EMULATE_CC's), code built for it (an older build's PTX holds a trap: the PTX version says which), and
-    // room for one cluster of kAmCtas CTAs.
-    static int ok[kMaxDevices] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-        cudaGetLastError();
-        return false;
-    }
-    cudaLaunchConfig_t cfg{};
-    cudaLaunchAttribute at[1];
-    at[0].id = cudaLaunchAttributeClusterDimension;
-    at[0].val.clusterDim.x = kAmCtas;
-    at[0].val.clusterDim.y = 1;
-    at[0].val.clusterDim.z = 1;
-    cfg.gridDim = dim3(kAmCtas, 1, 1);
-    cfg.blockDim = dim3(kAmThreads, 1, 1);
-    cfg.dynamicSmemBytes = 0;
-    cfg.stream = (cudaStream_t) stream;
-    cfg.attrs = at;
-    cfg.numAttrs = 1;
-    if (ok[dev] == 0) {
-        int major = 0, clusters = 0;
-        cudaFuncAttributes fa{};
-        const bool runs =
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            lamina::cc_major_of(major) >= 9 &&
-            cudaFuncGetAttributes(&fa, sampler_greedy_cluster_kernel) == cudaSuccess && fa.ptxVersion >= 90 &&
-            fa.binaryVersion >= 90 &&
-            cudaOccupancyMaxActiveClusters(&clusters, sampler_greedy_cluster_kernel, &cfg) == cudaSuccess &&
-            clusters >= 1;
-        cudaGetLastError();
-        ok[dev] = runs ? 1 : 2;
-    }
-    if (ok[dev] != 1) return false;
-    cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
-    const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
-    if (e != cudaSuccess) {
-        cuda_failed("sample_tokens cluster launch: %s", cudaGetErrorString(e));
-    }
-    return true;
+/// Lets `kernel` take `bytes` of dynamic shared memory: past the 48 KB any launch may take (a vocabulary past
+/// ~380,000 ids, a window past ~4,000 at the engine's) the attribute is raised, up to what this GPU gives a block, or
+/// the call is refused
+template <class Kernel> void fit_window_smem(Kernel kernel, size_t bytes, int n_vocab, int window) {
+    constexpr size_t kDefaultSmem = 48 * 1024;
+    if (bytes <= kDefaultSmem) return;
+    int dev = 0, optin = 0;
+    cudaFuncAttributes fa{};
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e == cudaSuccess) e = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (e == cudaSuccess) e = cudaFuncGetAttributes(&fa, kernel);
+    if (e != cudaSuccess) cuda_failed("sample_tokens: the penalty window's shared memory: %s", cudaGetErrorString(e));
+    if (bytes + fa.sharedSizeBytes > (size_t) optin)
+        refuse("sample_tokens: a penalty window of %d over %d ids takes %zu bytes of shared memory, past the %d this "
+               "GPU gives a block",
+               window, n_vocab, bytes, optin);
+    if ((e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes)) != cudaSuccess)
+        cuda_failed("sample_tokens: the penalty window's shared memory: %s", cudaGetErrorString(e));
 }
 
 }   // namespace
 
+size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab) {
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    return n_tokens > 0 && n_vocab > 0 && n_blocks <= kSplitMaxBlocks
+               ? (size_t) n_tokens * (size_t) n_blocks * kSelMax * sizeof(int2)
+               : 0;
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p_in, int* out, void* stream) {
+                   const SamplerParams& p_in, int* out, void* stream, void* scratch) {
     SamplerParams p = p_in;
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
         refuse("sample_tokens: penalty_last_n %d needs a history (got %p, len %d)", p.penalty_last_n,
                (const void*) history, history_len);
     }
-    const unsigned shmem = (history != nullptr && history_len > 0 && p.penalty_last_n > 0)
-                               ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)   // the penalty bitmap
-                               : 0;
+    // the one-block kernels' penalty_window: the bitmap, then the sorted window
+    const int window = history != nullptr && history_len > 0 && p.penalty_last_n > 0
+                           ? (p.penalty_last_n < history_len ? p.penalty_last_n : history_len)
+                           : 0;
+    const size_t shmem =
+        window > 0 ? ((size_t) window_bits(n_vocab) + (size_t) window_words(window)) * sizeof(unsigned) : 0;
     // a temperature under 1e-30 (or NaN) is greedy: from ~1e-37 on, logit / T overflows and the softmax turns NaN,
     // which drew the last kept candidate; down to 1e-30 the softmax is already greedy but for exact ties
     if (p.greedy || !(p.temperature >= 1e-30f)) {
-        // Without penalties (shmem == 0: no window) on sm_90+, a cluster of CTAs per token - the same token; see
-        // `sampler_greedy_cluster_kernel`.  LAMINA_ARGMAX_MULTI=0: always the one-block kernel.
-        static const bool multi = [] {
-            const char* v = std::getenv("LAMINA_ARGMAX_MULTI");
-            return !v || std::atoi(v) != 0;
-        }();
         // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
-            sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
-                logits, n_vocab, history, history_len, p, out);
+        fit_window_smem(sampler_greedy_kernel, shmem, n_vocab, window);
+        sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, history, history_len, p, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
+        fit_window_smem(sampler_kernel, shmem, n_vocab, window);
         sampler_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);
     } else {
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
-        // holds, more than `kSplitMaxRows` rows (the engine samples at most a verify window), a stream under capture,
-        // no scratch.
+        // holds, more than `kSplitMaxRows` rows (the engine samples at most a verify window), no scratch.
         const int k = sampled_k(p.top_k, n_vocab);
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-        int2* scratch = nullptr;
-        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
-            !stream_capturing(stream))
-            // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
-        if (scratch != nullptr) {
-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
+        int2* lists = nullptr;
+        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows)
+            lists = static_cast<int2*>(scratch);
+        if (lists != nullptr) {
+            const size_t counts = window > 0 ? kSplitBlockSpan * sizeof(int) : 0;   // the hits' counts
+            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, counts,
                                         (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
-                                                                 scratch);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(scratch, n_blocks,
-                                                                                              n_vocab, p, k, out);
+                                                                 lists);
+            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(lists, n_blocks, n_vocab,
+                                                                                              p, k, out);
         } else {
+            fit_window_smem(sampler_one_block_kernel, shmem, n_vocab, window);
             sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
@@ -997,7 +835,6 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (e != cudaSuccess) {
         cuda_failed("sample_tokens launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 namespace {

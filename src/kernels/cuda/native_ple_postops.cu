@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/ngram.hpp"
@@ -28,7 +29,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -151,19 +151,8 @@ __global__ void history_tokens_kernel(float* history, const float* normalized, i
         history[c * HISTORY + r] = j >= 0 ? normalized[size_t(j) * D + c] : old[r + n_tok];
     }
 }
-struct Span {
-    const void* p;
-    size_t bytes;
-    size_t alignment;
-};
-bool overlaps(Span a, Span b) {
-    const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
-    return x < y + b.bytes && y < x + a.bytes;
-}
 void validate(Span span) {
-    const auto p = reinterpret_cast<uintptr_t>(span.p);
-    if (!p || p % span.alignment || p > std::numeric_limits<uintptr_t>::max() - span.bytes)
-        throw std::invalid_argument("native PLE postops require nonnull aligned bounded spans");
+    if (!span_ok(span)) throw std::invalid_argument("native PLE postops require nonnull aligned bounded spans");
 }
 void launch_check() {
     const auto error = cudaGetLastError();
@@ -191,10 +180,10 @@ void native_ple_postops(const float* projected_key, const float* hidden, const f
     for (const auto& span : outputs) validate(span);
     for (size_t i = 0; i < 7; ++i) {
         for (size_t j = 0; j < 8; ++j)
-            if (!(i == 6 && j == 1 && b.result == hidden) && overlaps(outputs[i], inputs[j]))
+            if (!(i == 6 && j == 1 && b.result == hidden) && spans_overlap(outputs[i], inputs[j]))
                 throw std::invalid_argument("native PLE postops output overlaps an input or weight");
         for (size_t j = i + 1; j < 7; ++j)
-            if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
+            if (!(i == 1 && j == 4 && b.query == b.normalized) && spans_overlap(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
     auto st = static_cast<cudaStream_t>(stream);
@@ -228,19 +217,21 @@ void native_ple_postops_tokens(const float* projected_key, const float* hidden, 
     for (const auto& span : outputs) validate(span);
     for (size_t i = 0; i < 6; ++i) {
         for (size_t j = 0; j < 8; ++j)
-            if (!(i == 5 && j == 1 && b.result == hidden) && overlaps(outputs[i], inputs[j]))
+            if (!(i == 5 && j == 1 && b.result == hidden) && spans_overlap(outputs[i], inputs[j]))
                 throw std::invalid_argument("native PLE postops output overlaps an input, the history or a weight");
         for (size_t j = i + 1; j < 6; ++j)
-            if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
+            if (!(i == 1 && j == 4 && b.query == b.normalized) && spans_overlap(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
     if (snaps != nullptr) {
         const Span s{snaps, size_t(n_tok) * HISTORY * D * 4, 4};
         validate(s);
         for (const auto& span : inputs)
-            if (overlaps(s, span)) throw std::invalid_argument("native PLE postops: the snapshots overlap an input");
+            if (spans_overlap(s, span))
+                throw std::invalid_argument("native PLE postops: the snapshots overlap an input");
         for (const auto& span : outputs)
-            if (overlaps(s, span)) throw std::invalid_argument("native PLE postops: the snapshots overlap an output");
+            if (spans_overlap(s, span))
+                throw std::invalid_argument("native PLE postops: the snapshots overlap an output");
     }
     const int R = H * n_tok;
     const unsigned blocks = unsigned((size_t(n_tok) * D + 255) / 256);

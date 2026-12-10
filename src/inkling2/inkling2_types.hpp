@@ -7,14 +7,9 @@
 #pragma once
 
 #include "lamina/inkling2/kernel_sizes.hpp"
+#include "lamina/kernels/hd.hpp"
 
 #include <cstdint>
-
-#if defined(__CUDACC__)
-#define LAMINA_INK_HD __host__ __device__ __forceinline__
-#else
-#define LAMINA_INK_HD inline
-#endif
 
 namespace ik {
 
@@ -68,15 +63,15 @@ struct AttnIn {
 };
 /// A range's stretches that do not depend on how many cells it has (so a row's sums are the same whatever was scored
 /// with it, and whenever): stretch i starts at this cell - 32 of 128 cells, 64 of 512, then of 2,048 (590 for 2^20).
-LAMINA_INK_HD long long stretch_lo(int i) {
+LAMINA_HD_INLINE long long stretch_lo(int i) {
     return i < 32 ? i * 128LL : i < 96 ? 4096 + (i - 32) * 512LL : 36864 + (i - 96) * 2048LL;
 }
 /// The stretches that cover a range's first `cells` cells, and the one that holds cell `cell`
-LAMINA_INK_HD int stretches(long long cells) {
+LAMINA_HD_INLINE int stretches(long long cells) {
     if (cells <= 4096) return (int) ((cells + 127) / 128);
     if (cells <= 36864) return 32 + (int) ((cells - 4096 + 511) / 512);
     return 96 + (int) ((cells - 36864 + 2047) / 2048);
 }
-LAMINA_INK_HD int stretch_of(long long cell) { return stretches(cell + 1) - 1; }
+LAMINA_HD_INLINE int stretch_of(long long cell) { return stretches(cell + 1) - 1; }
 
 }   // namespace ik

@@ -626,36 +626,13 @@ template <int... SH> constexpr int most_scratch(std::integer_sequence<int, SH...
 template <int SH> void read_multi(int n_tok, const GrMulti& m, float* scratch, cudaStream_t st) {
     using G = Gr<SH>;
     const dim3 down_grid(G::DS, G::DG);
-    if (m.a[0].q_down != nullptr) switch (n_tok) {
-        // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_q8_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch); break;
-            LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
-            LAMINA_DOWN(5) LAMINA_DOWN(6) LAMINA_DOWN(7) LAMINA_DOWN(8)
-#undef LAMINA_DOWN
-        }
-    // clang-format on
-    else switch (n_tok) {
-        // clang-format off
-#define LAMINA_DOWN(T) case T: gr_down_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch); break;
-        LAMINA_DOWN(1) LAMINA_DOWN(2) LAMINA_DOWN(3) LAMINA_DOWN(4)
-        LAMINA_DOWN(5) LAMINA_DOWN(6) LAMINA_DOWN(7) LAMINA_DOWN(8)
-#undef LAMINA_DOWN
-    }
-    // clang-format on
-    if (m.a[0].q_up != nullptr) switch (n_tok) {
-        // clang-format off
-#define LAMINA_UP(T) case T: gr_up_q8_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-            LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
-#undef LAMINA_UP
-        }
-    // clang-format on
-    else switch (n_tok) {
-        // clang-format off
-#define LAMINA_UP(T) case T: gr_up_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m); break;
-        LAMINA_UP(1) LAMINA_UP(2) LAMINA_UP(3) LAMINA_UP(4) LAMINA_UP(5) LAMINA_UP(6) LAMINA_UP(7) LAMINA_UP(8)
-#undef LAMINA_UP
-    }
-    // clang-format on
+    with_count<1, kFusedGrMaxT>(n_tok, [&](auto tt) {
+        constexpr int T = tt;
+        if (m.a[0].q_down != nullptr) gr_down_q8_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch);
+        else gr_down_split_kernel<SH, T><<<down_grid, G::DTH, 0, st>>>(m, scratch);
+        if (m.a[0].q_up != nullptr) gr_up_q8_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m);
+        else gr_up_multi_kernel<SH, T><<<G::UPM_BLOCKS, THREADS, 0, st>>>(m);
+    });
 }
 
 }   // namespace

@@ -32,6 +32,9 @@
 namespace lamina::kernels::gemm_plan {
 
 constexpr int kSgSlab = 32;   // the FP32 kernel's slab of K (gemm_tc.cuh's kSgK)
+/// A time no kernel takes: `other` where no other kernel competes (plan() then refuses a card no instance runs
+/// on), and the search's start
+constexpr double kNoOther = 1e300;
 
 /// A tensor-core instance: a warp's 16 MT x 16 NT sums, WM x WN warps a block, K in slabs of BK through ST buffers;
 /// its products' rate as a share of what the card's tensor units issue, and of that with four warps an SM, by lineage
@@ -143,7 +146,7 @@ inline constexpr Fit kFits[2] = {
 
 /// The model's constants on a card
 struct Model {
-    int lineage;   // kFits' index, -1: the geometric mean of both
+    int lineage;   // kFits' index, -1: both fits' mean
     double r_tc, r_f32, floor, ob, ob_f32, red, dram, rows, rows_min;
     double l2;   // bytes
 };
@@ -174,22 +177,24 @@ inline Model scaled(const Fit& f, const Facts& d, int lineage) {
     return m;
 }
 
-/// The model of a card: its lineage's fit on it, or for another lineage the geometric mean of both fits on it
+/// The model of a card: its lineage's fit on it, or for another lineage both fits' mean on it - the rates' geometric
+/// mean, the times' arithmetic (the RTX 3090's float block cost of 0 would zero a geometric one)
 inline Model model_of(const Facts& d) {
     const int lin = lineage_of(d.cc);
     if (lin >= 0) return scaled(kFits[lin], d, lin);
     const Model a = scaled(kFits[0], d, -1), b = scaled(kFits[1], d, -1);
-    const auto g = [](double x, double y) { return std::sqrt(x * y); };
+    const auto rate = [](double x, double y) { return std::sqrt(x * y); };
+    const auto time = [](double x, double y) { return (x + y) / 2; };
     return {-1,
-            g(a.r_tc, b.r_tc),
-            g(a.r_f32, b.r_f32),
-            g(a.floor, b.floor),
-            g(a.ob, b.ob),
-            g(a.ob_f32, b.ob_f32),
-            g(a.red, b.red),
-            g(a.dram, b.dram),
-            g(a.rows, b.rows),
-            g(a.rows_min, b.rows_min),
+            rate(a.r_tc, b.r_tc),
+            rate(a.r_f32, b.r_f32),
+            time(a.floor, b.floor),
+            time(a.ob, b.ob),
+            time(a.ob_f32, b.ob_f32),
+            rate(a.red, b.red),
+            rate(a.dram, b.dram),
+            rate(a.rows, b.rows),
+            time(a.rows_min, b.rows_min),
             a.l2};
 }
 
@@ -256,7 +261,7 @@ struct Plan {
 template <typename F, size_t n>
 Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, size_t scratch_bytes, double other) {
     Plan best;
-    double best_t = other, best_own = 1e300;
+    double best_t = other, best_own = kNoOther;
     int es = 2;
     const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
     const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;

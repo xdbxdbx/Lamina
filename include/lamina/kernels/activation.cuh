@@ -8,19 +8,16 @@
 //          flag (under it, expf is __expf)
 #pragma once
 
+#include "lamina/kernels/fast_math.cuh"
+
 #include <cuda_runtime.h>
 
 namespace lamina::kernels {
 
 __device__ __forceinline__ float silu_fast(const float x) { return __fdividef(x, 1.0f + __expf(-x)); }
 
-/// rcp.approx.ftz: `1.0f / y` under --use_fast_math, and the instruction __fdividef(1, y) compiles to without the
-/// flag; __fdividef(1, y) under the flag adds a flushing move
-__device__ __forceinline__ float sigmoid_fast(const float x) {
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + __expf(-x)));
-    return r;
-}
+/// `1.0f / y` under --use_fast_math in a file of either mode: __fdividef(1, y) under the flag adds a flushing move
+__device__ __forceinline__ float sigmoid_fast(const float x) { return frcp_fm(1.0f + __expf(-x)); }
 
 __device__ __forceinline__ float silu_rn(const float x) { return __fdiv_rn(x, 1.0f + __expf(-x)); }
 __device__ __forceinline__ float sigmoid_rn(const float x) { return __frcp_rn(1.0f + __expf(-x)); }

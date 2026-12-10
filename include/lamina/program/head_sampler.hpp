@@ -9,6 +9,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/program/sampling.hpp"
 
 #include <cuda_runtime.h>
@@ -91,6 +92,14 @@ public:
             throw lamina::core::Fatal{1};
         }
         on_device();
+        int32_t* flags = pick_d_ + cap_ + first;
+        if (bad != nullptr) LAMINA_CK(cudaMemcpyAsync(flags, bad, (size_t) rows * 4, cudaMemcpyDeviceToDevice, st));
+        if (plain_argmax(p)) {   // the rows' argmax over blocks a row, the non-finite flags in the same pass
+            lamina::kernels::argmax_rows(logits, rows, n,
+                                         argmax_scratch_ + lamina::kernels::argmax_rows_scratch_bytes(first),
+                                         pick_d_ + first, st, nullptr, bad != nullptr ? nullptr : (uint32_t*) flags);
+            return;
+        }
         const int h = std::clamp(p.penalty_last_n, 0, kPenaltyWindow);   // (a row's region holds kPenaltyWindow)
         const int32_t* hist = nullptr;
         if (h > 0) {
@@ -108,10 +117,8 @@ public:
         lamina::kernels::SamplerParams q = p;
         q.counter = (uint64_t) at;
         q.penalty_last_n = h;
-        lamina::kernels::sample_tokens(logits, rows, n, hist, h, q, pick_d_ + first, st);
-        int32_t* flags = pick_d_ + cap_ + first;
-        if (bad != nullptr) LAMINA_CK(cudaMemcpyAsync(flags, bad, (size_t) rows * 4, cudaMemcpyDeviceToDevice, st));
-        else lamina::kernels::rows_nonfinite(logits, rows, n, flags, st);
+        lamina::kernels::sample_tokens(logits, rows, n, hist, h, q, pick_d_ + first, st, split_lists(n, first));
+        if (bad == nullptr) lamina::kernels::rows_nonfinite(logits, rows, n, flags, st);
     }
     /// Picks [0, rows) into out once the stream has them: each row's token, -1 where its logits hold a non-finite one
     void take(int rows, int32_t* out, cudaStream_t st) {
@@ -136,14 +143,28 @@ private:
             dev_ = dev;
             pick_d_ = lamina::core::dzero<int32_t>((size_t) 2 * cap_);
             pick_h_ = lamina::core::hzero<int32_t>((size_t) 2 * cap_);
+            argmax_scratch_ = lamina::core::dzero<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes(cap_));
         } else if (dev != dev_) {
             std::fprintf(stderr, "lamina: the head sampler's buffers are on GPU %d, its rows on GPU %d\n", dev_, dev);
             throw lamina::core::Fatal{1};
         }
     }
-    int cap_ = 0, dev_ = -1;
+    /// sample_tokens' scratch for rows of n ids from `first` (a span's own), made at the first sampled rows; null for a
+    /// vocabulary other than that first one's
+    void* split_lists(int n, int first) {
+        if (split_n_ == 0) {
+            split_n_ = n;
+            if (const size_t bytes = lamina::kernels::sample_tokens_scratch_bytes(cap_, n); bytes > 0)
+                split_ = lamina::core::dalloc<uint8_t>(bytes);
+        }
+        return split_ != nullptr && n == split_n_ ? split_ + lamina::kernels::sample_tokens_scratch_bytes(first, n)
+                                                  : nullptr;
+    }
+    int cap_ = 0, dev_ = -1, split_n_ = 0;
     int32_t *pick_d_ = nullptr, *pick_h_ = nullptr;   // [cap] picks, then [cap] non-finite flags
     int32_t *hist_d_ = nullptr, *hist_h_ = nullptr;   // [cap][kPenaltyWindow]: each row's history, staged by span
+    uint8_t* argmax_scratch_ = nullptr;               // argmax_rows' for [cap] rows, a span's from its first row
+    uint8_t* split_ = nullptr;                        // sample_tokens' for [cap] rows of split_n_ ids
 };
 
 }   // namespace lamina::program

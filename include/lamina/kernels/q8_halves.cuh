@@ -1,6 +1,7 @@
 // include/lamina/kernels/q8_halves.cuh - q8_0 codes as the halves a tensor-core tile reads (K/V cells kept in q8_0).
 #pragma once
 
+#include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -10,12 +11,14 @@
 
 namespace lamina::kernels {
 
-/// A warp's 32 values (each lane's `v`) as a q8_0 block, as llama.cpp rounds it: the scale d = the block's amax / 127
-/// (into d), the lane's code round(v / d) through 1 / d (0 for an all-zero block).  The division is the calling file's.
+/// A warp's 32 values (each lane's `v`) as a q8_0 block, as ggml-cuda's quantize_f32_q8_0_block computes one under
+/// llama.cpp's --use_fast_math: the scale d = the block's amax / 127 (into d), the lane's code round(v * (1 / d)) (0
+/// for an all-zero block); the division, the reciprocal and the product fast_math.cuh's, so that a file of either
+/// mode writes ggml's cells.
 __device__ __forceinline__ int8_t q8_0_code(float v, float& d) {
-    d = warp_max(fabsf(v)) / 127.f;
-    const float id = d != 0.f ? 1.f / d : 0.f;
-    return (int8_t) roundf(v * id);
+    d = fdiv_fm(warp_max(fabsf(v)), 127.f);
+    const float id = d != 0.f ? frcp_fm(d) : 0.f;
+    return (int8_t) roundf(fmul_fm(v, id));
 }
 
 /// Four int8 codes of a q8_0 block (a word) times their block's scale d2 (its FP16 scale twice), as two half2: each

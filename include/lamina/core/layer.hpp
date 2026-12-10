@@ -51,7 +51,7 @@ struct QsaState {
     int32_t kv_elastic = -1;
 
     float* idx_tail = nullptr;     ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
-    float* idx_dead = nullptr;     ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
+    float* idx_dead = nullptr;     ///< (idx_dim,): the open block's key (cell 0's), CONSTANT for the sequence
     float* idx_pooled = nullptr;   ///< (max_cells/idx_block + 2, idx_dim); elastic: in the K/V's range
 };
 
@@ -78,8 +78,8 @@ bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelG
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
-/// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)
-/// and block position.  Never elastic; the pools and the indexer zeroed, and the page table written, on `stream`.
+/// the pages before it to the first), with `indexer` the indexer's tail, open block's key and pooled keys (for all
+/// max_cells).  Never elastic; the pools and the indexer zeroed, and the page table written, on `stream`.
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv);
 uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer, KvFormat kv,

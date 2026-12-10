@@ -79,8 +79,8 @@ int g_kv_elastic_owner = -1;   // (qsa_set_kv_elastic_owner) the session the nex
 struct ElasticPool {
     VmmRange range;
     int owner = -1;   // the session it was made for: -1 the engine's own, else a lane
-    // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' spare
-    // rows: the row after the last block)
+    // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' two
+    // rows past the last block's: the score kernels' width, max_blocks)
     std::vector<uint64_t> off, per_page, extra;
     int64_t n_pages = 0, page_size = 0;
     /// Appends an array (after n_pages is set).
@@ -168,7 +168,8 @@ bool pool_grow(ElasticPool& p, int64_t cells, const std::function<VmmChunk()>& t
 }
 
 int64_t kv_pages(int64_t cells, const QsaShapes& s) { return (cells + s.page_size - 1) / s.page_size; }
-/// The indexer's pooled keys: a row per block of cells, and the spare's past the last
+/// The indexer's pooled keys: a row per block of cells and two past the last, the score kernels' width (max_blocks:
+/// they read the open block's row and take `dead` for it)
 uint64_t pooled_floats(int64_t max_cells, const QsaShapes& s) {
     return (uint64_t) (max_cells / s.idx_block + 2) * (uint64_t) s.idx_dim;
 }
@@ -180,7 +181,7 @@ void carve_kv(Bump& b, const QsaShapes& s, int64_t pages, QsaState& st) {
         a.push_back(b.take<uint8_t>((uint64_t) pages * s.n_head_kv * s.page_size * row));
     bind_kv_arrays(st, a);
 }
-/// The indexer's key tail and spare key, and with `pooled` its pooled keys
+/// The indexer's key tail and open block's key, and with `pooled` its pooled keys
 void carve_indexer(Bump& b, const QsaShapes& s, int64_t max_cells, bool pooled, QsaState& st) {
     st.idx_tail = b.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = b.take<float>((uint64_t) s.idx_dim);
@@ -206,8 +207,8 @@ void carve_prompt_state(Bump& b, const QsaShapes& s, int64_t max_cells, int64_t 
     if (indexer) carve_indexer(b, s, max_cells, true, st);
 }
 
-/// The elastic K/V of a state: its arrays, then the indexer's pooled keys (a row per idx_block cells, and the spare's
-/// past the last), each at a chunk boundary of the state's own range, the first cells mapped
+/// The elastic K/V of a state: its arrays, then the indexer's pooled keys (a row per idx_block cells, and two past the
+/// last), each at a chunk boundary of the state's own range, the first cells mapped
 bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
     if (s.page_size % s.idx_block != 0) {
         std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
@@ -356,7 +357,7 @@ void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32
             break;
         case KvFormat::K8V4:
             kv_append_q8_steps(st.k_q, nullptr, st.k_scale, nullptr, st.page_table, step, step_stride, kcur, vcur,
-                               n_tok, s, stream, 1);
+                               n_tok, s, stream);
             kv_append_q4_steps(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, step, step_stride, kcur, vcur, n_tok,
                                s, stream);
             break;

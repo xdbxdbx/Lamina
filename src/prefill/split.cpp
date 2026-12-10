@@ -301,7 +301,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         const lamina::kernels::QsaShapes& s = im->shapes;
         const core::ModelGeometry& g = *im->geo;
         const uint64_t row = (uint64_t) s.idx_dim * 4;
-        const int64_t r0 = c0 / s.idx_block, r1 = c1 / s.idx_block + 1;   // the open block's row too
+        const int64_t r0 = c0 / s.idx_block, r1 = c1 / s.idx_block;   // the blocks the run completes
         for (size_t i = 0; i < qsa2.size(); ++i) {
             const auto a2 = core::qsa_kv_arrays(qsa2[i], g), am = core::qsa_kv_arrays(main_qsa(i), g);
             for (size_t k = 0; k < a2.size(); ++k)
@@ -315,7 +315,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
     }
 
-    /// The fixed-size state of the layers here: the GDN states and the indexers' tails, spare keys and block positions.
+    /// The fixed-size state of the layers here: the GDN states and the indexers' tails and open blocks' keys.
     void state_runs(bool back_to_main, std::vector<Run>& runs) const {
         const lamina::kernels::QsaShapes& s = im->shapes;
         const core::ModelGeometry& g = *im->geo;
@@ -439,7 +439,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
             return false;
         }
         for (const auto& [pos, host] : at_end)
-            if (!core::session_ckpt_save_layers(ss2, g, pos, host, s2, at, end, at)) {
+            if (!core::session_ckpt_save_layers(ss2, g, host, s2, at, end, at)) {
                 e = "prompt split: a stage's part of a checkpoint";
                 return false;
             }
@@ -469,7 +469,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
                         break;
                     }
             }
-            if (host != nullptr && !core::session_ckpt_save_layers(ss2, g, pos, host, s2, at, end, at)) {
+            if (host != nullptr && !core::session_ckpt_save_layers(ss2, g, host, s2, at, end, at)) {
                 e = "prompt split: a stage's part of the checkpoint";
                 return false;
             }

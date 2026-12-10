@@ -11,6 +11,7 @@
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"

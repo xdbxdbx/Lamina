@@ -7,9 +7,11 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -28,31 +30,17 @@ constexpr int kMoeOutSmallN = 2048;         // k_moe_out_small's row at most (vv
 constexpr int kMoeOutSmallThreads = 1024;   // its block
 constexpr int kMoeOutTree = 256;            // its squares' tree: k_moe_out's block, for the same bits
 
+using lamina::kernels::fdiv_fm;
+using lamina::kernels::frcp_fm;
 using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
 // The shared CUDA kernels these ones replace (native_mmvq.cu, native_router.cu) are compiled with --use_fast_math
-// (CMakeLists.txt); this file is not, so on CUDA the division and the exponential they use are spelled out as the
-// instructions that flag selects (div.approx.ftz, rcp.approx.ftz, ex2.approx.ftz via __expf).
-#if defined(__CUDACC__)
-__device__ __forceinline__ float fdiv_fm(float a, float b) {
-    float r;
-    asm("div.approx.ftz.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-    return r;
-}
-__device__ __forceinline__ float frcp_fm(float a) {
-    float r;
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a));
-    return r;
-}
+// (CMakeLists.txt); this file is not, so the division and the exponential they use are spelled out as the
+// instructions that flag selects (fast_math.cuh's; ex2.approx.ftz via __expf).
 __device__ __forceinline__ float fexp_fm(float a) { return __expf(a); }
-#else
-__device__ __forceinline__ float fdiv_fm(float a, float b) { return a / b; }
-__device__ __forceinline__ float frcp_fm(float a) { return 1.0f / a; }
-__device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
-#endif
 
 /// q8_1_warp_block's division as the fast-math files have it (native_quantize_q8_1's): div.approx.ftz
 struct DivFm {
@@ -141,9 +129,9 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
     }
 }
 
-/// route_topk<256, 8> (native_router.cu, copied: the same expressions) for n_tok <= 8 tokens (one warp each) and, in
-/// the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s grouping of the picks.  block (32, 8).  HY as
-/// group_rank.
+/// native_router.cu's route_token<256, 8> (its softmax copied, the same expressions; warp_topk's picks) for n_tok <= 8
+/// tokens (one warp each) and, in the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s grouping of the
+/// picks.  block (32, 8).  HY as group_rank.
 template <bool HY>
 __global__ void __launch_bounds__(256)
 k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
@@ -175,25 +163,14 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
             if (__isnanf(values[i])) values[i] = -FLT_MAX;
         }
         float selected = 0.0f, selected_sum = 0.0f;
-        for (int rank = 0; rank < K; ++rank) {
-            float best = values[0];
-            int expert = lane;
-#pragma unroll
-            for (int i = 1; i < V; ++i) {
-                if (values[i] > best) {
-                    best = values[i];
-                    expert = lane + i * 32;
-                }
-            }
-            lamina::kernels::warp_argmax(best, expert);
+        lamina::kernels::warp_topk<V, K>(values, lane, [&](int rank, int expert, float best) {
             if ((expert & 31) == lane) {
-                values[expert / 32] = -INFINITY;
                 ids[(size_t) tk * K + rank] = expert;
                 sids[tk * K + rank] = expert;
                 selected_sum += best;
             }
             if (rank == lane) selected = best;
-        }
+        });
         selected_sum = max(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
         const float inverse_selected_sum = frcp_fm(selected_sum);
         if (lane < K) weights[(size_t) tk * K + lane] = selected * inverse_selected_sum;

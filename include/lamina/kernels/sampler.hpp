@@ -6,15 +6,11 @@
 // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-
-#if defined(__CUDACC__)
-#define LAMINA_SAMPLER_HD __host__ __device__ __forceinline__
-#else
-#define LAMINA_SAMPLER_HD inline
-#endif
 
 namespace lamina::kernels {
 
@@ -25,7 +21,7 @@ namespace lamina::kernels {
 /// and not of how many came before, so a batch samples in any order, a run repeats, and the host can read the number
 /// a position will be drawn with before its window runs (core/draft_pass.hpp).  One definition for the kernels and
 /// the host: integer arithmetic and an exact conversion, the same bits on both.
-LAMINA_SAMPLER_HD float philox_uniform(uint64_t seed, uint64_t counter) {
+LAMINA_HD_INLINE float philox_uniform(uint64_t seed, uint64_t counter) {
     uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
     uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
     for (uint32_t i = 0; i < 10; ++i) {   // round i's key is (i, 0)
@@ -69,8 +65,14 @@ struct SamplerParams {
 // recent tokens that row's pick follows, with any unused slots set to -1; only the last `p.penalty_last_n` of
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
+//
+// `scratch`: device memory of sample_tokens_scratch_bytes(n_tokens, n_vocab) the caller owns, for the sampled path's
+// split top_k (launches on one stream reuse it in order; capturable); null, or 0 bytes, runs the one-block kernel.
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream);
+                   const SamplerParams& p, int* out, void* stream, void* scratch = nullptr);
+/// The bytes of sample_tokens' scratch for `n_tokens` rows of `n_vocab` ids (a row's at n_tokens = 1 times its index
+/// apart); 0 where the split does not apply (a vocabulary past what its merge holds)
+size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab);
 
 // flags[t] = 1 where row t of `logits` (n floats a row) holds a NaN or an infinity, else 0.  Device pointers; the
 // launch zeroes the flags first.

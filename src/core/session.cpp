@@ -122,13 +122,13 @@ bool session_copy(SessionState& dst, const SessionState& src, const ModelGeometr
 
 namespace {
 
-/// The parts of a checkpoint at `pos` of the layers [lo, hi), from a state whose GDN and QSA states are indexed from
-/// `first` <= lo (a split prompt path's later stage, prefill/split.hpp, which holds its own layers alone: no state of
-/// a layer outside [lo, hi) is touched; 0: a whole session); `s` null: the layout alone, no device addresses.
-/// Storage order: every GDN layer's state, the PLE history, each QSA layer's indexer tail, spare key, open block's
-/// pooled row and block position; the PLE token window follows them on the host, at `*end`.
-std::vector<CkptPart> ckpt_parts(const SessionState* s, const ModelGeometry& g, int64_t pos, int64_t first = 0,
-                                 int64_t lo = 0, int64_t hi = INT64_MAX, int what = kCkptAll, uint64_t* end = nullptr) {
+/// The parts of a checkpoint of the layers [lo, hi), from a state whose GDN and QSA states are indexed from `first` <=
+/// lo (a split prompt path's later stage, prefill/split.hpp, which holds its own layers alone: no state of a layer
+/// outside [lo, hi) is touched; 0: a whole session); `s` null: the layout alone, no device addresses.  Storage order:
+/// every GDN layer's state, the PLE history, each QSA layer's indexer tail and open block's key; the PLE token window
+/// follows them on the host, at `*end`.
+std::vector<CkptPart> ckpt_parts(const SessionState* s, const ModelGeometry& g, int64_t first = 0, int64_t lo = 0,
+                                 int64_t hi = INT64_MAX, int what = kCkptAll, uint64_t* end = nullptr) {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g);
     const uint64_t row = (uint64_t) sh.idx_dim * sizeof(float);
     const uint64_t gdn = (uint64_t) gdn_state_floats(g) * sizeof(float);
@@ -153,10 +153,8 @@ std::vector<CkptPart> ckpt_parts(const SessionState* s, const ModelGeometry& g, 
         const bool in = state && l >= first && l >= lo && l < hi;
         const QsaState* st = in && s ? &s->qsa_states[i] : nullptr;
         if (l >= first) ++i;
-        const CkptPart q[3] = {
-            {st ? st->idx_tail : nullptr, (uint64_t) (sh.idx_block - 1) * row, 0, l},
-            {st ? st->idx_dead : nullptr, row, 0, l},
-            {st ? (uint8_t*) st->idx_pooled + (uint64_t) (pos / sh.idx_block) * row : nullptr, row, 0, l}};
+        const CkptPart q[2] = {{st ? st->idx_tail : nullptr, (uint64_t) (sh.idx_block - 1) * row, 0, l},
+                               {st ? st->idx_dead : nullptr, row, 0, l}};
         for (CkptPart p : q) {
             p.host = at;
             at += p.bytes;
@@ -172,7 +170,7 @@ constexpr uint64_t kCkptHostInts = 2;   // ple_prev[0], ple_prev[1]
 /// Where the token window starts in the host buffer: the layout's end.
 uint64_t ckpt_ints_at(const ModelGeometry& g) {
     uint64_t end = 0;
-    (void) ckpt_parts(nullptr, g, 0, 0, 0, INT64_MAX, 0, &end);   // (no part asked for: the walk alone)
+    (void) ckpt_parts(nullptr, g, 0, 0, INT64_MAX, 0, &end);   // (no part asked for: the walk alone)
     return end;
 }
 
@@ -180,22 +178,22 @@ uint64_t ckpt_ints_at(const ModelGeometry& g) {
 
 uint64_t session_ckpt_bytes(const ModelGeometry& g) { return ckpt_ints_at(g) + kCkptHostInts * sizeof(int32_t); }
 
-bool session_ckpt_save(const SessionState& s, const ModelGeometry& g, int64_t pos, void* host, void* stream) {
-    return session_ckpt_save_layers(s, g, pos, host, stream, 0, g.n_layers, 0);
+bool session_ckpt_save(const SessionState& s, const ModelGeometry& g, void* host, void* stream) {
+    return session_ckpt_save_layers(s, g, host, stream, 0, g.n_layers, 0);
 }
 
-bool session_ckpt_save_layers(const SessionState& s, const ModelGeometry& g, int64_t pos, void* host, void* stream,
-                              int64_t lo, int64_t hi, int64_t first) {
-    if (!session_ckpt_queue_layers(s, g, pos, host, stream, lo, hi, first)) return false;
+bool session_ckpt_save_layers(const SessionState& s, const ModelGeometry& g, void* host, void* stream, int64_t lo,
+                              int64_t hi, int64_t first) {
+    if (!session_ckpt_queue_layers(s, g, host, stream, lo, hi, first)) return false;
     if (lo == 0) session_ckpt_put_window(s, g, host);
     return cudaStreamSynchronize((cudaStream_t) stream) == cudaSuccess || session_copy_failed(stream);
 }
 
-bool session_ckpt_queue_layers(const SessionState& s, const ModelGeometry& g, int64_t pos, void* host, void* stream,
-                               int64_t lo, int64_t hi, int64_t first, int what) {
+bool session_ckpt_queue_layers(const SessionState& s, const ModelGeometry& g, void* host, void* stream, int64_t lo,
+                               int64_t hi, int64_t first, int what) {
     cudaStream_t cs = (cudaStream_t) stream;
     uint8_t* h = (uint8_t*) host;
-    for (const CkptPart& p : ckpt_parts(&s, g, pos, first, lo, hi, what))
+    for (const CkptPart& p : ckpt_parts(&s, g, first, lo, hi, what))
         if (cudaMemcpyAsync(h + p.host, p.dev, (size_t) p.bytes, cudaMemcpyDeviceToHost, cs) != cudaSuccess)
             return session_copy_failed(stream);
     return true;
@@ -203,13 +201,13 @@ bool session_ckpt_queue_layers(const SessionState& s, const ModelGeometry& g, in
 
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g) {
     std::vector<uint64_t> room((size_t) g.n_layers, 0);
-    for (const CkptPart& p : ckpt_parts(nullptr, g, 0)) room[(size_t) p.layer] += session_ckpt_stage_room(p.bytes);
+    for (const CkptPart& p : ckpt_parts(nullptr, g)) room[(size_t) p.layer] += session_ckpt_stage_room(p.bytes);
     return room.empty() ? 0 : *std::max_element(room.begin(), room.end());
 }
 
-std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeometry& g, int64_t pos, int64_t lo,
-                                         int64_t hi, int64_t first, int what) {
-    return ckpt_parts(&s, g, pos, first, lo, hi, what);
+std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeometry& g, int64_t lo, int64_t hi,
+                                         int64_t first, int what) {
+    return ckpt_parts(&s, g, first, lo, hi, what);
 }
 
 void session_ckpt_put_window(const SessionState& s, const ModelGeometry& g, void* host) {
@@ -221,10 +219,10 @@ void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, 
     std::memcpy((uint8_t*) host + ckpt_ints_at(g), ints, sizeof ints);
 }
 
-bool session_ckpt_load(SessionState& s, const ModelGeometry& g, int64_t pos, const void* host, void* stream) {
+bool session_ckpt_load(SessionState& s, const ModelGeometry& g, const void* host, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     const uint8_t* h = (const uint8_t*) host;
-    for (const CkptPart& p : ckpt_parts(&s, g, pos))
+    for (const CkptPart& p : ckpt_parts(&s, g))
         if (cudaMemcpyAsync(p.dev, h + p.host, (size_t) p.bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess)
             return session_copy_failed(stream);
     h += ckpt_ints_at(g);

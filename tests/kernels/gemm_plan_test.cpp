@@ -142,11 +142,13 @@ int main() {
         "V100: the memory by its peak");
     check(mv.l2 == 6.0 * 1048576, "V100: its own L2");
 
-    // an H100: neither lineage, the geometric mean of both fits scaled to it
+    // an H100: neither lineage, both fits' mean scaled to it: the rates' geometric mean, the times' arithmetic (the
+    // RTX 3090's float block cost of 0 does not zero it)
     const Device h100 = card("H100", 90, 132, 50, 1980, 2619, 5120, 1024, 128);
     const Model mh = model_of(h100), m0 = scaled(kFits[0], h100, -1), m1 = scaled(kFits[1], h100, -1);
     check(mh.lineage < 0 && near(mh.r_tc, std::sqrt(m0.r_tc * m1.r_tc)) &&
-              near(mh.floor, std::sqrt(kFits[0].floor * kFits[1].floor)) && mh.l2 == 50.0 * 1048576,
+              near(mh.floor, (kFits[0].floor + kFits[1].floor) / 2) &&
+              near(mh.ob_f32, (kFits[0].ob_f32 + kFits[1].ob_f32) / 2) && mh.ob_f32 > 0 && mh.l2 == 50.0 * 1048576,
           "H100: both fits' mean on its facts");
     const Form fh = form_of(kTc[0], mh, 0);
     check(near(fh.rate, std::sqrt(kTc[0].rate[0] * kTc[0].rate[1])), "H100: an instance's rate is both fits' mean");

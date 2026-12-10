@@ -13,15 +13,10 @@
 // Everything that varies per window (token ids, `n_keep`) is read from DEVICE memory so the kernels can be captured.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include <cstdint>
-
-#if defined(__CUDACC__)
-#define LAMINA_PLAN_HD __host__ __device__
-#else
-#define LAMINA_PLAN_HD
-#endif
 
 namespace lamina::kernels {
 
@@ -34,14 +29,14 @@ inline constexpr int kVerifyMaxT = kMmvqMaxCols;
 /// ptr2 and start2.
 struct PlanLayout {
     int64_t cap;
-    LAMINA_PLAN_HD constexpr int64_t start() const { return 4; }
-    LAMINA_PLAN_HD constexpr int64_t dst() const { return start() + cap + 1; }
-    LAMINA_PLAN_HD constexpr int64_t tok() const { return dst() + cap; }
-    LAMINA_PLAN_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
-    LAMINA_PLAN_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
-    LAMINA_PLAN_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
+    LAMINA_HD constexpr int64_t start() const { return 4; }
+    LAMINA_HD constexpr int64_t dst() const { return start() + cap + 1; }
+    LAMINA_HD constexpr int64_t tok() const { return dst() + cap; }
+    LAMINA_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
+    LAMINA_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
+    LAMINA_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
     /// The block's words (an even count)
-    LAMINA_PLAN_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
+    LAMINA_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
 };
 
 /// For token t of T: the 4-tap conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
@@ -89,9 +84,12 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 
 /// Copy *n (device memory) blobs of `blob_bytes` from mapped host memory (src[k], device aliases)
 /// into dst + k * blob_bytes with coalesced 16-byte loads - the PCIe share of a layer's missed experts, staged
-/// into VRAM before the grouped expert kernel reads them.  Launched for a capacity of `cap` blobs.
+/// into VRAM before the grouped expert kernel reads them.  At most `cap` blobs (the staging's capacity).
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
                  void* stream);
+/// fetch_listed_rows' list: the count, then the end of each part
+constexpr int kListedParts = 3;
+constexpr int kListedHeader = 1 + kListedParts;
 /// A list in mapped host memory, [n, end of part 0, of part 1, of part 2, rows...]: each listed row of `src` (mapped,
 /// n_embd floats, a multiple of 4) to the same row of `dst`, and the list to `list_dev` (device, the same layout; its
 /// words 1-3 unwritten).  At most `cap` rows; rows outside [0, cap) are not copied.  `part` >= 0 takes only that
@@ -100,8 +98,8 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// whole list.  `src` null: the list words alone (a tier that stored its rows into `dst` itself, over peer access).
 void fetch_listed_rows(const int32_t* list, const float* src, float* dst, int32_t* list_dev, int cap, int64_t n_embd,
                        void* stream, int part = -1);
-/// ptr[k] = base + k * blob_bytes for k < *n (the staged copies `fetch_blobs` made).
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream);
+/// ptr[k] = base + k * blob_bytes for k < min(*n, cap) (the staged copies `fetch_blobs` made).
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, int cap, uint8_t* base, int64_t blob_bytes, void* stream);
 /// The main GPU's share of a verify window's layer, decided on the device: the entries of `ids` (n = tokens * k,
 /// n <= 128) whose expert its VRAM tier holds (`res[e]` = slot, else < 0; `slot_ptr[slot]` = the slot's address).  One
 /// group per distinct resident expert, in the order of their first entries, its entries in routing order; written in

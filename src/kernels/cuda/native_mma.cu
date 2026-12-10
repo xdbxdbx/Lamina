@@ -14,8 +14,10 @@
 #include "lamina/kernels/warp.cuh"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "q8_1_il.cuh"
+#include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -93,11 +95,6 @@ template <int NK> struct Pre {
 // ql[64h + 32(q & 1) + l] >> 4(q >> 1), qh[32h + l] >> 2q, scale 8h + 2q + l/16; q8_1 block 8b + 4h + q, byte l.
 // A stage holds 2 blocks, the second 2 bytes off its first one's word parity (rows of 4-byte multiples). Unit u: block
 // u >> 1's h = u & 1: 8 mma (q x the 32 values' two halves), each q8_1 block's halves added in integers.
-// 4 bytes of 6-bit values v (0..63) as int8 v - 32: bit 7 set, 32 subtracted, bit 7 flipped (no borrow across bytes)
-__device__ __forceinline__ int q6(int lo4, int hi2) {
-    const int v = (lo4 & 0x0f0f0f0f) | (hi2 & 0x30303030) | (int) 0x80808080;
-    return (v - 0x20202020) ^ (int) 0x80808080;
-}
 struct Q6K {
     static constexpr int VALUES = 256, BLOCK = 210, SB = 2, UPT = 4, NK = 4;
     static constexpr int PITCH = 432;   // 420 bytes + a shift of up to 12, at 108 words (12 mod 32: no conflicts)
@@ -129,8 +126,8 @@ struct Q6K {
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const int l = (q & 1) ? lb[r][hf] : la[r][hf];
-                    a[r] =
-                        q6((q >> 1) ? l >> 4 : l, (2 * q <= 4) ? qh[r][hf] << (4 - 2 * q) : qh[r][hf] >> (2 * q - 4));
+                    const int hi = (2 * q <= 4) ? qh[r][hf] << (4 - 2 * q) : qh[r][hf] >> (2 * q - 4);
+                    a[r] = lamina_q6_quants(((q >> 1) ? l >> 4 : l) & 0x0f0f0f0f, hi & 0x30303030);   // v - 32
                 }
                 c[hf][0] = c[hf][1] = c[hf][2] = c[hf][3] = 0;
                 mma16(c[hf], a[0], a[1], x.b[q][hf]);
@@ -244,19 +241,6 @@ template <bool Q5> struct QK {
 // d (half), scales_h (u16), scales_l[4], qs[128]: sub-block ib of 32 (q8_1 block 8b + ib), values 32ib + l from
 // qs[16ib + l % 16], the low nibble below 16 and the high one above, through the IQ4 codebook; its 6-bit scale - 32.
 // A stage holds 2 blocks; unit u: block u >> 1's sub-blocks 4(u & 1) .. + 3.
-__device__ __align__(4) int8_t mma_iq4_values[16] = LAMINA_IQ4NL_VALUES;
-__device__ __forceinline__ int2 iq4_lookup(int q4, const uint32_t (&tb)[4]) {   // the low nibbles', the high ones'
-    uint32_t tmp[2];
-    const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-        const uint32_t low = __byte_perm(tb[0], tb[1], q4 >> shift);
-        const uint32_t high = __byte_perm(tb[2], tb[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, sel >> shift);
-    }
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-}
 struct IQ4XS {
     static constexpr int VALUES = 256, BLOCK = 136, SB = 2, UPT = 4, NK = 4;
     static constexpr int PITCH = 272;   // 68 words (4 mod 32)
@@ -265,7 +249,7 @@ struct IQ4XS {
                                                 float (&acc)[4]) {
         const uint8_t* p[2] = {r0 + 136 * (u >> 1), r1 + 136 * (u >> 1)};
         const int ib0 = 4 * (u & 1);
-        const uint32_t* t32 = reinterpret_cast<const uint32_t*>(mma_iq4_values);
+        const uint32_t* t32 = reinterpret_cast<const uint32_t*>(kIq4nlValues);
         const uint32_t tb[4] = {t32[0], t32[1], t32[2], t32[3]};
         int2 v[2][4];
         int ls[2][4];
@@ -443,7 +427,12 @@ __launch_bounds__(TM* F::UPT * 32) __global__ void native_mma_jobs_kernel(Jobs j
     mma_rows<F, TM, ST>(j.w[k], j.a[k], j.y[k], n_in, j.n_out[k], ncols, (int) blockIdx.x);
 }
 
-template <class F, int TM, int ST> constexpr int smem_of() { return ST * 16 * TM * F::PITCH + F::UPT * TM * 512; }
+// The dynamic shared memory of TM tiles in ST stages: within the default 48 KB, no opt-in attribute to set
+template <class F, int TM, int ST> constexpr int smem_of() {
+    constexpr int bytes = ST * 16 * TM * F::PITCH + F::UPT * TM * 512;
+    static_assert(bytes <= 48 * 1024, "within the default dynamic shared memory");
+    return bytes;
+}
 
 // The current card's SMs and the CTAs an SM holds of F's 1-tile, 2-stage kernel and its held one (per device: a split
 // runs these on two)
@@ -471,21 +460,19 @@ template <class F> Fit fit_of() {
     }
     return it->second;
 }
-// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run in fewer waves held, where its own last wave would leave SMs
-// idle: there (a 5,120-row product's 320 CTAs on a card of 70 SMs at 4 an SM) the held one is ~15% sooner, elsewhere
-// the compiler's own allocation
+// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run held in at most two thirds of its own waves: there the held one
+// is sooner (320 CTAs on a card of 70 SMs at 4 an SM, 2 waves to 1, ~15%; Q5_K's 768-800 on 82 SMs, 3 to 2, 4-14%),
+// where it saves one of 4-6 from 3% sooner to 8% later, so the compiler's own allocation
 template <class F> bool held_pays(int ctas) {
     const Fit f = fit_of<F>();
     if (f.sms <= 0 || f.own <= 0 || f.held <= f.own) return false;
     const int own = f.own * f.sms, held = f.held * f.sms;
-    const int waves = (ctas + own - 1) / own;
-    return ctas - (waves - 1) * own < f.sms && (ctas + held - 1) / held < waves;
+    return 3 * ((ctas + held - 1) / held) <= 2 * ((ctas + own - 1) / own);
 }
 
 template <class F, int TM, int ST>
 void launch(const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     constexpr int smem = smem_of<F, TM, ST>();
-    static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
     const int ctas = (n_out + 16 * TM - 1) / (16 * TM);
     if constexpr (TM == 1 && ST == 2) {
         if (held_pays<F>(ctas)) {
@@ -517,7 +504,14 @@ constexpr Rule kRules[] = {
 };
 // clang-format on
 
-template <class F>
+// Whether a rule of `type` takes tm tiles a CTA and (at one tile) st stages: the kernels compiled for the type
+constexpr bool has_rule(int type, int tm, int st) {
+    for (const Rule& e : kRules)
+        if (e.type == type && e.tm == tm && (tm == 2 || e.st == st)) return true;
+    return false;
+}
+
+template <class F, int TYPE>
 bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (n_in % (F::SB * F::VALUES) != 0) return false;
     // stages from 16-byte boundaries: Q6_K's rows of 4-byte multiples (their blocks' parity in rd<AL>), the others'
@@ -525,17 +519,29 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
     const size_t row_bytes = (size_t) n_in / F::VALUES * F::BLOCK;
     const unsigned al = std::is_same_v<F, Q6K> ? 4u : 16u;
     if ((uintptr_t) w % al != 0 || row_bytes % al != 0) return false;
-    if (r.tm == 2) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
-    else if (r.st == 3) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
-    else launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    if (r.tm == 2) {
+        if constexpr (has_rule(TYPE, 2, 2)) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
+    } else if (r.st == 3) {
+        if constexpr (has_rule(TYPE, 1, 3)) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
+    } else if constexpr (has_rule(TYPE, 1, 2)) {
+        launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    }
     return true;
+}
+
+// An error the launch left (no code for the card, a fault before it): thrown, under the entry point's name
+void check_launch(const char* fn) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) cuda_failed("%s launch: %s", fn, cudaGetErrorString(e));
 }
 
 }   // namespace
 
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream) {
-    if (ncols < 2 || ncols > kMmvqMaxCols) return false;
+    if (stream == nullptr) refuse("native_mma: an explicit non-null CUDA stream");
+    if (ncols < 2 || ncols > kMmvqMaxCols || weights == nullptr || y == nullptr || !span_ok({x_il, 0, kQ81IlAlign}))
+        return false;
     const Rule* r = nullptr;
     for (const Rule& e : kRules)
         if (e.type == ggml_type && n_out >= e.min_out) {
@@ -546,26 +552,29 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
     const Acts a{parts.bm, parts.d, native_q8_1_il_cp(ncols)};
     const auto s = static_cast<cudaStream_t>(stream);
+    bool launched = false;
     switch (ggml_type) {
-        case GgmlType::Q6_K: return run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::Q5_K: return run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::Q4_K: return run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s);
-        case GgmlType::IQ4_XS: return run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s);
-        default: return false;
+        case GgmlType::Q6_K: launched = run<Q6K, kQ6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launched = run<QK<true>, kQ5K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launched = run<QK<false>, kQ4K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::IQ4_XS: launched = run<IQ4XS, kIQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        default: break;
     }
+    if (launched) check_launch("native_mma");
+    return launched;
 }
 
 bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* stream) {
-    constexpr int TM = 1, ST = 2, smem = ST * 16 * TM * Q80::PITCH + Q80::UPT * TM * 512;
-    static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
+    constexpr int TM = 1, ST = 2, smem = smem_of<Q80, TM, ST>();
+    if (stream == nullptr) refuse("native_mma_q8_0: an explicit non-null CUDA stream");
     if (jobs == nullptr || ncols < 2 || ncols > kMmvqMaxCols || n_jobs < 1 || n_jobs > kMmaJobs || n_in <= 0 ||
         n_in % (Q80::SB * Q80::VALUES) != 0)
         return false;
     Jobs j{};
     int most = 0;
     for (int i = 0; i < n_jobs; ++i) {
-        if (jobs[i].weights == nullptr || jobs[i].x_il == nullptr || jobs[i].y == nullptr || jobs[i].n_out <= 0 ||
-            (uintptr_t) jobs[i].weights % 16 != 0)
+        if (jobs[i].weights == nullptr || !span_ok({jobs[i].x_il, 0, kQ81IlAlign}) || jobs[i].y == nullptr ||
+            jobs[i].n_out <= 0 || (uintptr_t) jobs[i].weights % 16 != 0)
             return false;
         const Q81IlParts parts = q8_1_il_parts(jobs[i].x_il, n_in, ncols);
         j.w[i] = static_cast<const uint8_t*>(jobs[i].weights);
@@ -577,7 +586,8 @@ bool native_mma_q8_0(const MmaJob* jobs, int n_jobs, int n_in, int ncols, void* 
     native_mma_jobs_kernel<Q80, TM, ST>
         <<<dim3((unsigned) ((most + 16 * TM - 1) / (16 * TM)), (unsigned) n_jobs), TM * Q80::UPT * 32, smem,
            static_cast<cudaStream_t>(stream)>>>(j, n_in, ncols);
-    return cudaPeekAtLastError() == cudaSuccess;
+    check_launch("native_mma_q8_0");
+    return true;
 }
 
 }   // namespace lamina::kernels

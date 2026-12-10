@@ -7,9 +7,10 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
-#include "lamina/kernels/order_key.cuh"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 #include "lamina/prefill/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -18,7 +19,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -67,9 +67,7 @@ __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_f
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 // A SwiGLU product for an FP16 GEMM, saturated: a token with a massive activation would turn into inf there and NaN
 // after the down projection (decode's q8_1 has room to ~8e6). A NaN stays NaN; finite values round as before.
-__device__ __forceinline__ uint16_t hf_sat(float f) {
-    return hf(isnan(f) ? f : fminf(fmaxf(f, -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
-}
+__device__ __forceinline__ uint16_t hf_sat(float f) { return hf(lamina::kernels::half_range(f)); }
 // block-wide sum for blockDim.x <= 1024, result broadcast
 __device__ __forceinline__ float block_sum(float v, float* sh) { return lamina::kernels::block_sum_wide(v, sh); }
 void check(const char* what) {
@@ -375,20 +373,8 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
 }
 
 // ---------------------------------------------------------------- MoE
-// A lane's largest value and its slot, the lower slot of equals (constant indices: the slots stay in registers).
-template <int N> __device__ __forceinline__ void lane_best(const float (&v)[N], float& best, int& at) {
-    best = v[0];
-    at = 0;
-#pragma unroll
-    for (int i = 1; i < N; ++i)
-        if (v[i] > best) {
-            best = v[i];
-            at = i;
-        }
-}
 // a template of the routing (NE experts, TOPK a token: lamina::kernels::with_routing), a warp a token.  Each pick takes
-// the largest probability, the lower expert of equals: the lanes' bests through two integer reductions (their order
-// keys order alike: the probabilities hold no NaN and no -0), then the winning lane clears its slot and rescans.
+// the largest probability, the lower expert of equals (warp_topk: the probabilities hold no NaN and no -0).
 template <int NE, int TOPK>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
@@ -415,26 +401,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         v[i] *= rcp;
         if (isnan(v[i])) v[i] = -FLT_MAX;
     }
-    float lbest;
-    int li;
-    lane_best(v, lbest, li);
     float selected = 0.0f, selected_sum = 0.0f;
-#pragma unroll
-    for (int rank = 0; rank < TOPK; ++rank) {
-        const unsigned mine = lamina::kernels::order_key(lbest);
-        const unsigned top = __reduce_max_sync(lamina::kernels::kFullMask, mine);
-        const int ex = __reduce_min_sync(lamina::kernels::kFullMask, mine == top ? lane + li * 32 : INT_MAX);
-        const float best = lamina::kernels::order_key_float(top);
-        if ((ex & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (i == li) v[i] = -INFINITY;
-            lane_best(v, lbest, li);
-            selected_sum += best;
-        }
+    lamina::kernels::warp_topk<NE / 32, TOPK>(v, lane, [&](int rank, int ex, float best) {
+        if ((ex & 31) == lane) selected_sum += best;
         if (lane == 0) ids[t * TOPK + rank] = ex;
         if (rank == lane) selected = best;
-    }
+    });
     selected_sum = fmaxf(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
     if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
 }
@@ -543,42 +515,6 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     o16[i] = BF ? bf(o) : hf(o);
 }
 
-// one block per (token, kv head, kKvGroup-value group[, side]); kKvGroup threads, its two warps' maximum the group's
-// scale
-constexpr int kKvGroup = 64;
-static_assert(kKvGroup == 64 && HD % kKvGroup == 0, "kv_append_kernel's two warps");
-__global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
-                                 const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
-                                 uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 int sides) {
-    const int64_t t = blockIdx.x;
-    const int kvh = blockIdx.y, g = sides == 3 ? blockIdx.z >> 1 : blockIdx.z;
-    const bool is_v = sides == 3 ? (blockIdx.z & 1) != 0 : sides == 2;
-    const int d = g * kKvGroup + threadIdx.x;
-    const float x = (is_v ? V : K)[t * NKV * HD + kvh * HD + d];
-    const int64_t pos = pos0 + t;
-    const int64_t page = table[pos / page_size];
-    const int64_t row = (page * NKV + kvh) * page_size + pos % page_size;
-    if (k_pool != nullptr) {
-        (is_v ? v_pool : k_pool)[row * HD + d] = hf(x);
-        return;
-    }
-    float a = fabsf(x);
-    a = warp_max(a);
-    __shared__ float wm[kKvGroup / 32];
-    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
-    __syncthreads();
-    const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
-    const float sf = __half2float(__ushort_as_half(sb));
-    int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(x / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    }
-    (is_v ? v_q : k_q)[row * HD + d] = (int8_t) q;
-    if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * (HD / kKvGroup) + g] = sb;
-}
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = hf(x[i]);
@@ -738,7 +674,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
     }
     if (pt >> 5) gdn_dots<VPK, true>(in, out, x, lane);
     else gdn_dots<VPK, false>(in, out, x, lane);
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // row tt: A (FP32), P (FP16 pairs), the scales; branch-free, the row's dots loaded first
         constexpr float LOG2E = 1.4426950408889634f;
         const float gt = x.gm[jj][tt], bt = in.beta[jj][tt], gl = x.gm[jj][GCL - 1];
@@ -766,7 +702,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
         s[2 * GCL + tt] = bt;
         if (tt == 0) s[3 * GCL] = gex2(gl * LOG2E);
     }
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // T = (I + A)^-1, column tt: x_t = -sum_{m < t} A[t][m] x_m, x_tt = 1
         float xv[GCL];
 #pragma unroll
@@ -955,15 +891,6 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const f
 
 }   // namespace
 
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
-               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, int sides) {
-    if (T <= 0 || sides < 1 || sides > 3) return;
-    kv_append_kernel<<<dim3((unsigned) T, NKV, sides == 3 ? 2 * (HD / kKvGroup) : HD / kKvGroup), kKvGroup, 0,
-                       (cudaStream_t) stream>>>(K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale,
-                                                v_scale, sides);
-    check("kv_append");
-}
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
     to_f16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (cudaStream_t) stream>>>(x, y,
@@ -1011,22 +938,20 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, int shape) {
     if (T <= 0) return;
-    // per device: whether half its L2 holds the R tiles of two blocks an SM (0: not asked yet, 1: yes, 2: no)
-    static std::atomic<int> pf_of[lamina::kernels::kMaxDevices];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::atomic<int>& pf = pf_of[dev & (lamina::kernels::kMaxDevices - 1)];
-    if (pf.load() == 0) {
+    // per device: whether half its L2 holds the R tiles of two blocks an SM (1: yes, 2: no)
+    static lamina::kernels::PerDevice<int8_t> pf_of;
+    const int8_t pf = pf_of.get("gr_upmix", [](int dev) {
         int sms = 0, l2 = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-        pf.store((int64_t) sms * 2 * UM_BM * HC * UM_BD * 4 <= (int64_t) l2 / 2 ? 1 : 2);
-    }
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess)
+            check("gr_upmix: the card's SMs and L2");
+        return (int8_t) ((int64_t) sms * 2 * UM_BM * HC * UM_BD * 4 <= (int64_t) l2 / 2 ? 1 : 2);
+    });
     on_shape(shape, "gr_upmix", [&](auto sh) {
         constexpr int SH = sh;
         const dim3 grid(Dims<SH>::N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
         const cudaStream_t s = (cudaStream_t) stream;
-        if (pf.load() == 1)
+        if (pf == 1)
             gr_upmix_kernel<SH, true>
                 <<<grid, kUpmixThreads, 0, s>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         else
@@ -1101,20 +1026,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 template <int SH>
 void gdn_scan_of(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                  void* stream) {
-    static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= lamina::kernels::kMaxDevices)
-        lamina::kernels::refuse("gdn_scan: device %d (at most %d)", dev, lamina::kernels::kMaxDevices);
-    if (!smem_set[dev].load()) {
-        const cudaError_t e =
-            cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM);
-        if (e != cudaSuccess) {
-            (void) cudaGetLastError();   // (reported here, not by the next launch's check)
-            lamina::kernels::cuda_failed("gdn_scan: the kernel's shared memory: %s", cudaGetErrorString(e));
-        }
-        smem_set[dev].store(true);
-    }
+    static lamina::kernels::SmemOnce once;
+    once(gdn_chunk_kernel<SH>, Gdn<SH>::SMEM, "gdn_scan");
     gdn_chunk_kernel<SH><<<dim3(HK, S / GCW), Gdn<SH>::THREADS, Gdn<SH>::SMEM, (cudaStream_t) stream>>>(
         state, h, gate, beta, y, (int) T);
 }
@@ -1179,7 +1092,7 @@ void gather_rows16_f32(const uint16_t* x16, const int32_t* src, float* dst, int6
 }
 __global__ void sums_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = hf(fminf(fmaxf(x[i], -lamina::kernels::kHalfMax), lamina::kernels::kHalfMax));
+    if (i < n) y[i] = hf_sat(x[i]);
 }
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     sums_to_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, y, n);
@@ -1245,6 +1158,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
           const lamina::kernels::RopeScaling& scaling, void* stream) {
     using namespace lamina::kernels;
+    if (T <= 0) return;
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) kRopeRot);
     const RopeKernelArgs k = scaling.kernel_args(kRopeRot);
     const unsigned grid = (unsigned) (T * heads);

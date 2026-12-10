@@ -11,8 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstring>
 
 namespace lamina::kernels {
 namespace {
@@ -35,7 +34,7 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
 
 constexpr int QK_K = 256;
 
-/// ggml's `nearest_int` (ggml-quants.c L621), transcribed rather than replaced.
+/// ggml-quants.c's `nearest_int`, transcribed rather than replaced.
 ///
 /// The magic number is 1.5 * 2^23: adding it forces the mantissa's integer part into the low bits, and the
 /// mask/subtract recover it.  The reason it is transcribed and not written as `rintf` is that the two differ
@@ -82,9 +81,8 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
         // `__fmul_rn`, NOT `iscale * xb[j]`.  ggml computes the product, ROUNDS IT TO F32, and then adds
         // 12582912.0f inside `nearest_int`.  Written as a plain expression, nvcc CONTRACTS the multiply into
         // the add as an FMA - which is a more accurate product but not the same one, and it flips the result
-        // wherever the true product sits just off a .5 boundary.  The first version of this kernel differed
-        // from the reference in 1 element of 524,288 for exactly this reason, and `__fmul_rn` pins the
-        // rounding step the source actually performs.
+        // wherever the true product sits just off a .5 boundary (about 1 element of 524,288); `__fmul_rn` pins
+        // the rounding step the source actually performs.
         const int v = nearest_int_dev(__fmul_rn(iscale, xb[j]));
         qs[j] = (int8_t) min(127, v);   // MIN only - the source has no lower clamp
     }

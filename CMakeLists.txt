@@ -527,8 +527,8 @@ if(LAMINA_ENABLE_CUDA)
     endif()
   endfunction()
 
-  # the coalesced Q8_0 dequant against the per-block kernel: the same bytes in BF16, FP16 and FP32
-  lamina_kernel_test(dequant_q8_0_identity tests/kernels/dequant_q8_0_identity.cu)
+  # every format's FP16 from dequant_f16's wide and narrow kernels and the experts' iq_dequant_f16: the same bytes
+  lamina_kernel_test(dequant_identity tests/kernels/dequant_identity.cu)
   lamina_kernel_test(iq_parity tests/kernels/iq_parity.cpp NO_TEST)
   lamina_kernel_test(shared_expert_parity tests/kernels/shared_expert_parity.cpp ARGS --selftest)
   lamina_kernel_test(gr_parity tests/kernels/gr_parity.cpp ARGS --selftest)
@@ -559,6 +559,18 @@ if(LAMINA_ENABLE_CUDA)
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
   lamina_kernel_test(kv_q8_parity tests/kernels/kv_q8_parity.cpp)
+  # q8_0_code, the q8_0 K/V cells' quantizer, bitwise against ggml-cuda's from a file of either mode: the test's own
+  # without --use_fast_math (the qwen35 path's), q8_0_code_fm.cu with it (Hy4-flash's, Inkling 2's and ggml-cuda's)
+  lamina_kernel_test(q8_0_code_test tests/kernels/q8_0_code_test.cu)
+  target_sources(q8_0_code_test PRIVATE tests/kernels/q8_0_code_fm.cu)
+  set_source_files_properties(tests/kernels/q8_0_code_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  set_tests_properties(q8_0_code_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # The draft layer's Q2_0 experts (moe_grouped_s2) against FP64 from ggml's reading of the GGUF blocks, stage by stage;
+  # a token alone bitwise its window's rows.  Again through SwiGLU's and the quantizer's two launches.
+  lamina_kernel_test(s2_expert_parity tests/kernels/s2_expert_parity.cpp LIBS ggml-base)
+  add_test(NAME s2_expert_parity_two_launches COMMAND s2_expert_parity)
+  set_tests_properties(s2_expert_parity s2_expert_parity_two_launches PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  set_tests_properties(s2_expert_parity_two_launches PROPERTIES ENVIRONMENT "LAMINA_S2_SWIGLU_Q8=0")
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
   lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
@@ -599,7 +611,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
-  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices).
+  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
+  # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
   # The qwen35 path's LoRA kernels against FP64, a row alone bitwise its window's (synthetic sites).
   lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
@@ -648,6 +661,11 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  # The n-gram hash's rules, each against its rival reading (CPU only)
+  add_executable(ngram_rows_test tests/ngram/ngram_rows_test.cpp)
+  target_include_directories(ngram_rows_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(ngram_rows_test PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME ngram_rows_test COMMAND ngram_rows_test)
 endif()
 
 # Speculation components that need no GPU.
@@ -842,6 +860,15 @@ if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
 endif()
 target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
 target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
+if(LAMINA_BUILD_TESTS)   # YaRN's correction dims against ggml's
+  add_executable(rope_scaling_test tests/kernels/rope_scaling_test.cpp)
+  target_include_directories(rope_scaling_test PRIVATE include)
+  target_link_libraries(rope_scaling_test PRIVATE ggml-base)
+  add_test(NAME rope_scaling_test COMMAND rope_scaling_test)
+  add_executable(launch_spans_test tests/kernels/launch_spans_test.cpp)   # the wrappers' buffer checks
+  target_include_directories(launch_spans_test PRIVATE include)
+  add_test(NAME launch_spans_test COMMAND launch_spans_test)
+endif()
 if(LAMINA_CPU_X86)
   # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
   # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
@@ -1334,7 +1361,8 @@ if(LAMINA_BUILD_TESTS)
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test)
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test rope_scaling_test
+             launch_spans_test ngram_rows_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

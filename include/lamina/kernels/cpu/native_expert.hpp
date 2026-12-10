@@ -1,10 +1,11 @@
 // include/lamina/kernels/cpu/native_expert.hpp - one routed expert in its GGUF form on the CPU.
 //
-// The IQ2_XS / IQ3_XXS model files keep their experts in i-quant formats (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-// IQ3_S gate/up; Q2_0 or IQ4_NL down) whose values cannot be re-expressed in the Q2_0 pack form.  A native expert
-// blob is the three GGUF slices back to back, [gate rows | up rows | down rows], and the arithmetic is ggml-cpu's
-// own (`ggml_get_type_traits_cpu`): the activation is quantized with the weight type's `vec_dot_type` and each row
-// is one `vec_dot`, exactly what llama.cpp's CPU backend computes for the same tensor.
+// A native expert blob is the three GGUF slices back to back, [gate rows | up rows | down rows], of any type ggml-cpu
+// has a dot for and the trellis types it lacks.  Below a layer's gu_mt_min / d_mt_min tokens of a group the rows run
+// ggml-cpu's own arithmetic (`ggml_get_type_traits_cpu`: the activation quantized with the weight type's
+// `vec_dot_type`, each row one `vec_dot`, what llama.cpp's CPU backend computes for the same tensor), from them the
+// layer's kernels (NativeFmt): NVFP4's ggml's bits, the i-quant rows ggml's integer sums with the float additions in
+// another order, the trellis rows and the pool's Q2_0 rows Lamina's own.  Hadamard-folded inputs are rotated first.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -64,7 +65,8 @@ struct NativeFmt {
     ///    reduction order of ggml's x86 dots (AVX2 code: an AVX-512 build of the pinned ggml has no other branches for
     ///    these formats), and `expf_contract`, which the pool's SwiGLU takes too here - so a GPU hit is bit-identical
     ///    to the CPU's result and the output does not depend on residency.  Slower; for regression tests, A/B runs and
-    ///    reproducible output.  Another CPU back end would need its own contract.
+    ///    reproducible output.  Another CPU back end would need its own contract: arm64 builds, whose pool runs ggml's
+    ///    ARM dots, refuse the mode (flash_experts_problem).
     bool exact = false;
     /// How this build's ggml rounds the Q5_K dot's mins (ggml_q5_K_mins_rounding() == 1: one FMA), which exact's Q5_K
     /// kernels follow (NativeExpertLayout::q5k_fma)

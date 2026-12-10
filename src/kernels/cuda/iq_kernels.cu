@@ -3,6 +3,7 @@
 // The dequantizers and the q8_1 quantizer are transcribed from llama.cpp (ggml/src/ggml-cuda/dequantize.cuh,
 // quantize.cu at the commit in third_party/ggml/VERSION.txt; MIT license, third_party/ggml/LICENSE), the dot products
 // in iq_dot.cuh.
+#include "dequant8.cuh"
 #include "fwht.cuh"
 #include "iq_dot.cuh"
 #include "lamina/artifact/ggml_type.hpp"
@@ -12,18 +13,16 @@
 #include "lamina/kernels/expf_contract.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
-#include "lamina/kernels/k_scales.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
 #include "q8_1_il.cuh"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstring>
 
 // The q8 blocks' sizes (ggml_type.hpp) are ggml-common.h's
 static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == lamina::kQ8_1Bytes &&
@@ -296,10 +295,14 @@ __device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* w
 }
 
 // native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
-// and up rows), two entries a pass at two blocks an SM (64 registers at 80 calls; four entries took 128, one block an
-// SM, 2-17% slower at 1-2 tokens), the codebook copied to shared memory (its scattered lookups 5-15% faster there).
-template <int TG, int NS>
-__global__ void __launch_bounds__(GUS_WARPS * 32, 2)
+// and up rows), two entries a pass at MINB blocks an SM, the codebook copied to shared memory (its scattered lookups
+// 5-15% faster there).  Two blocks (64 registers at 80 calls; four entries took 128, one block an SM, 2-17% slower at
+// 1-2 tokens), but IQ3_S at 80 calls on an RTX 50 at one: its two-block code keeps a 104-byte frame in the entry loop,
+// 7-8% slower there.  The other framed instances (the 3090's IQ2_XXS at 80 calls and IQ3_S at 64, the RTX 50's IQ2_S
+// at 80, 8 bytes) keep two: one block an SM is later at a token (IQ3_S 2.8%, IQ2_XXS 4-12% at 1-4 tokens), sooner at
+// 2-8 for IQ3_S (2-16%) and at 8 for IQ2_XXS (12.5%); the other instances 2-19% later at one.
+template <int TG, int NS, int MINB = 2>
+__global__ void __launch_bounds__(GUS_WARPS * 32, MINB)
 native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                       const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                       const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
@@ -496,24 +499,27 @@ native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int3
     }
 }
 constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
+/// an RTX 50 or later (its own instances above)
+bool rtx50() { return device_cc("native_expert_grouped") >= kCcRtx50; }
 /// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
-int il_pass() {
-    static std::atomic<int8_t> of_device[kMaxDevices] = {};   // (any host thread's launches ask)
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return 2;
-    int8_t p = of_device[dev].load(std::memory_order_relaxed);
-    if (p == 0) {
-        int major = 0;
-        p = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major < 12 ? 4 : 2;
-        of_device[dev].store(p, std::memory_order_relaxed);
-    }
-    return p;
-}
+int il_pass() { return rtx50() ? 2 : 4; }
+
+// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
+// where the layout asks for them (NativeExpertLayout::shape_rows)
+constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
+constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
+static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
+                  kSubNarrow.n_ff == 512,
+              "the decoded-once kernels' instances");
 
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)
 // h is rotated over 128 of its n_ff values at a time, more than a block of the kernels above holds, so a layer takes
 // three kernels: the gate and up rows of 160 calls (n_embd 2560), h's floats by column; h rotated and quantized, an
-// entry's 128 values a warp; the down rows (native_down_sub_kernel).
+// entry's 128 values a warp; the down rows (native_down_sub_kernel).  At Flash-Next's widths alone, in its trellis
+// formats' calls of 16 weights; a token's q8_1 row is n_embd / 32 blocks, a down row G lanes.
+constexpr int kHadCallValues = Fmt<GgmlType::TQP5>::qk / Fmt<GgmlType::TQP5>::ipb;
+constexpr int kHadXBlocks = (int) kSubWide.n_embd / 32, kHadGuCalls = (int) kSubWide.n_embd / kHadCallValues,
+              kHadDownCalls = (int) kSubWide.n_ff / kHadCallValues, kHadDownG = 8;
 
 // The gate and up rows of h's column `col` for the NE entries from `e` on, SwiGLU into their rows of h
 template <int TG, int NE>
@@ -523,9 +529,9 @@ __device__ __forceinline__ void gu_h_pass(const uint8_t* wg, const uint8_t* wu, 
     const uint8_t* const w[2] = {wg, wu};
     const block_q8_1* x[NE];
 #pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * 80;
+    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * kHadXBlocks;
     float v[2][NE];
-    rows_sub<TG, 16, 160, 2, NE>(w, x, t, lut, v);
+    rows_sub<TG, 16, kHadGuCalls, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_l(v[0][c], v[1][c], lim);
@@ -547,8 +553,7 @@ native_gu_h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) col * L.gu_row;
     __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
-    constexpr int n_ff = 640;   // native_expert_grouped takes no other
-    static_assert(n_ff == lamina::core::kCompiledGeometry.n_ff);
+    constexpr int n_ff = (int) kSubWide.n_ff;   // native_expert_grouped takes no other
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += 2) {
         float* h = hf + (size_t) e * n_ff + col;
@@ -604,13 +609,6 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
     for (int j = 0; j < 4; ++j) had_st<T>(y + r0 + j * 32 + lane, v[j]);
 }
 
-// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
-// where the layout asks for them (NativeExpertLayout::shape_rows)
-constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
-constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
-static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
-                  kSubNarrow.n_ff == 512,
-              "the decoded-once kernels' instances");
 // The decoded-once kernels' formats: gate/up rows of 80 calls at n_embd 2560 (64 at 2048); down rows (n_ff 640) of
 // IQ4_NL (40 calls, 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8
 // tokens), at n_ff 512 32 and 16 calls on as many lanes
@@ -707,7 +705,7 @@ native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const
             // bitwise those of the four dots in turn.
             static_assert(GUS_ROWS == 2, "four eight-lane groups: the gate and up dots of two rows");
             const int q = lane >> 3;
-            const float dv = row_dot_k_q8_k_stride<TG == GgmlType::Q5_K>(
+            const float dv = row_dot_k_q8_k_cpu_avx2<TG == GgmlType::Q5_K>(
                 (q & 1 ? wu : wg) + (size_t) (q >> 1) * L.gu_row, block_stride, x, nb, lane, L.q5k_fma);
             float sg[GUS_ROWS], su[GUS_ROWS];
             sg[0] = __shfl_sync(0xffffffffu, dv, 0);
@@ -772,9 +770,9 @@ __global__ void exact_dot_rows_kernel(int type, const uint8_t* __restrict__ rows
     const uint8_t* row = rows + (size_t) min(r, n_rows - 1) * row_bytes;   // every lane takes part in the shuffles
     const size_t bs = row_bytes / (size_t) nb;
     float v = 0.0f;
-    if (type == GgmlType::Q4_K) v = row_dot_k_q8_k_stride<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+    if (type == GgmlType::Q4_K) v = row_dot_k_q8_k_cpu_avx2<false>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
     else if (type == GgmlType::Q5_K)
-        v = row_dot_k_q8_k_stride<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
+        v = row_dot_k_q8_k_cpu_avx2<true>(row, bs, (const block_q8_K*) x, nb, lane, fma_mins);
     else if (type == GgmlType::Q8_0) v = row_dot_q8_0_q8_0(row, bs, (const block_q8_0*) x, nb, lane);
     else if (type == GgmlType::Q5_1) v = row_dot_q5_1_q8_1_cpu_avx2(row, (const block_q8_1*) x, nb, lane);
     if ((lane & 7) == 0 && r < n_rows) out[r] = v;
@@ -919,103 +917,6 @@ template <typename dst_t> __device__ void dq_iq1_m(const void* vx, int64_t ibs, 
     grid32[0] &= 0x0f0f0f0f;
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
 }
-template <typename dst_t> __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
-    const int64_t il = tid / 8, ib = tid % 8;
-    dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x[ib].qs + 4 * il;
-    const float d = (float) x[ib].d;
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
-    }
-}
-// Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q3_K* x = (const block_q3_K*) vx + ibs;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int r = tt / 4, t2 = r / 2, is0 = r % 2;
-        const int l0 = 16 * is0 + 4 * (tt % 4);
-        const int n = t2 / 4, j = t2 - 4 * n;
-        const uint8_t m = (uint8_t) (1 << (4 * n + j));
-        const int is = 8 * n + 2 * j + is0;
-        const int shift = 2 * j;
-        const int8_t us = is < 4    ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 8] >> 0) & 3) << 4))
-                          : is < 8  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4))
-                          : is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is + 0] >> 4) & 3) << 4))
-                                    : (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is - 4] >> 6) & 3) << 4));
-        const float dl = (float) x->d * (us - 32);
-        dst_t* y = yy + 128 * n + 32 * j;
-        const uint8_t* q = x->qs + 32 * n;
-        const uint8_t* hm = x->hmask;
-        for (int l = l0; l < l0 + 4; ++l)
-            y[l] = cvt<dst_t>(dl * ((int8_t) ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4)));
-    }
-}
-template <typename dst_t> __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_iq4_xs* x = (const block_iq4_xs*) vx + ibs;
-    const int il = tid / 8, ib = tid % 8;
-    dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x->qs + 16 * ib + 4 * il;
-    const float d =
-        (float) x->d * ((((x->scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((x->scales_h >> 2 * ib) & 3) << 4)) - 32);
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
-    }
-}
-template <typename dst_t> __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    // one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values
-    const block_q2_0* x = (const block_q2_0*) vx + ibs * 4;
-    const int b = tid / 8, part = tid % 8;   // block 0..3, 8 values each
-    const float d = (float) x[b].d;
-    for (int j = 0; j < 8; ++j) {
-        const int i = part * 8 + j;
-        const int code = (x[b].qs[i / 4] >> ((i % 4) * 2)) & 3;
-        yy[b * 64 + i] = cvt<dst_t>(d * (float) (code - 1));
-    }
-}
-template <typename dst_t> __device__ void dq_q4_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q4_K* x = (const block_q4_K*) vx;
-    const int64_t il = tid / 8, ir = tid % 8, is = 2 * il;
-    const int n = 4;
-    dst_t* y = yy + 64 * il + n * ir;
-    const float dall = __low2half(x[ibs].dm);
-    const float dmin = __high2half(x[ibs].dm);
-    const uint8_t* q = x[ibs].qs + 32 * il + n * ir;
-    uint8_t sc, m;
-    scale_min_k4((int) is + 0, x[ibs].scales, sc, m);
-    const float d1 = dall * sc, m1 = dmin * m;
-    scale_min_k4((int) is + 1, x[ibs].scales, sc, m);
-    const float d2 = dall * sc, m2 = dmin * m;
-    for (int l = 0; l < n; ++l) {
-        y[l + 0] = cvt<dst_t>(d1 * (q[l] & 0xF) - m1);
-        y[l + 32] = cvt<dst_t>(d2 * (q[l] >> 4) - m2);
-    }
-}
-// llama.cpp's dequantize_q5_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q5_K* x = (const block_q5_K*) vx;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int il = tt / 16, ir = tt % 16, is = 2 * il;
-        dst_t* y = yy + 64 * il + 2 * ir;
-        const float dall = __low2half(x[ibs].dm);
-        const float dmin = __high2half(x[ibs].dm);
-        const uint8_t* ql = x[ibs].qs + 32 * il + 2 * ir;
-        const uint8_t* qh = x[ibs].qh + 2 * ir;
-        uint8_t sc, m;
-        scale_min_k4(is + 0, x[ibs].scales, sc, m);
-        const float d1 = dall * sc, m1 = dmin * m;
-        scale_min_k4(is + 1, x[ibs].scales, sc, m);
-        const float d2 = dall * sc, m2 = dmin * m;
-        uint8_t hm = (uint8_t) (1 << (2 * il));
-        y[0] = cvt<dst_t>(d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1);
-        y[1] = cvt<dst_t>(d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1);
-        hm <<= 1;
-        y[32] = cvt<dst_t>(d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2);
-        y[33] = cvt<dst_t>(d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
-    }
-}
 // 32-value blocks: a "superblock" is 8 of them; thread tid writes 8 values of block tid % 8
 template <typename dst_t> __device__ void dq_q5_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q5_1* x = (const block_q5_1*) vx + ibs * (QK_K / QK5_1);
@@ -1030,45 +931,6 @@ template <typename dst_t> __device__ void dq_q5_1(const void* vx, int64_t ibs, d
         const int xh_1 = ((qh >> (iqs + 12))) & 0x10;
         y[iqs] = cvt<dst_t>((float) ((x[ib].qs[iqs] & 0xf) | xh_0) * dm.x + dm.y);
         y[iqs + 16] = cvt<dst_t>((float) ((x[ib].qs[iqs] >> 4) | xh_1) * dm.x + dm.y);
-    }
-}
-// dequantize_row_q5_0's values: (q - 16) * d
-template <typename dst_t> __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q5_0* x = (const block_q5_0*) vx + ibs * (QK_K / QK5_0);
-    const int ib = tid % 8, il = tid / 8;
-    const float d = __half2float(x[ib].d);
-    uint32_t qh;
-    memcpy(&qh, x[ib].qh, sizeof(qh));
-    dst_t* y = yy + 32 * ib;
-    for (int j = 0; j < 4; ++j) {
-        const int iqs = 4 * il + j;
-        const int xh_0 = ((qh >> (iqs + 0)) << 4) & 0x10;
-        const int xh_1 = ((qh >> (iqs + 12))) & 0x10;
-        y[iqs] = cvt<dst_t>((float) (((x[ib].qs[iqs] & 0xf) | xh_0) - 16) * d);
-        y[iqs + 16] = cvt<dst_t>((float) (((x[ib].qs[iqs] >> 4) | xh_1) - 16) * d);
-    }
-}
-template <typename dst_t> __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
-    const int ib = tid % 8, il = tid / 8;
-    const float d = __half2float(x[ib].d);
-    dst_t* y = yy + 32 * ib + 8 * il;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) x[ib].qs[8 * il + j] * d);
-}
-// llama.cpp's dequantize_q6_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q6_K* x = (const block_q6_K*) vx;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int ip = tt / 32, il = tt - 32 * ip, is = 8 * ip + il / 16;
-        dst_t* y = yy + 128 * ip + il;
-        const float d = __half2float(x[ibs].d);
-        const uint8_t* ql = x[ibs].ql + 64 * ip + il;
-        const uint8_t qh = x[ibs].qh[32 * ip + il];
-        const int8_t* sc = x[ibs].scales + is;
-        y[0] = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
-        y[32] = cvt<dst_t>(d * sc[2] * ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
-        y[64] = cvt<dst_t>(d * sc[4] * ((int8_t) ((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32));
-        y[96] = cvt<dst_t>(d * sc[6] * ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
     }
 }
 template <typename dst_t> __device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -1135,6 +997,17 @@ template <typename dst_t> __device__ void dq_nvfp4(const void* vx, int64_t ibs, 
     }
 }
 
+// The formats the dense path widens too (dequant8.cuh): thread tid the 8 values tid % 4 of the superblock's 32-value
+// group tid / 4
+template <int TY, typename dst_t> __device__ void dq_shared(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    constexpr int bytes256 = Dq8Block<TY>::bytes * (QK_K / Dq8Block<TY>::values);   // a superblock's
+    float v[8];
+    dequant8<TY>((const uint8_t*) vx + ibs * bytes256, tid / 4, tid % 4, v);
+    dst_t* y = yy + 8 * tid;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) y[k] = cvt<dst_t>(v[k]);
+}
+
 template <typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -1147,19 +1020,19 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::IQ2_XXS: dq_iq2_xxs(vx, ibs, y, tid); break;
         case GgmlType::IQ2_XS: dq_iq2_xs(vx, ibs, y, tid); break;
         case GgmlType::IQ3_XXS: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_NL: dq_iq4_nl(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_NL: dq_shared<GgmlType::IQ4_NL>(vx, ibs, y, tid); break;
         case GgmlType::IQ3_S: dq_iq3_s(vx, ibs, y, tid); break;
         case GgmlType::IQ2_S: dq_iq2_s(vx, ibs, y, tid); break;
         case GgmlType::IQ1_M: dq_iq1_m(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_XS: dq_iq4_xs(vx, ibs, y, tid); break;
-        case GgmlType::Q3_K: dq_q3_k(vx, ibs, y, tid); break;
-        case GgmlType::Q2_0: dq_q2_0(vx, ibs, y, tid); break;
-        case GgmlType::Q4_K: dq_q4_k(vx, ibs, y, tid); break;
-        case GgmlType::Q5_K: dq_q5_k(vx, ibs, y, tid); break;
-        case GgmlType::Q5_0: dq_q5_0(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_XS: dq_shared<GgmlType::IQ4_XS>(vx, ibs, y, tid); break;
+        case GgmlType::Q3_K: dq_shared<GgmlType::Q3_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q2_0: dq_shared<GgmlType::Q2_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
-        case GgmlType::Q8_0: dq_q8_0(vx, ibs, y, tid); break;
-        case GgmlType::Q6_K: dq_q6_k(vx, ibs, y, tid); break;
+        case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q6_K: dq_shared<GgmlType::Q6_K>(vx, ibs, y, tid); break;
         case GgmlType::IQ1_S: dq_iq1_s(vx, ibs, y, tid); break;
         default: break;
     }
@@ -1234,6 +1107,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
 }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    if (n_cols % 32 != 0) {   // a block's 32 values from one row, a warp's full-mask shuffles
+        refuse("quantize_q8_1_rows: rows of %lld values, not whole blocks of 32", (long long) n_cols);
+    }
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
     quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
@@ -1248,6 +1124,10 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
     X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) LAMINA_TQP_FMTS(X)
 // clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const int qk = fmt_qk(t);
+    if (qk <= 0 || n_in <= 0 || n_in % qk != 0 || n_out <= 0 || ncols < 1) {
+        refuse("iq_mmvq: type %d over %d x %d values, %d columns", t, n_out, n_in, ncols);
+    }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
@@ -1276,12 +1156,10 @@ void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    switch (ncols) {
-#define LAMINA_IL(N)                                                                                                   \
-    case N: mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out); break;
-        LAMINA_IL(2) LAMINA_IL(3) LAMINA_IL(4) LAMINA_IL(5) LAMINA_IL(6) LAMINA_IL(7) LAMINA_IL(8)
-#undef LAMINA_IL
-    }
+    with_count<2, kMmvqMaxCols>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out);
+    });
 }
 }   // namespace
 
@@ -1302,9 +1180,10 @@ void iq_mmvq_il(int t, const void* w, const void* x_q8_1, const void* x_il, floa
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) {
+    if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f16: bad arguments");
     }
+    if (n == 0) return;
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }
@@ -1336,9 +1215,10 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, int64_t n_rows, c
 }
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
-    if (n % 256 != 0 || !is_iq(t)) {
+    if (n < 0 || n % 256 != 0 || !is_iq(t)) {
         refuse("iq_dequant_f32: bad arguments");
     }
+    if (n == 0) return;
     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
     check("iq_dequant_f32");
 }
@@ -1419,8 +1299,7 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
     const size_t q81 = (size_t) (n_ff / 32) * sizeof(block_q8_1);
     const size_t q80 = (size_t) (n_ff / 32) * kQ8_0Bytes;
-    const size_t q8k = (size_t) (n_ff / 256) * kQ8KBytes;
-    const size_t quant = ((size_t) cap * std::max(q81, std::max(q80, q8k)) + 255) & ~(size_t) 255;
+    const size_t quant = ((size_t) cap * std::max(q81, q80) + 255) & ~(size_t) 255;
     return rotated ? quant + (size_t) cap * (size_t) n_ff * sizeof(float) : quant;   // the rotated layers' h
                                                                                      // in floats, after it
 }
@@ -1446,6 +1325,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,
                            void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
+    const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
+    if (!q8_1 &&
+        (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 || L.scale_off != 0)) {
+        refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
+               L.d_act, L.gu_type, L.d_type, L.act);
+    }
     if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
         refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
                (long long) L.n_ff, (long long) L.n_embd);
@@ -1489,8 +1375,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
-        const unsigned parts = (unsigned) (L.n_ff / 128);
-        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / 8)), (unsigned) cap_groups);
+        const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
+        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);
         // clang-format off
 #define LAMINA_GU_H(T) case T: native_gu_h_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hf); break;
         switch (L.gu_type) { LAMINA_TQP_FMTS(LAMINA_GU_H) default: refuse("native_expert_grouped: folded gate/up type %d", L.gu_type); }
@@ -1502,7 +1388,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                                        n_groups, (int) L.n_ff);
         check("native_expert_grouped/rotate");
         // clang-format off
-#define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, 8, 40><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, kHadDownG, kHadDownCalls><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         switch (L.d_type) { LAMINA_TQP_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
 #undef LAMINA_DOWN_H
         check("native_expert_grouped/down");
@@ -1522,7 +1408,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
         }
     } else if (const int ns = gu_sub_ns(L); ns > 0) {
-        switch (L.gu_type) {
+        if (L.gu_type == GgmlType::IQ3_S && ns == 80 && rtx50())
+            native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
+                <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        else switch (L.gu_type) {
             // clang-format off
 #define LAMINA_GU_SUB(T) case T: if (ns == 80) native_gus_sub_kernel<T, 80><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
                                  else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;

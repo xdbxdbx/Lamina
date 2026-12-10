@@ -12,8 +12,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 namespace lamina::kernels {
 namespace {
@@ -38,22 +36,22 @@ void check_sync(const char* what) {
     }
 }
 
+// Token blockIdx.x's K and V, THREADS of KV head blockIdx.y's values a block (blockIdx.z).  STEP: the position from the
+// token's step record, else pos0 + token.
+template <bool STEP>
 __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
-                                 const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                 const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
-                                 int head_dim, int page_size, int step_stride) {
-    // token blockIdx.y: its step record and its K and V rows
-    const long long pos = (long long) __ldg(step + (long long) blockIdx.y * step_stride + kStepPos);
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= kv_heads * head_dim) return;
-    kcur += (long long) blockIdx.y * kv_heads * head_dim;
-    vcur += (long long) blockIdx.y * kv_heads * head_dim;
-    const int h = i / head_dim, d = i - h * head_dim;
+                                 const int32_t* __restrict__ table, const int32_t* __restrict__ step, int step_stride,
+                                 int pos0, const float* __restrict__ K, const float* __restrict__ V, int64_t ld,
+                                 int head_dim, int page_size) {
+    const int tok = blockIdx.x, h = blockIdx.y;
+    const int d = blockIdx.z * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    const int pos = STEP ? __ldg(step + (long long) tok * step_stride + kStepPos) : pos0 + tok;
     // `[page][kv_head][page_size][head_dim]`: one head's consecutive cells are contiguous inside a page.
-    const long long page = (long long) table[pos / page_size];
-    const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-    k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
-    v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    const long long row = ((long long) table[pos / page_size] * gridDim.y + h) * page_size + pos % page_size;
+    const long long i = (long long) tok * ld + h * head_dim + d;
+    k_pool[row * head_dim + d] = f16_from_f32(K[i]);
+    v_pool[row * head_dim + d] = f16_from_f32(V[i]);
 }
 
 __global__ void kv_page_table_kernel(int32_t* __restrict__ table, int pages, int first) {
@@ -63,10 +61,27 @@ __global__ void kv_page_table_kernel(int32_t* __restrict__ table, int pages, int
 
 inline unsigned grid_for(long long n, int threads) { return (unsigned) ((n + threads - 1) / threads); }
 
+// the launch of n tokens' cells: the grid's x the tokens, its y the KV heads, its z a head's values by THREADS
+template <bool STEP>
+void append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step, int step_stride,
+            int pos0, int64_t n, const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream,
+            const char* what) {
+    if (s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size < 1) fail("kv_append: geometry is not set up");
+    if (n < 1) return;
+    kv_append_kernel<STEP><<<dim3((unsigned) n, (unsigned) s.n_head_kv, grid_for(s.head_dim, THREADS)), THREADS, 0,
+                             (cudaStream_t) stream>>>(k_pool, v_pool, page_table, step, step_stride, pos0, K, V, ld,
+                                                      (int) s.head_dim, (int) s.page_size);
+    check_launch(what);
+    if (stream == nullptr) check_sync(what);
+}
+
 }   // namespace
 
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream) {
-    if (page_table == nullptr || pages < 0 || pages > INT32_MAX || first < 0) fail("kv_page_table: no table");
+    if (page_table == nullptr) fail("kv_page_table: no table");
+    if (pages < 0 || pages > INT32_MAX || first < 0)
+        refuse("qsa: kv_page_table: %lld pages (0 to INT32_MAX), the first at %lld (not negative)", (long long) pages,
+               (long long) first);
     if (pages == 0) return;
     kv_page_table_kernel<<<grid_for(pages, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         page_table, (int) pages, (int) std::min<int64_t>(first, pages));
@@ -77,16 +92,16 @@ void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stre
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                      int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
                      void* stream) {
-    if (s.n_head_kv <= 0 || s.head_dim <= 0 || s.page_size < 1) fail("kv_append: geometry is not set up");
     if (step == nullptr) fail("kv_append: step is null");
-    if (n_tok < 1) return;
-    // The grid is the head x dim count, a CONSTANT, by the tokens: each token writes one cell.
-    const long long n = s.n_head_kv * s.head_dim;
-    kv_append_kernel<<<dim3(grid_for(n, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
-        k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        step_stride);
-    check_launch("kv_append");
-    if (stream == nullptr) check_sync("kv_append");
+    append<true>(k_pool, v_pool, page_table, step, step_stride, 0, n_tok, kcur, vcur, s.n_head_kv * s.head_dim, s,
+                 stream, "kv_append_steps");
+}
+
+void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0, int64_t T,
+                    const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream) {
+    // positions are 32-bit, as the step records'
+    if (pos0 < 0 || T > INT32_MAX - pos0) fail("kv_append_rows: cells past the positions' 32 bits");
+    append<false>(k_pool, v_pool, page_table, nullptr, 0, (int) pos0, T, K, V, ld, s, stream, "kv_append_rows");
 }
 
 void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
@@ -94,7 +109,7 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (pos < 0) fail("qsa_step_fill: pos < 0");
     // ONE PLACE COMPUTES ALL FOUR, which is the whole reason the step state is a BUFFER rather than four separate
     // parameters: `n_kv`, `n_bid` and `width` are DERIVED from `pos`, so a caller filling them in itself could fill
-    // them inconsistently.  One H2D per token updates all of them and no entry point takes a per-token scalar.
+    // them inconsistently.  One copy of the record updates all of them and no entry point takes a per-token scalar.
     const int64_t n_kv = pos + 1;
     host_step[kStepPos] = (int32_t) pos;
     host_step[kStepNKv] = (int32_t) n_kv;

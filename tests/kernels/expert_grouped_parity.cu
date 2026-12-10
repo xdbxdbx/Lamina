@@ -66,11 +66,11 @@ __device__ __forceinline__ float ref_vec_dot_iq2_xxs_q8_1(const void* __restrict
         const int signs0 = __vcmpne4(signs & 0x08040201, 0);
         const int grid0 = __vsub4(grid_pos.x ^ signs0, signs0);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 0);
-        sumi = ggml_cuda_dp4a(grid0, u0, sumi);
+        sumi = LAMINA_DP4A(grid0, u0, sumi);
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid1 = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, k0 + 1);
-        sumi = ggml_cuda_dp4a(grid1, u1, sumi);
+        sumi = LAMINA_DP4A(grid1, u1, sumi);
     }
     const int ls = aux32 >> 27 | 1;
     sumi = sumi * ls / 8;
@@ -98,11 +98,11 @@ __device__ __forceinline__ float ref_vec_dot_iq2_xs_q8_1(const void* __restrict_
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         if (l0 < 4) {
-            sumi0 = ggml_cuda_dp4a(grid_l, u0, sumi0);
-            sumi0 = ggml_cuda_dp4a(grid_h, u1, sumi0);
+            sumi0 = LAMINA_DP4A(grid_l, u0, sumi0);
+            sumi0 = LAMINA_DP4A(grid_h, u1, sumi0);
         } else {
-            sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
-            sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
+            sumi1 = LAMINA_DP4A(grid_l, u0, sumi1);
+            sumi1 = LAMINA_DP4A(grid_h, u1, sumi1);
         }
     }
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
@@ -134,11 +134,11 @@ __device__ __forceinline__ float ref_vec_dot_iq2_s_q8_1(const void* __restrict__
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
         if (l0 < 4) {
-            sumi0 = ggml_cuda_dp4a(grid_l, u0, sumi0);
-            sumi0 = ggml_cuda_dp4a(grid_h, u1, sumi0);
+            sumi0 = LAMINA_DP4A(grid_l, u0, sumi0);
+            sumi0 = LAMINA_DP4A(grid_h, u1, sumi0);
         } else {
-            sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
-            sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
+            sumi1 = LAMINA_DP4A(grid_l, u0, sumi1);
+            sumi1 = LAMINA_DP4A(grid_h, u1, sumi1);
         }
     }
     const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
@@ -164,8 +164,8 @@ __device__ __forceinline__ float ref_vec_dot_iq3_xxs_q8_1(const void* __restrict
         const int signs1 = __vcmpne4(signs & 0x80402010, 0);
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
-        sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-        sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+        sumi = LAMINA_DP4A(grid_l, u0, sumi);
+        sumi = LAMINA_DP4A(grid_h, u1, sumi);
     }
     const int ls = aux32 >> 28;
     sumi = (ls * sumi + sumi / 2) / 2;
@@ -195,8 +195,8 @@ __device__ __forceinline__ float ref_vec_dot_iq3_s_q8_1(const void* __restrict__
         const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
         const int u0 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 0);
         const int u1 = get_int_b4(bq8_1[iqs / 2].qs, l0 + 1);
-        sumi = ggml_cuda_dp4a(grid_l, u0, sumi);
-        sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
+        sumi = LAMINA_DP4A(grid_l, u0, sumi);
+        sumi = LAMINA_DP4A(grid_h, u1, sumi);
     }
     sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs / 2].ds);

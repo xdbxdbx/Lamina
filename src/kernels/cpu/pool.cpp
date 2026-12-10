@@ -609,7 +609,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = std::min(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        mtasks_ = 3 * threads();
+        mtasks_ = kPartsPerThread * threads();
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, b0 == 0 ? first : nullptr, ctx);
@@ -686,8 +686,8 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     fn_ = n;
-    // about three parts per thread over the layer's experts in each half, as the two-phase path cuts them
-    fa_ = std::max(1, (3 * threads() + n - 1) / n);
+    // kPartsPerThread over the layer's experts in each half, as the two-phase path cuts them
+    fa_ = std::max(1, (kPartsPerThread * threads() + n - 1) / n);
     fb_ = fa_;
     for (int e = 0; e < n; ++e) {   // every worker is parked (the previous phase closed): published by open_phase
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);

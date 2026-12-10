@@ -4,6 +4,7 @@
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/qsa_decode_attn.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -14,8 +15,6 @@
 
 #include <algorithm>
 #include <cfloat>
-#include <cstdio>
-#include <cstdlib>
 #include <type_traits>
 
 namespace lamina::kernels {
@@ -37,6 +36,7 @@ constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int PT = 64;          // cells per tile
 constexpr int SPLIT_MAX = 20;   // a decode query's splits at most
+static_assert(SPLIT_MAX % 4 == 0, "the merge's four groups take every fourth split's sums (float4 o[SPLIT_MAX / 4])");
 static_assert(4 * PT == HD, "the FP16 kernel's quarters' partial scores hold a head's HD odd sums at the end");
 
 // The decode's partial results, per query `stride` floats: [split][head][HD] sums of p * v (p relative to the split's
@@ -251,7 +251,7 @@ namespace pf {
 constexpr int NT = 384;
 constexpr int KS = 2, VS = 3;   // slots of the K and V rings
 enum : int {
-    END = 0,
+    END = 0,   // every other id is taken; the kernel's one __syncthreads precedes the role split
     FULL_K = 1,
     EMPTY_K = FULL_K + KS,
     FULL_V = EMPTY_K + KS,
@@ -288,12 +288,6 @@ template <int G, bool KQ4, bool VQ4> struct __align__(16) Smem {
 // Score warp w's B fragments: column j of its n-tile n is cell 16w + 4 (j >> 1) + 2n + (j & 1), so a lane's C
 // fragments hold four consecutive cells; this swizzle puts the eight cells an ldmatrix reads on distinct banks.
 __device__ __forceinline__ int ksw(int c) { return ((c >> 1) & 6) | (c & 1); }
-__device__ __forceinline__ void bar_sync(int id, int n) {
-    asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
-__device__ __forceinline__ void bar_arrive(int id, int n) {
-    asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
 // where cell c of probability row r lives in Smem::p
 __device__ __forceinline__ int p_at(int r, int c) { return (((c >> 2) ^ ((r & 1) << 2)) << 2) | (c & 3); }
 __device__ __forceinline__ void mma_u8s8(int (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
@@ -1044,7 +1038,7 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
     if constexpr (ROT) {
         __shared__ __align__(16) float fin[HD];
         *reinterpret_cast<float4*>(&fin[d4]) = r;
-        pf::bar_sync(1, 64);
+        bar_sync(1, 64);
         if (t >= 32) return;
         float v[8];
 #pragma unroll
@@ -1102,14 +1096,9 @@ bool kv_complete(const QsaAttnPools& p, Kv kv) {
 template <int G, bool SPLIT, bool KQ4, bool VQ4>
 void launch_mma(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids,
                 const int32_t* steps, const QsaShapes& s, float scale, float* attn, int64_t cap, const Partials& part) {
-    static bool set[kMaxDevices] = {};   // per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < kMaxDevices && !set[dev]) {
-        cudaFuncSetAttribute(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int) sizeof(pf::Smem<G, KQ4, VQ4>));
-        set[dev] = true;
-    }
+    static SmemOnce once;
+    once(attn_mma_kernel<G, SPLIT, KQ4, VQ4>, (int) sizeof(pf::Smem<G, KQ4, VQ4>),
+         SPLIT ? "qsa_decode_attn" : "qsa_prefill_attn");   // (the prompt path's instances take no split)
     attn_mma_kernel<G, SPLIT, KQ4, VQ4><<<grid, pf::NT, sizeof(pf::Smem<G, KQ4, VQ4>), st>>>(
         q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, attn, (int) cap, part);
 }
