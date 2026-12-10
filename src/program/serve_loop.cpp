@@ -15,6 +15,7 @@
 #include "lamina/prefill/prefill.hpp"
 #include "lamina/prefill/split.hpp"
 #include "lamina/program/engine.hpp"
+#include "lamina/program/kv_pool.hpp"
 #include "lamina/program/lane_plan.hpp"
 #include "lamina/program/sampling.hpp"
 
@@ -138,9 +139,12 @@ int ServeLoop::start() {
             land_moves();
             cudaDeviceSynchronize();
         };
-        if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
+        if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit,
+                      o.kv_pool_tokens))
             return 1;
         rv.max_context = kvg.context();
+        // the pool full: the holders that may give way do (kv_pool.hpp's rule)
+        kvg.make_room = [this](int self, int64_t need) { return give_way(self, need); };
     }
     if (!eng.make_verifier(ver, use_mtp)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
@@ -170,7 +174,12 @@ int ServeLoop::start() {
     if (use_mtp) kv_states.push_back(&mtp.kv_state());
     pcache.emplace(g, ss, kv_states, main_cs, o.cache);
     // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
-    if (kvg.on) pcache->ensure_kv = [&](int64_t cells) { return kvg.ensure(cells + 256); };
+    // (with lanes, a copy of cells this session holds already grows nothing: its conversation parked before its chunks
+    // go to a lane, or a lane's come back)
+    if (kvg.on)
+        pcache->ensure_kv = [&](int64_t cells) {
+            return (n_lanes() > 1 && cells <= kvg.cells) || kvg.ensure(cells + 256);
+        };
     // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
     // A 16 GiB park beside a 101 GiB arena on a 125 GiB PC swapped the rest of the system to a halt for hours.
     pcache->open(o.cache);
@@ -277,6 +286,7 @@ int ServeLoop::start() {
     ver.set_lane_history(hist_rows.d, d_hist, lamina::program::kPenaltyWindow);
     lanes.assign(eng.lanes.size(), LaneRun{});
     slot_lane.assign(eng.lanes.size(), -1);
+    lane_kept.assign(eng.lanes.size(), false);
     lane_tok.assign((size_t) W, 0);
     lane_out.assign((size_t) W, 0);
     {
@@ -497,6 +507,15 @@ void ServeLoop::report(const std::string& e) {
 
 int ServeLoop::request(const std::string& line) {
     Request rq(*this);
+    // (the pool: this session reads the request's prompt from its admission on, and holds its conversation after)
+    struct Between {
+        ServeLoop& s;
+        ~Between() {
+            s.ss_now = Session::Idle;
+            s.ss_used = ++s.lane_clock;
+        }
+    } between{*this};
+    ss_now = Session::Admitting;
     if (enc_loan.cache != nullptr) {   // a request while a loan is out: the slots come back first
         std::string why;
         std::fprintf(stderr, "lamina serve: a request came while the image encoder's loan was out: taken back\n");
@@ -599,15 +618,26 @@ int ServeLoop::request(const std::string& line) {
         mrope_identity = !geni;
     }
     prefill.embd_rows = geni ? row_ptr.data() : nullptr;
-    // the elastic K/V: room for this prompt (KvGrow::fit)
-    // (never below what a lane holds: a lane's cells are its conversation's, decoding or kept for its next request)
-    int64_t live = pcache->live_cells();
-    for (const LaneRun& ln : lanes)
-        live = std::max<int64_t>(live, std::max<int64_t>((int64_t) ln.held.size(), ln.active ? ln.p : 0) + W + 64);
-    if (const char* no = kvg.fit(rq.n, live)) {
-        serve_print("ERR %s\n", no);
-        return 1;
+    if (const int rc = lane_back(rq); rc != 0) return rc;
+    // the elastic K/V: room for this prompt in this session (KvGrow::fit), within the pool: idle conversations give
+    // way first, but a lane's this request may continue; a prompt the pool cannot back is refused, nothing changed
+    // but what gave way, and the engine goes on
+    {
+        // (only a lane whose conversation this session can take: another's is read again, and gives way like any)
+        for (int k = 0; k < n_lanes(); ++k) lane_kept[(size_t) k] = hands_back() && lane_match(k, rq.ids) > 0;
+        std::string why;
+        const KvGrow::Grow room = kvg.fit(rq.n, pcache->live_cells(), why);
+        std::fill(lane_kept.begin(), lane_kept.end(), false);
+        if (room == KvGrow::Grow::Fault) {
+            serve_print("ERR %s\n", why.c_str());
+            return 1;
+        }
+        if (room == KvGrow::Grow::Short) {
+            pool_full(rq.n);
+            return 0;
+        }
     }
+    ss_now = Session::Busy;
     lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
     rq.sp = req_sp;
     if (const lamina::core::OnDevice on(rv.main_gpu);   // the head's GPU, the verifier's sampling
@@ -627,7 +657,7 @@ int ServeLoop::request(const std::string& line) {
     rq.reuse = pcache->begin(rq.ids, req_imgs);
     // a lane's conversation (a slot handed back, or its next turn) where it holds more of the prompt than the cache
     // gave: its state into this session.  With the draft layer, only from lanes that draft (its cells too).
-    if (n_lanes() > 1 && req_imgs.empty() && (!use_mtp || eng.lanes[0]->mtp != nullptr)) {
+    if (hands_back()) {
         int from = -1;
         int64_t best = rq.reuse;
         for (int k = 0; k < n_lanes(); ++k)
@@ -678,11 +708,12 @@ int ServeLoop::request(const std::string& line) {
     if (const int rc = prompt_part(rq); rc != 0) return rc;
     if (const int rc = feed_prompt(rq); rc != 0) return rc;
     if (const int rc = decode(rq); rc != 0) return rc;
+    // a BGEN's lane takes it before its DONE, whose finish says where the pool could not take it
+    const int lane_rc = rq.admit && rq.go ? give_lane(rq) : 0;
+    if (lane_rc < 0) return 1;
+    const bool cont = lane_rc > 0;
     answer(rq);
-    if (rq.admit) {   // BADM: whether its lane decodes it from here
-        const bool cont = rq.go && give_lane(rq);
-        serve_print("BADM %d %d\n", rq.slot, cont ? 1 : 0);
-    }
+    if (rq.admit) serve_print("BADM %d %d\n", rq.slot, cont ? 1 : 0);   // whether its lane decodes it from here
     return 0;
 }
 
@@ -1007,10 +1038,15 @@ int ServeLoop::decode(Request& rq) {
     ver.set_logits_wanted(!rq.score.empty() || ddump.on());   // score=: a split head's first row whole
     std::vector<float> dd_logits(ddump.on() ? (size_t) W * (size_t) n_vocab : 0);
     dr.before_run = [&](int T, std::string& e) {
-        // the elastic K/V: the window's cells and the drafter's beyond them
-        if (kvg.on && dr.p + T + 64 > kvg.cells && !kvg.ensure(dr.p + T + 64)) {
-            e = "the K/V cannot grow: no VRAM is left";
-            return false;
+        // the elastic K/V: the window's cells and the drafter's beyond them; where the pool cannot back them (idle
+        // conversations gave way first), the request ends with the finish "pool"
+        if (kvg.on && dr.p + T + 64 > kvg.cells) {
+            const KvGrow::Grow room = kvg.grow(-1, dr.p + T + 64);
+            if (room != KvGrow::Grow::Grown) {
+                rq.pool_dry = room == KvGrow::Grow::Short;
+                e = rq.pool_dry ? "the K/V pool is full" : "the K/V cannot grow: moving the experts for it failed";
+                return false;
+            }
         }
         if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
             lamina::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), dr.window.data(), T, rq.hist_n,
@@ -1072,6 +1108,12 @@ int ServeLoop::decode(Request& rq) {
             if (lanes_active())   // the lanes go on between this request's windows
                 if (const int rc = lane_window(); rc != 0) return rc;
             continue;
+        }
+        if (s == DecodeRound::Step::Failed && rq.pool_dry) {
+            std::fprintf(stderr, "lamina serve: the K/V pool is full: the request ends at %lld tokens\n",
+                         (long long) dr.p);
+            rq.finish = proto::kFinishPool;
+            break;
         }
         if (s == DecodeRound::Step::Failed) {
             using Fail = DecodeRound::Fail;
@@ -1199,19 +1241,20 @@ void ServeLoop::lane_end(int lane, const char* finish) {
                  ln.offered);
     // (its log line before its BDONE: a reader of both finds the line once the BDONE is in)
     serve_print("BDONE %d %lld %s %.1f\n", ln.slot, ln.produced, finish, ms);
-    // a lane whose logits were not finite holds a state nothing continues
+    // a lane whose logits were not finite holds a state nothing continues; one the pool could not back gives its K/V
+    // back to the others
     if (std::strcmp(finish, proto::kFinishNonfinite) == 0) ln.held.clear();
+    if (std::strcmp(finish, proto::kFinishPool) == 0) {
+        ln.held.clear();
+        kvg.quiesce();
+        kvg.shrink(lane, 0);
+    }
     slot_lane[(size_t) ln.slot] = -1;
     ln.active = false;
     ln.stop = false;
     ln.slot = -1;
     ln.used = ++lane_clock;
     if (!lanes_active()) clocks.release_after(o.clocks_hold);
-}
-
-bool ServeLoop::lane_room(int64_t cells) {
-    if (cells > rv.max_context + 64) return false;
-    return !kvg.on || cells <= kvg.cells || kvg.ensure(cells);
 }
 
 int64_t ServeLoop::lane_match(int lane, const std::vector<int64_t>& ids) const {
@@ -1222,11 +1265,131 @@ int64_t ServeLoop::lane_match(int lane, const std::vector<int64_t>& ids) const {
     return (int64_t) h.size();
 }
 
+bool ServeLoop::move_state(int from, int to) {
+    const auto session = [&](int k) -> lamina::core::SessionState& { return k < 0 ? ss : eng.lanes[(size_t) k]->ss; };
+    const auto drafter = [&](int k) -> lamina::core::MtpDrafter* {
+        return k < 0 ? (use_mtp ? &mtp : nullptr) : eng.lanes[(size_t) k]->mtp.get();
+    };
+    lamina::core::MtpDrafter *dt = drafter(to), *df = drafter(from);
+    return lamina::core::session_copy_state(session(to), session(from), g, main_cs) &&
+           (dt == nullptr || df == nullptr ||
+            (lamina::core::qsa_state_copy_fixed(dt->kv_state(), df->kv_state(), g, main_cs) &&
+             cudaStreamSynchronize((cudaStream_t) main_cs) == cudaSuccess));
+}
+
+ServeLoop::StatePairs ServeLoop::state_pairs(int a, int b) {
+    const auto session = [&](int k) -> const lamina::core::SessionState& {
+        return k < 0 ? ss : eng.lanes[(size_t) k]->ss;
+    };
+    const auto drafter = [&](int k) -> lamina::core::MtpDrafter* {
+        return k < 0 ? (use_mtp ? &mtp : nullptr) : eng.lanes[(size_t) k]->mtp.get();
+    };
+    StatePairs pairs;
+    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
+        pairs.emplace_back(&session(a).qsa_states[i], &session(b).qsa_states[i]);
+    if (lamina::core::MtpDrafter* da = drafter(a), *db = drafter(b); da != nullptr && db != nullptr)
+        pairs.emplace_back(&da->kv_state(), &db->kv_state());
+    return pairs;
+}
+
+bool ServeLoop::move_in(int from, int to) { return kvg.swap(state_pairs(from, to)) && move_state(from, to); }
+
+void ServeLoop::lane_gives_way(int lane) {
+    LaneRun& ln = lanes[(size_t) lane];
+    std::fprintf(stderr, "lamina batch: the K/V pool is full: lane %d's conversation (%zu tokens) is dropped\n", lane,
+                 ln.held.size());
+    ln.held.clear();
+    ln.pictures = false;
+    kvg.shrink(lane, 0);
+}
+
+bool ServeLoop::give_way(int self, int64_t need) {
+    const uint64_t G = lamina::core::vmm_granularity();
+    const auto mapped = [&](int k) { return (int64_t) (lamina::core::qsa_kv_elastic_mapped_bytes(k) / G); };
+    const auto chunks = [](int k, int64_t cells) { return lamina::core::qsa_kv_elastic_chunks(cells, k); };
+    const int64_t live = pcache->live_cells();
+    std::vector<lamina::program::KvHolder> h;
+    // this session gives only between requests, and only its cells past its conversation (the prompt cache's)
+    h.push_back({-1, mapped(-1), chunks(-1, 0), live > 0 ? chunks(-1, live + 256) : chunks(-1, 0),
+                 ss_now != Session::Idle, true, ss_used});
+    for (int k = 0; k < n_lanes(); ++k) {
+        const LaneRun& ln = lanes[(size_t) k];
+        const int64_t held = (int64_t) ln.held.size();
+        h.push_back({k, mapped(k), chunks(k, 0), held > 0 ? chunks(k, held + W + 64) : chunks(k, 0),
+                     ln.active || lane_kept[(size_t) k], false, ln.used});
+    }
+    std::vector<lamina::program::KvGive> steps;
+    if (!lamina::program::kv_pool_give_way(h, need, self, steps)) return false;
+    for (const lamina::program::KvGive& st : steps) {
+        if (st.whole) {   // (a lane's: the session keeps its own)
+            lane_gives_way(st.id);
+            continue;
+        }
+        const int64_t held = st.id < 0 ? live : (int64_t) lanes[(size_t) st.id].held.size();   // the cells past it
+        kvg.shrink(st.id, held == 0 ? 0 : st.id < 0 ? held + 256 : held + W + 64);
+    }
+    return true;
+}
+
+void ServeLoop::pool_full(int64_t n) {
+    const double mib = (double) lamina::core::vmm_granularity() / kMiB;
+    serve_print("ERR %s: the lanes' conversations hold %.0f of the K/V pool's %.0f MiB, and a prompt of %lld tokens "
+                "needs %.0f MiB more; try again when one finishes\n",
+                std::string(proto::kKvPoolFull).c_str(), (double) kvg.held() * mib, (double) kvg.bound * mib,
+                (long long) n, (double) lamina::core::qsa_kv_elastic_need(n + 256, -1) * mib);
+    std::fprintf(stderr, "lamina serve: the K/V pool is full: a prompt of %lld tokens refused\n", (long long) n);
+}
+
+int ServeLoop::lane_back(Request& rq) {
+    // (an elastic K/V that can grow, the cache on, a lane's conversation this session can take)
+    if (!kvg.on || !pcache->enabled() || !hands_back()) return 0;
+    int from = -1;
+    int64_t best = 0;
+    for (int k = 0; k < n_lanes(); ++k)
+        if (const int64_t m = lanes[(size_t) k].active ? 0 : lane_match(k, rq.ids); m > best) {
+            best = m;
+            from = k;
+        }
+    if (from < 0) return 0;
+    // where the pool holds the conversation twice, nobody giving way, take_lane copies it after the cache's start
+    const KvGrow::Grow room = kvg.grow(-1, rq.n + 256, false);
+    if (room == KvGrow::Grow::Grown) return 0;
+    if (room == KvGrow::Grow::Fault) {
+        report("the K/V cannot grow: moving the experts for it failed");
+        return 1;
+    }
+    // else it comes back with its chunks (Strata's): this session's own conversation parked, the lane's K/V traded in,
+    // and the cache told this session holds it, which the request then continues
+    LaneRun& ln = lanes[(size_t) from];
+    kvg.quiesce();
+    pcache->park_live();
+    if (!move_in(from, -1)) {   // (the sessions' K/V no longer what they say)
+        report("a lane's conversation could not move into the session");
+        return 1;
+    }
+    kvg.shrink(from, 0);
+    pcache->adopt_live(ln.held);
+    std::fprintf(stderr, "lamina batch: lane %d's conversation continues here with its K/V: %lld cells\n", from,
+                 (long long) best);
+    ln.held.clear();
+    ln.pictures = false;
+    return 0;
+}
+
 bool ServeLoop::take_lane(int lane, Request& rq) {
     FlashEngine::Lane& L = *eng.lanes[(size_t) lane];
     const int64_t m = lane_match(lane, rq.ids);
     const int64_t draft_cells = std::min<int64_t>(m + W, ss.max_cells);
-    if (!lane_room(draft_cells + 64) || !lamina::core::session_copy(ss, L.ss, g, m, main_cs) ||
+    // (this session has its prompt's room, past the lane's cells: KvGrow::fit)
+    if (const KvGrow::Grow room = kvg.grow(-1, draft_cells + 64); room != KvGrow::Grow::Grown) {
+        if (room == KvGrow::Grow::Fault) {
+            report("the K/V cannot grow: moving the experts for it failed");
+            return false;
+        }
+        std::fprintf(stderr, "lamina batch: lane %d's conversation stays there: the K/V pool is full\n", lane);
+        return true;
+    }
+    if (!lamina::core::session_copy(ss, L.ss, g, m, main_cs) ||
         (use_mtp && L.mtp != nullptr &&
          !lamina::core::qsa_state_copy_cells(mtp.kv_state(), L.mtp->kv_state(), g, draft_cells, main_cs)) ||
         cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
@@ -1240,7 +1403,7 @@ bool ServeLoop::take_lane(int lane, Request& rq) {
     return true;
 }
 
-bool ServeLoop::give_lane(Request& rq) {
+int ServeLoop::give_lane(Request& rq) {
     const int k = rq.lane;
     FlashEngine::Lane& L = *eng.lanes[(size_t) k];
     LaneRun& ln = lanes[(size_t) k];
@@ -1249,16 +1412,49 @@ bool ServeLoop::give_lane(Request& rq) {
     ln.held.clear();
     // (--vision: the conversation's positions, which the engine's table holds for this request, the lane's from here)
     const size_t pos_bytes = mrope_host.size() * sizeof(int32_t);
-    if (!lane_room(draft_cells + 64) ||
-        (L.positions != nullptr && cudaMemcpyAsync(L.positions.get(), lamina::kernels::mrope_table(), pos_bytes,
-                                                   cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) != cudaSuccess) ||
-        !lamina::core::session_copy(L.ss, ss, g, cells, main_cs) ||
-        (use_mtp && L.mtp != nullptr &&
-         !lamina::core::qsa_state_copy_cells(L.mtp->kv_state(), mtp.kv_state(), g, draft_cells, main_cs)) ||
-        cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
-        std::fprintf(stderr, "lamina batch: slot %d: the state could not move into lane %d: the request ends\n",
+    if (L.positions != nullptr && cudaMemcpyAsync(L.positions.get(), lamina::kernels::mrope_table(), pos_bytes,
+                                                  cudaMemcpyDeviceToDevice, (cudaStream_t) main_cs) != cudaSuccess) {
+        std::fprintf(stderr, "lamina batch: slot %d: its positions could not move into lane %d: the request ends\n",
                      rq.slot, k);
-        return false;
+        return 0;
+    }
+    // the conversation is copied where the pool holds it twice with no one giving way (this session keeps it for a
+    // request that continues it); else this session's chunks go to the lane, nothing copied, and its conversation is
+    // parked first (a lane can then take a prompt of the whole context)
+    const KvGrow::Grow room = kvg.on ? kvg.grow(k, draft_cells + 64, false) : KvGrow::Grow::Grown;
+    if (room == KvGrow::Grow::Fault) {
+        report("the K/V cannot grow: moving the experts for it failed");
+        return -1;
+    }
+    if (room == KvGrow::Grow::Grown) {
+        if (!lamina::core::session_copy(L.ss, ss, g, cells, main_cs) ||
+            (use_mtp && L.mtp != nullptr &&
+             !lamina::core::qsa_state_copy_cells(L.mtp->kv_state(), mtp.kv_state(), g, draft_cells, main_cs)) ||
+            cudaStreamSynchronize((cudaStream_t) main_cs) != cudaSuccess) {
+            std::fprintf(stderr, "lamina batch: slot %d: the state could not move into lane %d: the request ends\n",
+                         rq.slot, k);
+            return 0;
+        }
+    } else {
+        kvg.quiesce();
+        pcache->park_live();
+        if (!move_in(-1, k)) {   // (the sessions' K/V no longer what they say)
+            report("a conversation's K/V could not move into its lane");
+            return -1;
+        }
+        kvg.shrink(-1, 0);                 // (it holds the lane's last conversation now)
+        kvg.shrink(k, draft_cells + 64);   // (the session's whole mapping came along: the lane keeps what it needs)
+        std::fprintf(stderr, "lamina batch: slot %d: its K/V moved into lane %d (%lld cells; the pool holds it once)\n",
+                     rq.slot, k, (long long) cells);
+        if (const KvGrow::Grow more = kvg.grow(k, draft_cells + 64); more != KvGrow::Grow::Grown) {
+            if (more == KvGrow::Grow::Fault) {
+                report("the K/V cannot grow: moving the experts for it failed");
+                return -1;
+            }
+            std::fprintf(stderr, "lamina batch: slot %d: the K/V pool is full: the request ends\n", rq.slot);
+            rq.finish = proto::kFinishPool;
+            return 0;
+        }
     }
     ln = LaneRun{};
     ln.active = true;
@@ -1287,7 +1483,7 @@ bool ServeLoop::give_lane(Request& rq) {
     ver.set_lane_sampling(k, ln.sp, ln.hist_n);
     if (L.mtp != nullptr) L.mtp->set_sampling(ln.sp);
     std::fprintf(stderr, "lamina batch: slot %d decodes in lane %d from position %lld\n", rq.slot, k, (long long) ln.p);
-    return true;
+    return 1;
 }
 
 int ServeLoop::lane_window() {
@@ -1318,20 +1514,26 @@ int ServeLoop::lane_window() {
         T = (int) std::min<int64_t>(T, rv.max_context - ln.p);
         wants.push_back({k, std::max(1, T)});
     }
+    // every lane's room for the cells its window may write (its drafter's beyond them), within the pool (idle
+    // conversations give way first): a lane the pool cannot back ends alone, its K/V back to the others
+    for (auto it = wants.begin(); kvg.on && it != wants.end();) {
+        const LaneRun& ln = lanes[(size_t) it->lane];
+        const KvGrow::Grow room = kvg.grow(it->lane, ln.p + it->rows + 64);
+        if (room == KvGrow::Grow::Fault) {
+            report("the K/V cannot grow: moving the experts for it failed");
+            return 1;
+        }
+        if (room == KvGrow::Grow::Grown) {
+            ++it;
+            continue;
+        }
+        std::fprintf(stderr, "lamina batch: slot %d: the K/V pool is full: the request ends at %lld tokens\n", ln.slot,
+                     (long long) ln.p);
+        lane_end(it->lane, proto::kFinishPool);
+        it = wants.erase(it);
+    }
     if (wants.empty()) return 0;
     const std::vector<lamina::program::LaneShare> plan = lamina::program::plan_lanes(wants, W, lane_turn++);
-    // the K/V's room for every lane's window (the elastic K/V): where it cannot grow, the lanes past it end
-    int64_t need = 0;
-    for (const auto& s : plan) need = std::max<int64_t>(need, lanes[(size_t) s.lane].p + s.rows + 64);
-    if (!lane_room(need)) {
-        for (const auto& s : plan)
-            if (lanes[(size_t) s.lane].p + s.rows + 64 > (kvg.on ? kvg.cells : rv.max_context)) {
-                std::fprintf(stderr, "lamina batch: slot %d: the K/V cannot grow: the request ends\n",
-                             lanes[(size_t) s.lane].slot);
-                lane_end(s.lane, proto::kFinishLength);
-            }
-        return 0;
-    }
     std::vector<lamina::core::LaneRows> groups;
     std::vector<int64_t> pos0;
     int T = 0;

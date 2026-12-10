@@ -231,6 +231,10 @@ struct Options {
     /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
     int batch = 0;
     bool batch_mtp = false;
+    /// --kv-pool-tokens N: with lanes, the elastic K/V's pool (the K/V every session holds together) below its
+    /// default, the room one stream reaches, at one session's cells for N tokens beside the other lanes' least; at
+    /// least one whole --max-context (KvGrow::init).  0: the default.
+    int64_t kv_pool_tokens = 0;
     /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
     /// it - the projections on the dp4a kernels (native_mmvq_il_tensor_cores), each query's attention a launch of its
     /// own (Verifier::set_exact_rows) - for the test that compares a lane's greedy text with its text alone, the

@@ -72,11 +72,16 @@ enum BadmField : size_t { kBadmSlot = 1, kBadmAdmitted };
 static_assert(size_t(kBtSlot) == kBdoneSlot && size_t(kBadmSlot) == kBdoneSlot, "a slot's lines name it first");
 
 /// The finish words, DONE's and BDONE's: the end-of-text token, a stop the client asked for, max_new or the context, a
-/// forward whose logits were not finite
+/// forward whose logits were not finite, the elastic K/V's pool too full to back the next window (Flash-Next: lamina
+/// answers it as "length", truncated)
 inline constexpr const char* kFinishStop = "stop";
 inline constexpr const char* kFinishCancel = "cancel";
 inline constexpr const char* kFinishLength = "length";
 inline constexpr const char* kFinishNonfinite = "nonfinite";
+inline constexpr const char* kFinishPool = "pool";
+/// An ERR's first word when the elastic K/V's pool cannot back a new request's prompt (Flash-Next): nothing changed,
+/// the engine goes on; lamina answers 503 with Retry-After and this code
+inline constexpr std::string_view kKvPoolFull = "kv_pool_full";
 
 /// `line` is a `verb` line with fields: the verb, a space, the rest
 constexpr bool has_fields(std::string_view line, std::string_view verb) {

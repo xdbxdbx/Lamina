@@ -336,6 +336,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             } else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
             else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
             else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next(a.c_str()));
+            else if (a == "--kv-pool-tokens") o.kv_pool_tokens = std::atoll(next("--kv-pool-tokens"));
             else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
             else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
             else if (a == "--ple-io") o.ple_io = next("--ple-io");
@@ -457,6 +458,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     }
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "k8v4" && o.kv != "q4_0") {
         std::fprintf(stderr, "lamina: --kv must be fp16, int8, k8v4 or q4_0\n");
+        return 2;
+    }
+    if (o.kv_pool_tokens < 0) {
+        std::fprintf(stderr, "lamina: --kv-pool-tokens must be 0 (the default) or more\n");
         return 2;
     }
     if (o.expert_math != "fast" && o.expert_math != "exact") {

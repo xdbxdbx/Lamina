@@ -230,6 +230,9 @@ const std::vector<OptionHelp>& engine_options() {
          "the first GPU and overflow experts to RAM"},
         {"--batch-mtp", "", S,
          "Qwen3.6, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next: use MTP drafts for every parallel session"},
+        {"--kv-pool-tokens", "N", S,
+         "Qwen4-35B-A3B and Qwen3.8-Flash-Next with parallel sessions: the K/V they hold together, at most one session's "
+         "for N tokens beside the others' least (default 0: what one stream can reach; at least --max-context)"},
 
         {"", "", 0, "Hy4-flash"},
         {"--prefill-min", "N", S,

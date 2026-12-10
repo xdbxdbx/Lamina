@@ -1028,6 +1028,22 @@ void SequenceCache::drop(int s) {
 
 void SequenceCache::touch(int s) { lives_[(size_t) s].stamp = parked_.tick(); }
 
+void SequenceCache::park_live() {
+    if (!enabled()) return;
+    vacate();
+    live().imgs.clear();
+}
+
+void SequenceCache::adopt_live(const std::vector<int64_t>& tokens) {
+    if (!enabled()) return;
+    Seq& c = live();
+    release(c, -1);
+    drop_file_of(c);
+    c.tokens = tokens;
+    c.imgs.clear();
+    c.tag = 0;
+}
+
 void SequenceCache::use(int s) {
     cur_ = s;
     session_select(s);
