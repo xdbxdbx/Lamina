@@ -231,11 +231,12 @@ the engine's own session, with the prompt cache, while the lanes decode between 
 its state moves into a free lane. A lane keeps its conversation after its request, and the request that continues it
 takes it back from there. Each session's K/V grows with its own conversation, all of them inside one pool: by default
 what one stream can reach (`--kv-pool-tokens` sets less), so any lane can reach the whole context and the lanes never
-take more of the expert cache than one stream would. A prompt moves into its lane with its K/V's memory, not a copy,
-where the pool cannot hold it twice. When the pool is full, idle conversations give way first (their cells past what
-they hold, then the one used longest ago, parked in RAM where the cache takes it); a new request the pool still cannot
-back is refused (503, `kv_pool_full`) and nothing else changes; a lane it cannot back ends alone, as `"length"`
-(`"truncated": true`), its K/V back to the others. When the engine stops, the server starts it again.
+take more of the expert cache than one stream would. Where the pool cannot hold a conversation twice, it moves between
+the engine's session and a lane with its K/V's memory, not a copy: a prompt into its lane, a lane's conversation back
+for its next turn. When the pool is full, idle sessions give way first: their cells past what they hold, then the
+lanes' conversations, the one used longest ago first, dropped; a new request the pool still cannot back is refused
+(503, `kv_pool_full`) and nothing else changes; a lane it cannot back ends alone, as `"length"` (`"truncated":
+true`), its K/V back to the others. When the engine stops, the server starts it again.
 
 ## Exactness
 

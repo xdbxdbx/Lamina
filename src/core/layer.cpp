@@ -316,16 +316,18 @@ uint64_t qsa_kv_elastic_mapped_bytes(int owner) {
         if (owned_by(*p, owner)) n += (uint64_t) p->range.mapped_count() * vmm_granularity();
     return n;
 }
-bool qsa_kv_elastic_swap(int a, int b) {
+bool qsa_kv_elastic_swap(const std::vector<std::pair<const QsaState*, const QsaState*>>& pairs) {
     std::vector<ElasticPool*> pa, pb;
-    for (const auto& p : g_pools) {
-        if (p->owner == a) pa.push_back(p.get());
-        else if (p->owner == b) pb.push_back(p.get());
+    for (const auto& [x, y] : pairs) {
+        if (x == nullptr || y == nullptr || x->kv_elastic < 0 || y->kv_elastic < 0 || x->kv != y->kv) return false;
+        pa.push_back(g_pools[(size_t) x->kv_elastic].get());
+        pb.push_back(g_pools[(size_t) y->kv_elastic].get());
     }
-    const size_t n = std::min(pa.size(), pb.size());
+    const size_t n = pairs.size();
     for (size_t i = 0; i < n; ++i)
-        if (pa[i]->off != pb[i]->off || pa[i]->per_page != pb[i]->per_page || pa[i]->extra != pb[i]->extra ||
-            pa[i]->n_pages != pb[i]->n_pages || pa[i]->range.chunks() != pb[i]->range.chunks())
+        if (pa[i] == pb[i] || pa[i]->off != pb[i]->off || pa[i]->per_page != pb[i]->per_page ||
+            pa[i]->extra != pb[i]->extra || pa[i]->n_pages != pb[i]->n_pages ||
+            pa[i]->range.chunks() != pb[i]->range.chunks())
             return false;
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
     bool ok = true;

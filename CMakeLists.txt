@@ -387,7 +387,7 @@ if(LAMINA_ENABLE_CUDA)
   add_executable(prompt_cache_poison_test tests/core/prompt_cache_poison_test.cpp)
   target_link_libraries(prompt_cache_poison_test PRIVATE lamina_engine)
   # the prompt cache's park on the engine's word: a session's own conversation, and one the engine moved into it (the
-  # K/V pool's give-way), each taken back whole (CPU only)
+  # lanes' K/V pool), each taken back whole (CPU only)
   add_executable(prompt_cache_park_test tests/core/prompt_cache_park_test.cpp)
   target_link_libraries(prompt_cache_park_test PRIVATE lamina_engine)
   # the prompt cache's files written ahead: of the conversations a park would evict, their eviction then writing

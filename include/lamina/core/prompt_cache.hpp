@@ -129,12 +129,12 @@ public:
     /// Session `s` was used now (a request that decoded in it ended): of sessions that hold as much, a new
     /// conversation takes the one used longest ago.
     void touch(int s);
-    /// Between requests: the selected session's conversation gives way, parked whole where the park takes it (its
+    /// Between requests: the selected session's conversation leaves it, parked whole where the park takes it (its
     /// cells, its checkpoints and one at its end), and the session holds none (the engine's elastic K/V then gives its
-    /// cells to another).
+    /// cells to another session).
     void park_live();
     /// Between requests, the selected session holding none: it holds `tokens` now (no pictures, tag 0), a conversation
-    /// the engine moved into its state from elsewhere, to be parked (park_live) or continued.
+    /// the engine moved into its state from another session, to be continued (or parked: park_live).
     void adopt_live(const std::vector<int64_t>& tokens);
     /// A buffer for the checkpoint a prompt run fills as it goes (prefill::Prefill::set_checkpoint), where the cache
     /// has a pinned one to give (else null: checkpoint() copies at the end).  checkpoint() takes it; one it does not

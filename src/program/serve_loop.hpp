@@ -170,18 +170,26 @@ private:
     /// KvGrow's make_room: `need` chunks given by the holders other than `self` that may give (kv_pool.hpp's rule);
     /// false, nothing given: they cannot cover it
     bool give_way(int self, int64_t need);
-    /// An idle lane's conversation gives way: parked through this session where it is free (between requests, or a
-    /// request's admission before its prompt cache's start), else dropped; the lane left at its least.  false: its
-    /// chunks could not be traded (said)
-    bool lane_gives_way(int lane);
-    /// A lane's conversation whose chunks the session `from` traded into session `to` (qsa_kv_elastic_swap): the
-    /// state that is not cells copied after them (session_copy_state, the drafters' indexer).  false: a copy failed
+    /// An idle lane's conversation gives way: dropped (Strata's rule), the lane left at its least
+    void lane_gives_way(int lane);
+    /// The elastic states of sessions `a` and `b` (-1: this session), one by one: each QSA layer with the other's same
+    /// layer, and the drafters' states where both draft
+    using StatePairs = std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>;
+    StatePairs state_pairs(int a, int b);
+    /// A conversation from session `from` into session `to` (-1: this session) with its K/V's chunks, nothing copied
+    /// but the state that is not cells (session_copy_state, the drafters' indexer); `to`'s chunks go to `from`.
+    /// false: a trade or a copy failed (the sessions' K/V no longer what they say)
+    bool move_in(int from, int to);
+    /// move_in's copy of the state that is not cells.  false: a copy failed
     bool move_state(int from, int to);
+    /// Before a request's room: an idle lane's conversation it continues comes back into this session with its K/V
+    /// where the pool cannot hold it twice (Strata's), the cache told this session holds it.  0, or the run's exit code
+    /// (said)
+    int lane_back(Request& rq);
     /// `ERR kv_pool_full: ...` for a prompt of `n` tokens the pool cannot back
     void pool_full(int64_t n);
-    /// What this session is doing, for the pool: a request's reading or decoding (it gives nothing, nor parks a
-    /// lane's conversation), a request's admission (it parks one, its own conversation first), between requests (it
-    /// gives way too)
+    /// What this session is doing, for the pool: a request's admission or its reading and decoding (it gives nothing),
+    /// between requests (its cells past its conversation give way too)
     enum class Session { Busy, Admitting, Idle };
     Session ss_now = Session::Idle;
     unsigned long long ss_used = 0;   // when its last request ended (the pool's LRU, beside the lanes')

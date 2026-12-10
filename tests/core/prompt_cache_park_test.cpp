@@ -1,7 +1,8 @@
 // tests/core/prompt_cache_park_test.cpp - a session's conversation parked on the engine's word and one it moved in
-// (SequenceCache::park_live and adopt_live, prompt_cache.hpp; the K/V pool's give-way of Flash-Next's lanes), on an
-// engine stand-in of one session: the session's own conversation parked and the session empty, a conversation adopted
-// and parked beside it, each taken back whole by a request that continues it; with the cache off, nothing (CPU only).
+// (SequenceCache::park_live and adopt_live, prompt_cache.hpp: Flash-Next's lanes moving conversations with their K/V),
+// on an engine stand-in of one session: the session's own conversation parked and the session empty, a conversation
+// adopted and parked beside it, each taken back whole by a request that continues it; with the cache off, nothing (CPU
+// only).
 #include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>

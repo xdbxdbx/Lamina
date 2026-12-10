@@ -84,14 +84,15 @@ bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t ma
         top = lo = bound_slot;
         cells = lamina::core::qsa_kv_elastic_cells(-1);
         // the pool: what every K/V pool holds now and the room; --kv-pool-tokens lowers it, never below one context
-        bound = held() + room_chunks;
+        bound = kv_pool_default(held(), room_chunks);
         if (pool_tokens > 0) {
             if (const std::string no = kv_pool_tokens_refusal(pool_tokens, max_context); !no.empty()) {
                 std::fprintf(stderr, "lamina serve: %s\n", no.c_str());
                 return false;
             }
             const int64_t others = lamina::core::qsa_kv_elastic_chunks(0) - lamina::core::qsa_kv_elastic_chunks(0, -1);
-            bound = kv_pool_bound(bound, lamina::core::qsa_kv_elastic_chunks(pool_tokens + 64, -1) + others);
+            bound =
+                kv_pool_bound(bound, kv_pool_cap(lamina::core::qsa_kv_elastic_chunks(pool_tokens + 64, -1), others));
         }
         if (lamina::core::qsa_kv_elastic_chunks(0) > lamina::core::qsa_kv_elastic_chunks(0, -1) || pool_tokens > 0)
             std::fprintf(
@@ -287,8 +288,8 @@ void KvGrow::shrink(int owner, int64_t want) {
     cells = lamina::core::qsa_kv_elastic_cells(-1);
 }
 
-bool KvGrow::swap(int a, int b) {
-    const bool ok = lamina::core::qsa_kv_elastic_swap(a, b);
+bool KvGrow::swap(const std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>& pairs) {
+    const bool ok = lamina::core::qsa_kv_elastic_swap(pairs);
     cells = lamina::core::qsa_kv_elastic_cells(-1);
     return ok;
 }

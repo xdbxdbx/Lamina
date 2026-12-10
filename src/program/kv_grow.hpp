@@ -7,6 +7,7 @@
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
+#include "lamina/core/layer.hpp"
 #include "lamina/core/vmm.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
@@ -88,9 +89,9 @@ public:
     /// `owner`'s chunks past `cells` cells (a page of each array at least) back to the pool; nothing may be running
     /// on the device
     void shrink(int owner, int64_t cells);
-    /// Owners `a` and `b` trade their chunks, nothing copied (qsa_kv_elastic_swap); nothing may be running on the
+    /// Each pair of states trades its chunks, nothing copied (qsa_kv_elastic_swap); nothing may be running on the
     /// device.  false: they could not (said by the caller)
-    bool swap(int a, int b);
+    bool swap(const std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>& pairs);
     /// A request that needs far fewer cells than the engine's session holds gives the rest back: the slots refill
     /// with the profile's hottest experts the GPU does not hold.  False: a CUDA failure left the tier half-changed.
     bool trim(int64_t cells);

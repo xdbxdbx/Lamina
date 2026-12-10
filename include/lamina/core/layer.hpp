@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::core {
@@ -134,11 +135,12 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools of `owner` hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes(int owner = kKvEveryOwner);
 uint64_t qsa_kv_elastic_full_bytes();
-/// Owners `a` and `b` trade their states' physical chunks, state for state in the order they were made (the first
-/// min(count) of each; states of one size and format): each then holds what the other's cells held, at the same
-/// addresses, nothing copied.  Synchronous; nothing may be running on the device.  false: their states differ (nothing
-/// traded), or a chunk could not be mapped again.
-bool qsa_kv_elastic_swap(int a, int b);
+/// Each pair of elastic states trades its physical chunks (the states of one size and format, named one by one: a
+/// session's QSA layer with the other session's same layer, a drafter's state with the other drafter's): each then
+/// holds what the other's cells held, at the same addresses, nothing copied.  Synchronous; nothing may be running on
+/// the device.  false: a state is not elastic or its pair differs (nothing traded), or a chunk could not be mapped
+/// again.
+bool qsa_kv_elastic_swap(const std::vector<std::pair<const QsaState*, const QsaState*>>& pairs);
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).
 void qsa_kv_elastic_release();
