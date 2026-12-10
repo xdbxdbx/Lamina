@@ -16,7 +16,8 @@ bit.  With a pool of one context (--ctx), it requires:
 1. an idle lane's conversation gives way: a lane's conversation of a quarter of the context kept after its request, a
    request of 7/8 of it is read (the engine's log: "is dropped") and its tokens are the same request's alone;
 2. a lane's next turn past half the pool is not refused: a lane's conversation of 0.6 of the context, then its next
-   turn comes back with its K/V (the log: "continues here with its K/V"); both turns' tokens are theirs alone; with
+   turn is admitted and comes back with its K/V (the log: "continues here with its K/V") where the lanes draft or the
+   engine has no draft layer, else is read again through the prompt cache; both turns' tokens are theirs alone; with
    --mtp (--batch-mtp) the next turn's drafts accepted, of those offered, are at least 3/4 of the same request's alone
    (flash_lanes_gate.py's bar: a drafter's K/V moved wrong lowers it, which the tokens alone cannot show);
 3. a full pool refuses a new request: a lane decodes a prompt of 0.6 of the context, a second prompt that long is
@@ -137,7 +138,14 @@ out2 = [int(x.split()[1]) for x in seen if x.startswith("T ")]
 if seen[-1] == "BADM 0 1":
     rest = until(eng, lambda x: x.startswith("BDONE 0"))
     out2 += [int(x.split()[2]) for x in rest if x.startswith("BT 0 ")]
-check("2: it came back with its K/V", "continues here with its K/V" in log_text(a.log))
+# it comes back with its K/V where the lanes draft or the engine has no draft layer, else it is read again through the
+# prompt cache (the draft layer's K/V holds nothing of a lane's own cells), as HOW_IT_WORKS.md says
+text = log_text(a.log)
+if a.mtp or "draft layer loaded" not in text:
+    check("2: it came back with its K/V", "continues here with its K/V" in text)
+else:
+    check("2: it is read again (the lanes do not draft, the engine does)",
+          "continues here with its K/V" not in text and re.search(r"%d prompt tokens \(" % len(turn2), text) is not None)
 same.append(("2: the lane's next turn", turn2, 32, out2))
 lane_rates = re.findall(r"slot 0 \(lane \d+\): .*drafts accepted (\d+) of (\d+)", log_text(a.log))
 
