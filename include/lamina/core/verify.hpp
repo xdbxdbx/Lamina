@@ -266,8 +266,10 @@ public:
     // groups (--spec-split).  A row layout's window and commit graphs are captured at their first use and kept (the
     // most recently used kLaneGraphs).  The single-session windows above are untouched by any of it.
 
-    /// The lanes' sessions, carved as the verifier's own (same geometry, same cells); after capture_all.
-    bool init_lanes(const std::vector<SessionState*>& lanes, std::string& err);
+    /// The lanes' sessions, carved as the verifier's own (same geometry, same cells), and with the vision path each
+    /// lane's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after capture_all.
+    bool init_lanes(const std::vector<SessionState*>& lanes, const std::vector<const int32_t*>& positions,
+                    std::string& err);
     int lanes() const { return (int) lane_ss_.size(); }
     /// Lane `lane`'s sampling (as set_sampling's; no logit_bias), and its penalty history's length (0: none): its rows
     /// of a window are `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride, written by the
@@ -311,6 +313,8 @@ private:
     LaneGraphs* lane_graphs(const LaneRows* groups, int G, std::string& err);
     bool capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err);
     std::vector<SessionState*> lane_ss_;
+    std::vector<const int32_t*> lane_mrope_;   // each lane's positions table, or null
+    struct LaneTable;                          // a lane's table set while its rope kernels are recorded
     std::map<std::vector<int>, LaneGraphs> lane_graphs_;
     uint64_t lane_clock_ = 0;
     DeviceBuffer lane_buf_;   // per (lane, QSA layer) the indexer tail snapshot; per lane the commit's words

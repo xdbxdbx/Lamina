@@ -274,7 +274,7 @@ const std::vector<OptionHelp>& engine_options() {
         {"--vision", "", C, "--serve takes pictures too, the image encoder's rows beside a request's tokens"},
         {"--window-exact", "", 0,
          "Flash-Next, tests: each verify window row computed as in a window of one (no tensor-core products, each "
-         "query's attention alone): a lane's greedy text then is its text alone, with the experts' places fixed"},
+         "query's attention alone), so a row's arithmetic does not depend on the rows beside it (the lanes' parity test)"},
         {"--batch", "N", 0,
          "N sessions (2-8) decoding together in one verify window (--slots; lamina's parallel); on Qwen4-35B-A3B and "
          "Qwen3.8-Flash-Next each holds its own conversation and K/V"},

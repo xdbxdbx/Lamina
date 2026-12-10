@@ -157,6 +157,9 @@ public:
         std::optional<SessionFree> free;
         std::unique_ptr<lamina::core::MtpDrafter> mtp;
         lamina::core::DeviceBuffer rows;   // max_window x hc x n_embd floats (the drafter's window_R)
+        /// --vision: its cells' rotary positions (mrope.hpp's table, `mrope_host`'s size): its conversation's, which
+        /// the engine's own table holds only while that conversation's request is read
+        lamina::core::DeviceBuffer positions;
     };
     std::vector<std::unique_ptr<Lane>> lanes;   // (after the drafter: theirs borrow its weights, and go first)
     std::optional<lamina::kernels::cpu::CorePlacement> placement;

@@ -233,8 +233,8 @@ struct Options {
     bool batch_mtp = false;
     /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
     /// it - the projections on the dp4a kernels (native_mmvq_il_tensor_cores), each query's attention a launch of its
-    /// own (Verifier::set_exact_rows) - so a lane's greedy text is its solo text once the experts' places are fixed
-    /// too (docs/HOW_IT_WORKS.md, Exactness)
+    /// own (Verifier::set_exact_rows) - for the test that compares a lane's greedy text with its text alone, the
+    /// experts' places fixed too (docs/HOW_IT_WORKS.md, Exactness)
     bool window_exact = false;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state
     /// each conversation keeps in host memory (0 = every request starts from an empty sequence; a request continues

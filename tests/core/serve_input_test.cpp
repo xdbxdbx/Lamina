@@ -1,8 +1,10 @@
 // tests/core/serve_input_test.cpp - the serve loop's input (program/serve_io.hpp, ServeInput): a STOP read while a
 // request's line waits in the queue is that request's at its start; one read before the line, between requests, is
-// stale; a line taken out of turn changes neither. CPU only.
+// stale; a line taken out of turn changes neither; a polling loop sees the input's end only once nothing is queued.
+// CPU only.
 #include "lamina/program/serve_io.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -93,6 +95,15 @@ int main() {
         in.poll(l);
         in.start_request();
         check(l == "GEN 5" && !in.stop.load(), "poll()'s line as next()'s");
+        // a loop that polls (the lanes decoding) ends only at the input's real end: a line queued is no end
+        check(!in.ended() && !in.poll(l), "nothing queued, the input open: not ended");
+        s.feed("BSTOP 1");
+        check(in.ready() && !in.ended(), "a line queued: ready, not ended");
+        in.poll(l);
+        s.end();
+        for (int i = 0; i < 1000 && !in.ended(); ++i)
+            in.wait_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
+        check(l == "BSTOP 1" && in.ended() && !in.poll(l), "the input's end with nothing queued: ended");
     }
     std::printf("serve_input_test: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
