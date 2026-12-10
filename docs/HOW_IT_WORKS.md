@@ -223,7 +223,14 @@ the model's chat template (from its GGUF, or the config's `chat_template_file`, 
 the GGUF too), and runs the engine on a thread of its own process: the engine takes prompts as token ids and writes
 tokens as each pass accepts them, through in-process channels that carry the line protocol `lamina-engine --serve`
 speaks on stdin and stdout. The server turns the tokens back into text, reasoning and tool calls, streamed.
-Flash-Next runs one request at a time, the others wait; when the engine stops, the server starts it again.
+Flash-Next runs one request at a time, the others wait, unless the config's `parallel` (2 to 8) gives it lanes:
+sessions beside its own, each holding a conversation, whose requests decode together, a verify window holding each
+lane's token and, with `--batch-mtp`, its drafts from a draft layer of its own (the weights shared). What is per token
+runs once for all of them; each lane's recurrent state, K/V and attention are its own. A request's prompt is read in
+the engine's own session, with the prompt cache, while the lanes decode between its chunks; after its first token
+its state moves into a free lane. A lane keeps its conversation after its request, and the request that continues it
+takes it back from there. Every lane's K/V grows with the others', so the context holds N + 1 copies of it. When the
+engine stops, the server starts it again.
 
 ## Exactness
 

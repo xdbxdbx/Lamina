@@ -88,7 +88,7 @@ concise command reference, and return here for defaults and trade-offs.
 | --- | --- | --- | --- |
 | `--gpu CARD[,key=value...]` | `gpu` | with `-m`: best suitable GPU, then `auto` | Select GPUs and their roles; repeat in role order. See [GPUs](#gpus). |
 | `--p2p auto\|off\|RULES` | `p2p` | `auto` | Control GPU peer access. `auto` tests each pair, `off` copies through host memory, and `CARD+CARD=MODE` rules override pairs. `lamina check` shows the result ([SETUP.md](SETUP.md#the-gpus-peer-access)). |
-| `--parallel N` | `parallel` | 1 | Qwen3.6 and Qwen3.8-27B: decode up to N requests together (maximum 8). Each request needs its own K/V slot. |
+| `--parallel N` | `parallel` | 1 | Decode up to N requests together (maximum 8). Each request needs its own K/V slot; on Qwen4-35B-A3B and Qwen3.8-Flash-Next each lane's K/V holds the whole context, so it holds N + 1 copies of it. |
 | `--expert-profile-save FILE` | `expert_profile_save` | with `-m`: `<model>-learned.bin` beside the program | Save learned expert usage so later starts place experts better. On the development PC this improved repeated code workloads by 9-14%, with little change elsewhere. |
 | `--expert-profile-save-every MIN` | `expert_profile_save_every` | 1 with `-m`; else Flash-Next 10, the others 1 | Minutes between those saves (0: at exit only). |
 | `--engine-silence-s S` | `engine_silence_s` | 300 | A request ends when the engine says nothing for S seconds, and the engine starts again (0: no limit). |
@@ -377,7 +377,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2 | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6 and Qwen3.8-27B use layer counts in GPU order, such as `26,38`. Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
-| `--batch-mtp` | Qwen3.6, Qwen3.8-27B | off | With batch slots (`--parallel`) and `--drafts-per-step`: each session's step verifies its drafts too. |
+| `--batch-mtp` | Qwen3.6, Qwen3.8-27B, Flash-Next | off | With batch slots (`--parallel`): each session's step verifies its drafts too (Qwen3.6 and Qwen3.8-27B with `--drafts-per-step`; Flash-Next with its draft layer, a drafter's K/V and buffers for each lane). |
 
 ### Hy4-flash
 
@@ -448,7 +448,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--native MODEL.gguf` | every model (`--model` too, but on Flash-Next) | The model's GGUF, its first shard (lamina: `-m`). Its architecture picks the engine's path. |
 | `--serve` | every model | Stay resident and take requests on stdin, as lamina sends them. |
 | `--vision` | every model | `--serve` takes pictures too: the image encoder's rows beside a request's tokens. |
-| `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B | N sessions decoding together on one GPU (lamina: `--parallel`). |
+| `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B, Flash-Next | N sessions decoding together on one GPU (lamina: `--parallel`). |
 | `--tail-role-token ID` | Flash-Next, Qwen3.6, Qwen3.8-27B | A turn of this role right before the last one stays out of its checkpoint (lamina sets it with `--effort-position end`; -1: off). |
 | `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2 | lamina's `expert_profile_save` and `expert_profile_save_every`. |
 | `--tokens LIST`, `--tokens-file PATH` | every model | Generate mode's prompt as token ids, comma-separated or from a file. |
