@@ -280,7 +280,7 @@ public:
     bool commit_lanes(const int* keep, std::string& err);
     /// The first non-finite row of group `g` of the last lane window, or -1 (nonfinite()'s rule)
     int lane_nonfinite(int g);
-    static constexpr int kLaneGraphs = 48;
+    static constexpr int kLaneGraphs = 24;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
     int64_t predict_late = 0;
