@@ -73,6 +73,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 /// state must have those pages mapped.  false: the states differ, or a copy could not be queued.
 bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
                           void* stream);
+/// Copies what of `src` is not its cells into `dst` (states of one format and size): the indexer's tail and spare key;
+/// queued on `stream`.  The cells and the pooled keys of an elastic state move with its chunks instead
+/// (qsa_kv_elastic_swap).  false: the states differ, or a copy could not be queued.
+bool qsa_state_copy_fixed(const QsaState& dst, const QsaState& src, const ModelGeometry& g, void* stream);
 /// Zeroes the cells [lo, hi) of the state's K/V pools (not the indexer's pooled keys; cells an elastic state has
 /// mapped), as a fresh sequence's.
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
@@ -112,21 +116,29 @@ bool qsa_kv_elastic();
 /// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`).
 int64_t qsa_kv_elastic_init();
 /// The session the elastic states made from here on belong to (-1: the engine's own; a lane's index): set before a
-/// lane's session and drafter state are made.  Today a tag (every elastic state grows together); per-session growth
-/// reads it.
+/// lane's session and drafter state are made.  The calls below act on one owner's states, or on every state
+/// (kKvEveryOwner, their default: one session's engine has no other).
 void qsa_set_kv_elastic_owner(int session);
-/// Cells every elastic state can hold now (INT64_MAX when none is elastic).
-int64_t qsa_kv_elastic_cells();
-/// Chunks still to map for every elastic state to hold `cells` cells.
-int64_t qsa_kv_elastic_need(int64_t cells);
+inline constexpr int kKvEveryOwner = -1000;
+/// Cells every elastic state of `owner` can hold now (INT64_MAX when none is elastic).
+int64_t qsa_kv_elastic_cells(int owner = kKvEveryOwner);
+/// Chunks still to map for every elastic state of `owner` to hold `cells` cells.
+int64_t qsa_kv_elastic_need(int64_t cells, int owner = kKvEveryOwner);
+/// Chunks the elastic states of `owner` hold at `cells` cells, mapped or not (0 cells: their least, a page each).
+int64_t qsa_kv_elastic_chunks(int64_t cells, int owner = kKvEveryOwner);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
-/// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
-/// Physical bytes the elastic pools hold, and what all of them would at the full context.
-uint64_t qsa_kv_elastic_mapped_bytes();
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner = kKvEveryOwner);
+/// Unmaps the chunks past `cells` cells (a page each at least), each handed to `give`.  Returns how many.
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int owner = kKvEveryOwner);
+/// Physical bytes the elastic pools of `owner` hold, and what all of them would at the full context.
+uint64_t qsa_kv_elastic_mapped_bytes(int owner = kKvEveryOwner);
 uint64_t qsa_kv_elastic_full_bytes();
+/// Owners `a` and `b` trade their states' physical chunks, state for state in the order they were made (the first
+/// min(count) of each; states of one size and format): each then holds what the other's cells held, at the same
+/// addresses, nothing copied.  Synchronous; nothing may be running on the device.  false: their states differ (nothing
+/// traded), or a chunk could not be mapped again.
+bool qsa_kv_elastic_swap(int a, int b);
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).
 void qsa_kv_elastic_release();
