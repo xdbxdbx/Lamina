@@ -377,7 +377,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2 | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6 and Qwen3.8-27B use layer counts in GPU order, such as `26,38`. Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
-| `--window-exact` | Flash-Next | off | Tests: compute every verify window row as in a window of one (no tensor-core products, each query's attention alone), so a lane's greedy text equals its text alone once the experts' places are fixed too ([HOW_IT_WORKS.md](HOW_IT_WORKS.md#exactness)). Slower. |
+| `--window-exact` | Flash-Next | off | Tests: compute every verify window row as in a window of one (no tensor-core products, each query's attention alone), so that a row's arithmetic does not depend on the rows beside it; the lanes' parity test sets it with the experts' places fixed ([HOW_IT_WORKS.md](HOW_IT_WORKS.md#exactness)). Slower. |
 | `--batch-mtp` | Qwen3.6, Qwen3.8-27B, Flash-Next | off | With batch slots (`--parallel`): each session's step verifies its drafts too (Qwen3.6 and Qwen3.8-27B with `--drafts-per-step`; Flash-Next with its draft layer, a drafter's K/V and buffers for each lane). |
 
 ### Hy4-flash
