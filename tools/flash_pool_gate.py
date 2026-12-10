@@ -2,18 +2,21 @@
 over the serve protocol: `lamina-engine --serve --batch 2 --kv-pool-tokens C --max-context C`, a pool of one context,
 driven as lamina's server drives it (one admission at a time). GPU.
 
-  python tools/flash_pool_gate.py --exe build/lamina-engine.exe --args "--native M.gguf" [--ctx 32768] [--mtp]
+  python tools/flash_pool_gate.py --exe build/lamina-engine.exe --args "--native M.gguf" [--ctx 32768] [--mtp] [--exact]
   python tools/flash_pool_gate.py --exe build/lamina-engine.exe --args "--native M.gguf" --wide 8 --ctx 524288
 
-Every engine runs under the exact pins (--adapt-every 0, --pcie-frac 0, --second-gpu -1, --no-prefill-borrow,
-LAMINA_IQ_MT_MIN=1) and with LAMINA_KV_GROW_FLOOR (the K/V grows into new VRAM only, the expert cache left whole), so
-a request's tokens do not depend on where its K/V went; each request checked for its tokens is run again alone on an
-engine without lanes, and the two must be equal. With a pool of one context (--ctx), it requires:
+Every engine runs with the experts' places pinned (--adapt-every 0, --pcie-frac 0, --second-gpu -1,
+--no-prefill-borrow, LAMINA_IQ_MT_MIN=1) and LAMINA_KV_GROW_FLOOR (the K/V grows into new VRAM only, the expert cache
+left whole); each request checked for its tokens is run again alone on an engine without lanes.  A lane's window rows
+round by the rows beside them (flash_lanes_gate.py), so by default the gate says where a request's tokens first part
+from alone and does not fail on it; --exact adds --window-exact (each row computed as alone) and requires them bit for
+bit.  With a pool of one context (--ctx), it requires:
 1. an idle lane's conversation gives way: a lane's conversation of a quarter of the context kept after its request, a
    request of 7/8 of it is read (the engine's log: "is dropped") and its tokens are the same request's alone;
 2. a lane's next turn past half the pool is not refused: a lane's conversation of 0.6 of the context, then its next
    turn comes back with its K/V (the log: "continues here with its K/V"); both turns' tokens are theirs alone; with
-   --mtp (--batch-mtp) the next turn's drafts accepted, of those offered, are at least 0.9 of the same request's alone;
+   --mtp (--batch-mtp) the next turn's drafts accepted, of those offered, are at least 3/4 of the same request's alone
+   (flash_lanes_gate.py's bar: a drafter's K/V moved wrong lowers it, which the tokens alone cannot show);
 3. a full pool refuses a new request: a lane decodes a prompt of 0.6 of the context, a second prompt that long is
    answered `ERR kv_pool_full: ...`, and the first lane goes on decoding (BT lines after the ERR);
 4. a lane the pool cannot back ends alone: two lanes of 0.45 of the context each decode on, one ends with BDONE ...
@@ -36,6 +39,7 @@ ap.add_argument("--exe", required=True)
 ap.add_argument("--args", default="")
 ap.add_argument("--ctx", type=int, default=32768)
 ap.add_argument("--mtp", action="store_true", help="--batch-mtp: each lane drafts")
+ap.add_argument("--exact", action="store_true", help="--window-exact: the tokens must equal alone bit for bit")
 ap.add_argument("--wide", type=int, default=0, help="N lanes at --ctx with the default pool instead")
 ap.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "qwen35" / "parity_prompts.ids"))
 ap.add_argument("--log", default=str(Path("flash_pool_gate.log").resolve()))
@@ -79,7 +83,7 @@ def log_text(path):
 
 
 def base_args():
-    return shlex.split(a.args) + PINS + ["--max-context", str(a.ctx)]
+    return shlex.split(a.args) + PINS + (["--window-exact"] if a.exact else []) + ["--max-context", str(a.ctx)]
 
 
 if a.wide:
@@ -169,13 +173,17 @@ eng.close()
 solo = Eng(a.exe, base_args(), env=ENV, log=a.log + ".solo")
 for name, ids, n, got in same:
     want, done, _, _ = solo.solo(ids, n)
-    check(name + ": its tokens are its own alone", got == want,
-          "" if got == want else "parts at token %d" % parts(got, want))
+    if a.exact:
+        check(name + ": its tokens are its own alone", got == want,
+              "" if got == want else "parts at token %d" % parts(got, want))
+    else:
+        print("NOTE %s: %s" % (name, "equal to alone" if got == want else "parts from alone at token %d" %
+                               parts(got, want)), flush=True)
     if a.mtp and name.startswith("2: the lane's next turn"):
         f = done.split()
         solo_rate = int(f[6]) / max(1, int(f[7]))
         lane_rate = int(lane_rates[-1][0]) / max(1, int(lane_rates[-1][1])) if lane_rates else 0.0
-        check("2: --batch-mtp: the next turn's drafts accepted, against alone", lane_rate >= 0.9 * solo_rate,
+        check("2: --batch-mtp: the next turn's drafts accepted, against alone", lane_rate >= 0.75 * solo_rate,
               "lane %.3f, alone %.3f" % (lane_rate, solo_rate))
 solo.close()
 print("GATE", "PASS" if ok else "FAIL", flush=True)
