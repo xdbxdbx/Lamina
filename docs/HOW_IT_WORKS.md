@@ -242,6 +242,16 @@ greedy request can part at a near-tie. Runs repeat bitwise with `--adapt-every 0
 (each update settled before the next, a little slower); `--expert-math exact` (K-quant files) also makes the output
 independent of where each expert is computed.
 
+A verify window's row rounds by the window it is in: its projections take the int8 tensor cores from two rows on,
+its attention splits a query's cells among fewer blocks the more queries the window holds, and the CPU pool's kernels
+for an expert several rows share are not the ones for a row alone. So a Flash-Next lane's greedy text, which shares
+its windows with other lanes, can part from the same request alone at a near tie, as two solo runs with different
+drafts can. With the test settings it does not, token for token: `--window-exact` (every row computed as in a window
+of one: no tensor-core products, each query's attention a launch of its own), `LAMINA_IQ_MT_MIN=1` (the CPU pool's
+kernels the same for one row as for several), `--adapt-every 0`, `--pcie-frac 0`, no GPU tier, `--no-prefill-borrow`
+and `--no-kv-grow` (no expert changes place while the runs go on) and `--prompt-cache 0` (every prompt read the same
+way). `tools/flash_lanes_gate.py --exact` runs that comparison.
+
 ## Qwen3.6-35B-A3B and Qwen3.8-27B
 
 Qwen3.6-35B-A3B and Qwen3.8-27B, a dense model of the same family, run on a path of their own (`src/qwen35`), chosen

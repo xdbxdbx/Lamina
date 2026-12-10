@@ -2,7 +2,7 @@
 protocol: `lamina-engine --serve --batch N` driven as lamina's server drives it (one admission at a time). GPU.
 
   python tools/flash_lanes_gate.py --exe build/lamina-engine.exe --args "--native M.gguf --max-context 32768"
-                                   [--lanes 2,8] [--mtp] [--n 128] [--long 6000] [--keys "temperature=0.7 seed=3"]
+                                   [--lanes 2,8] [--mtp] [--exact] [--n 128] [--long 6000] [--keys "..."]
 
 For each lane count N (a fresh engine each):
 1. every prompt alone (GEN) on the engine -> solo tokens;
@@ -12,8 +12,19 @@ For each lane count N (a fresh engine each):
 4. the protocol's edges: BGEN max_new 1 ends at its admission (BADM 0); a BGEN into a busy slot is refused with
    "ERR BGEN"; BSTOP ends a lane with BDONE cancel; the stopped conversation admitted again with its tokens continues
    from the lane that holds it and equals the same request alone.
-Greedy parity is exact where no near-tie parts a lane's rows from the solo window's (the verify window's projections
-round by its row count: verify.hpp); a difference names the slot and the token where it parts.
+By default a lane's text can part from its text alone at a near tie, as two solo runs whose windows differ do: the
+gate says where each lane first parts and does not fail on it.  --exact pins every source of that rounding and
+requires the tokens bit for bit, lane against alone, with and without --batch-mtp (each lane count twice):
+  --window-exact        every window row computed as alone: dp4a projections, each query's attention a launch
+  LAMINA_IQ_MT_MIN=1    the CPU pool's i-quant kernels for an expert one row has as for one several share
+  --adapt-every 0       no expert moves between the GPU and the CPU while the runs go on
+  --pcie-frac 0         no window's misses read over PCIe by the GPU (a share chosen per window)
+  --second-gpu -1       no GPU tier (its share of a window's experts is chosen per window)
+  --no-prefill-borrow   no prompt borrows the expert cache's slots (their experts on the CPU meanwhile, and the
+                        refill after it moves experts)
+  --no-kv-grow          the K/V never takes the expert cache's slots (nor gives them back)
+  --prompt-cache 0      every prompt read the same way, from an empty sequence
+(--max-context then sizes every lane's whole K/V up front: keep it small.)
 """
 from pathlib import Path
 import argparse, shlex, sys
@@ -26,6 +37,7 @@ ap.add_argument("--exe", required=True)
 ap.add_argument("--args", default="")
 ap.add_argument("--lanes", default="2,8")
 ap.add_argument("--mtp", action="store_true", help="--batch-mtp: each lane drafts")
+ap.add_argument("--exact", action="store_true", help="the pins above; lanes must equal alone bit for bit")
 ap.add_argument("--n", type=int, default=128)
 ap.add_argument("--long", type=int, default=6000)
 ap.add_argument("--keys", default="")
@@ -34,6 +46,9 @@ ap.add_argument("--log", default=None)
 a = ap.parse_args()
 prompts = load_prompts(a.prompts)
 ok = True
+EXACT_ARGS = ["--window-exact", "--adapt-every", "0", "--pcie-frac", "0", "--second-gpu", "-1", "--no-prefill-borrow",
+              "--no-kv-grow", "--prompt-cache", "0"]
+EXACT_ENV = {"LAMINA_IQ_MT_MIN": "1"}
 
 
 def check(name, cond, extra=""):
@@ -44,6 +59,15 @@ def check(name, cond, extra=""):
 
 def parts(x, y):
     return next((k for k in range(min(len(x), len(y))) if x[k] != y[k]), min(len(x), len(y)))
+
+
+def parity(name, x, y):
+    """A lane's tokens against alone: required with --exact, else where they first part said"""
+    if a.exact:
+        check(name, x == y, "" if x == y else "parts at token %d" % parts(x, y))
+    else:
+        print(("SAME " if x == y else "PARTS ") + name + ("" if x == y else " at token %d of %d" % (parts(x, y), len(y))),
+              flush=True)
 
 
 def until(eng, pred):
@@ -57,17 +81,19 @@ def until(eng, pred):
             return out
 
 
-for N in [int(x) for x in a.lanes.split(",") if x]:
-    args = shlex.split(a.args) + ["--batch", str(N)] + (["--batch-mtp"] if a.mtp else [])
-    eng = Eng(a.exe, args, log=(a.log + ".%d" % N) if a.log else None)
+runs = [(int(x), m) for x in a.lanes.split(",") if x for m in ([False, True] if a.exact else [a.mtp])]
+for N, mtp in runs:
+    args = shlex.split(a.args) + (EXACT_ARGS if a.exact else []) + ["--batch", str(N)] + (["--batch-mtp"] if mtp else [])
+    print("== %d lanes%s%s" % (N, ", --batch-mtp" if mtp else "", ", exact" if a.exact else ""), flush=True)
+    eng = Eng(a.exe, args, env=EXACT_ENV if a.exact else None,
+              log=("%s.%d%s" % (a.log, N, "m" if mtp else "")) if a.log else None)
     check("lanes %d: INFO batch_slots" % N, eng.info.get("batch_slots") == str(N), str(eng.info.get("batch_slots")))
     S = min(N, len(prompts))
     solo = [eng.solo(prompts[i % len(prompts)], a.n, a.keys)[0] for i in range(S)]
     # 2. N lanes together
     r = eng.batch([{"ids": prompts[i % len(prompts)], "n": a.n, "slot": i, "keys": a.keys} for i in range(S)])
     for i in range(S):
-        x, y = r["tokens"][i], solo[i]
-        check("lanes %d: slot %d equals alone" % (N, i), x == y, "" if x == y else "parts at token %d" % parts(x, y))
+        parity("lanes %d: slot %d against alone" % (N, i), r["tokens"][i], solo[i])
     print("lanes %d: window phase %d tokens in %.2fs = %.1f tok/s aggregate" % (N, r["tail_tokens"], r["tail_s"],
                                                                                r["tail_tok_s"]), flush=True)
     # 3. a long prompt admitted while the others decode
@@ -81,9 +107,12 @@ for N in [int(x) for x in a.lanes.split(",") if x]:
         solo2 = [eng.solo(prompts[i], a.n * 2, a.keys)[0] for i in range(S - 1)]
         rr = eng.batch([{"ids": prompts[i], "n": a.n * 2, "slot": i, "keys": a.keys} for i in range(S - 1)] +
                        [{"ids": longids, "n": 48, "slot": S - 1, "keys": a.keys}])
-        same = [rr["tokens"][i] == solo2[i] for i in range(S - 1)] + [rr["tokens"][S - 1] == long_solo]
-        check("lanes %d: a %d-token prompt read beside %d decoding lanes" % (N, len(longids), S - 1), all(same),
-              "admissions at %s s" % ["%.2f" % t for t in rr["admit_stamps"]])
+        print("lanes %d: admissions at %s s" % (N, ["%.2f" % t for t in rr["admit_stamps"]]), flush=True)
+        for i in range(S - 1):
+            parity("lanes %d: slot %d decoding beside a %d-token prompt's read" % (N, i, len(longids)), rr["tokens"][i],
+                   solo2[i])
+        parity("lanes %d: the %d-token prompt read beside decoding lanes" % (N, len(longids)), rr["tokens"][S - 1],
+               long_solo)
     # 4. edges
     eng.send("BGEN 0 1 " + ",".join(map(str, prompts[0])))
     seen = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
@@ -110,8 +139,7 @@ for N in [int(x) for x in a.lanes.split(",") if x]:
     # "lane N's conversation continues here"), and its tokens are the request's alone
     more = eng.solo(prompts[1] + out, 64, a.keys)[0]
     whole = eng.solo(prompts[1], len(out) + 64, a.keys)[0]
-    check("lanes %d: a stopped lane's conversation continued equals it alone" % N, out + more == whole,
-          "" if out + more == whole else "parts at token %d" % parts(out + more, whole))
+    parity("lanes %d: a stopped lane's conversation continued, against it alone" % N, out + more, whole)
     eng.close()
 
 print("GATE", "PASS" if ok else "FAIL", flush=True)
