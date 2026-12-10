@@ -278,6 +278,9 @@ const std::vector<OptionHelp>& engine_options() {
         {"--batch", "N", 0,
          "N sessions (2-8) decoding together in one verify window (--slots; lamina's parallel); on Qwen4-35B-A3B and "
          "Qwen3.8-Flash-Next each holds its own conversation and K/V"},
+        {"--batch-read-share", "F", 0,
+         "Qwen4-35B-A3B and Qwen3.8-Flash-Next: the lanes' share of the time while a prompt is read beside them "
+         "(lamina's parallel_read_share; default 0.33; 0: they wait for the read)"},
         {"--tail-role-token", "ID", 0,
          "Flash-Next, Qwen3.6 and Qwen3.8-27B: a turn of this role right before the last one stays out of its "
          "checkpoint (lamina's effort_position end; default -1: off)"},

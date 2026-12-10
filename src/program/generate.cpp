@@ -336,6 +336,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
             } else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
             else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
             else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next(a.c_str()));
+            else if (a == "--batch-read-share") o.batch_read_share = std::atof(next("--batch-read-share"));
             else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
             else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
             else if (a == "--ple-io") o.ple_io = next("--ple-io");
@@ -467,6 +468,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
         std::fprintf(stderr, "lamina: --pcie-mode must be kernel, dma or direct\n");
         return 2;
     }
+    if (!(o.batch_read_share >= 0.0 && o.batch_read_share <= 0.9)) {   // (NaN too)
+        std::fprintf(stderr, "lamina: --batch-read-share must be between 0 and 0.9\n");
+        return 2;
+    }
     // the profile serve mode fills the VRAM tiers from when none is named: Qwen3.8-Flash-Next's, built in
     if (o.serve && o.expert_profile.empty()) o.expert_profile = lamina::core::kBuiltinExpertProfile;
     return 0;
@@ -537,6 +542,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--adapt-decay", num(o.adapt_decay)},
             {"--feed-max", o.feed_max < 0 ? "auto" : std::to_string(o.feed_max)},
             {"--pcie-frac", o.pcie_frac < 0 ? "auto" : num(o.pcie_frac)},
+            {"--batch-read-share", num(o.batch_read_share)},
             {"--pcie-mode", o.pcie_mode.empty() ? std::string("kernel") : o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},
             {"--kv", o.kv},

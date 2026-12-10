@@ -155,6 +155,19 @@ private:
     /// One window over the lanes that decode (lane_plan.hpp's rows): their tokens out, their ends said.  0, or the
     /// run's exit code (its words said: the verifier failed)
     int lane_window();
+    /// A prompt read beside decoding lanes (--batch-read-share, Strata's rule): after each run of the read, the lanes'
+    /// windows go on until their time is share / (1 - share) of the run's, so they keep that share of the time
+    struct ReadShare {
+        Clock::time_point run_t0{};
+        void run_begins() { run_t0 = Clock::now(); }
+        /// the lanes' time after the run that began last
+        double lanes_ms(double share) const {
+            return share * std::chrono::duration<double, std::milli>(Clock::now() - run_t0).count() / (1.0 - share);
+        }
+    } read_share;
+    /// The lanes' windows after a run of a prompt read, for their share of the time (ReadShare); at once when the last
+    /// lane ends.  0, or lane_window's exit code
+    int lanes_beside_read();
     /// BSTOP lines queued (applied: the lanes end at their next window)
     void poll_bstop();
     void lane_stop(int slot);

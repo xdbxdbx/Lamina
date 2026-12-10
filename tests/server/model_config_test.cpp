@@ -235,6 +235,27 @@ int main() {
               !v.contains("threads"));
     }
 
+    {   // "parallel_read_share": the engine's --batch-read-share, with batch slots only; refused outside 0..0.9
+        json p = lamina::preset("iq3_s");
+        p["parallel"] = 3;
+        p["parallel_read_share"] = 0.5;
+        const std::vector<std::string> a = lamina::engine_args(p);
+        const auto at = std::find(a.begin(), a.end(), "--batch-read-share");
+        CHECK(at != a.end() && at + 1 != a.end() && *(at + 1) == "0.5");
+        p.erase("parallel");
+        const std::vector<std::string> alone = lamina::engine_args(p);
+        CHECK(std::find(alone.begin(), alone.end(), "--batch-read-share") == alone.end());
+        p["parallel"] = 2;
+        p["parallel_read_share"] = 1.5;
+        bool refused = false;
+        try {
+            (void) lamina::engine_args(p);
+        } catch (const lamina::ConfigError&) {
+            refused = true;
+        }
+        CHECK(refused);
+    }
+
     // the main GPU: no display first, then the most VRAM, then the lower number; compute capability 8.0 or newer
     const std::vector<lamina::GpuInfo> pc = {gpu(0, "NVIDIA GeForce RTX 5070 Ti", "GPU-aaa", 16303, 120, true),
                                              gpu(1, "NVIDIA GeForce RTX 3090", "GPU-bbb", 24576, 86, false),

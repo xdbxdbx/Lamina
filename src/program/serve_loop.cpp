@@ -756,12 +756,13 @@ int ServeLoop::prompt_part(Request& rq) {
         pp_from = rq.reuse;
         pp_total = rq.n - 1 - rq.reuse;
         pp_t0 = rq.r0;
-        // lanes decoding: a run a chunk, a lane window between two (not between a split prompt's stages, which work
-        // across the runs)
+        // lanes decoding: a run a chunk, the lanes' windows for their share of the time between two (not between a
+        // split prompt's stages, which work across the runs)
         const bool beside = n_lanes() > 1 && !split_on;
         for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
             if (beside && a0 > rq.reuse && lanes_active())
-                if (const int rc = lane_window(); rc != 0) return rc;
+                if (const int rc = lanes_beside_read(); rc != 0) return rc;
+            read_share.run_begins();
             int64_t b0 = rq.track ? std::min(rq.batched_end, a0 + step) : rq.batched_end;
             if (beside && lanes_active()) b0 = std::min(b0, a0 + chunk);
             // the run fills the checkpoint at its end as it goes (Prefill::set_checkpoint), and the `wanted`
@@ -1167,6 +1168,14 @@ bool ServeLoop::lanes_active() const {
     for (const LaneRun& ln : lanes)
         if (ln.active) return true;
     return false;
+}
+
+int ServeLoop::lanes_beside_read() {
+    const double budget = read_share.lanes_ms(o.batch_read_share);
+    const Clock::time_point t0 = Clock::now();
+    while (lanes_active() && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() < budget)
+        if (const int rc = lane_window(); rc != 0) return rc;
+    return 0;
 }
 
 void ServeLoop::lane_stop(int slot) {

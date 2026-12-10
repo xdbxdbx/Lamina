@@ -227,7 +227,8 @@ Flash-Next runs one request at a time, the others wait, unless the config's `par
 sessions beside its own, each holding a conversation, whose requests decode together, a verify window holding each
 lane's token and, with `--batch-mtp`, its drafts from a draft layer of its own (the weights shared). What is per token
 runs once for all of them; each lane's recurrent state, K/V and attention are its own. A request's prompt is read in
-the engine's own session, with the prompt cache, while the lanes decode between its chunks; after its first token
+the engine's own session, with the prompt cache, while the lanes decode between its chunks for a share of the time
+(`parallel_read_share`, a third by default: after each chunk, half the chunk's time); after its first token
 its state moves into a free lane. A lane keeps its conversation after its request. The request that continues it
 takes it back from there with `--batch-mtp`, or when the engine runs without a draft layer; otherwise it is read again
 through the prompt cache, since the draft layer's K/V holds nothing of what the lane generated. Every lane's K/V grows

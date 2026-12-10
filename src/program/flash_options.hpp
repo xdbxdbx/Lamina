@@ -231,6 +231,10 @@ struct Options {
     /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
     int batch = 0;
     bool batch_mtp = false;
+    /// --batch-read-share F (lamina's parallel_read_share): the lanes' share of the time while a prompt is read beside
+    /// them - after each run of the read the lanes' windows go on until their time is F / (1 - F) of the run's (0: the
+    /// lanes wait for the read)
+    double batch_read_share = 1.0 / 3.0;
     /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
     /// it - the projections on the dp4a kernels (native_mmvq_il_tensor_cores), each query's attention a launch of its
     /// own (Verifier::set_exact_rows) - for the test that compares a lane's greedy text with its text alone, the
