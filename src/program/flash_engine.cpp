@@ -626,7 +626,7 @@ int FlashEngine::make_session() {
         return 1;
     }
     kv_pools.emplace();
-    ss_free.emplace(SessionFree{ss});
+    ss_free.emplace(ss);
     // the engine's own non-blocking stream: on WDDM the legacy default stream costs ~8x a launch
     if (!main_stream.create(cudaStreamNonBlocking)) {
         std::fprintf(stderr, "lamina: cannot create the main stream\n");
@@ -901,10 +901,10 @@ int FlashEngine::make_lanes() {
             ok = false;
         } else if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, L->buf.get(), L->ss) == 0) {
             std::fprintf(stderr, "lamina: lane %d's session_init failed\n", i);
-            L->free.emplace(SessionFree{L->ss});
+            L->free.emplace(L->ss);
             ok = false;
         } else {
-            L->free.emplace(SessionFree{L->ss});
+            L->free.emplace(L->ss);
             L->ss.ple = ss.ple;
             L->ss.ple.hist = L->ss.ple_hist;
             lamina::core::session_zero(L->ss, g, main_cs);

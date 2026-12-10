@@ -61,8 +61,11 @@ public:
         ~JoinOnExit() { join(); }
     };
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
-        lamina::core::SessionState& s;
+        explicit SessionFree(lamina::core::SessionState& state) : s(state) {}
+        SessionFree(const SessionFree&) = delete;   // (a copy's end would free the session it still names)
+        SessionFree& operator=(const SessionFree&) = delete;
         ~SessionFree() { lamina::core::session_free(s); }
+        lamina::core::SessionState& s;
     };
     /// --dump-routing's file, closed at every return (lamina's process starts the engine again after an unload)
     struct FileClose {
