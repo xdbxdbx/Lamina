@@ -254,6 +254,9 @@ struct Plan {
     bool t_inner = false;
 };
 
+/// A split's partials: T x N floats, padded to a multiple of four (the reduce reads four at a time)
+constexpr int64_t part_floats(int64_t T, int64_t N) { return (T * N + 3) / 4 * 4; }
+
 /// The cheapest of a list's instances at a few split counts, or the kernel outside the list where its time `other`
 /// (us) is less; an instance the card cannot run is passed over.  Every candidate the memory's floor bounds costs the
 /// same: of those, the one of the least time short of it (the least work beside the reads, which the reads then cover
@@ -263,7 +266,7 @@ Plan choose(const Card& c, const F (&list)[n], int64_t T, int64_t N, int64_t K, 
     Plan best;
     double best_t = other, best_own = kNoOther;
     int es = 2;
-    const size_t part = (size_t) ((T * N + 3) / 4 * 4) * 4;   // a split's partials
+    const size_t part = (size_t) part_floats(T, N) * sizeof(float);
     const int z_room = part > 0 ? (int) std::min<size_t>(scratch_bytes / part, 4096) : 1;
     const int* blocks = blocks_of(c.d, list);
     for (size_t i = 0; i < n; ++i) {

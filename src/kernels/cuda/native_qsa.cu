@@ -42,8 +42,8 @@ namespace {
 constexpr int kNormRopeThreads = 256;   // norm_rope's block
 template <bool SCALED>
 __global__ void norm_rope(const float* input, int in_stride, const float* __restrict__ gamma, float* output, int n_cols,
-                          float epsilon, int n_rot, float theta_scale, const int* __restrict__ positions,
-                          const int32_t* __restrict__ mtab, int heads, int pos_stride, RopeKernelArgs k) {
+                          float epsilon, int n_rot, const int* __restrict__ positions, const int32_t* __restrict__ mtab,
+                          int heads, int pos_stride, RopeKernelArgs k) {
     constexpr int BlockSize = kNormRopeThreads;
     const int tid = threadIdx.x, row = blockIdx.x;
     input += std::size_t(row) * in_stride;
@@ -55,12 +55,7 @@ __global__ void norm_rope(const float* input, int in_stride, const float* __rest
     }
     __shared__ float sums[32];
     __shared__ float values[BlockSize];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
+    partial = block_reduce_sum<BlockSize>(partial, sums);
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
@@ -75,7 +70,7 @@ __global__ void norm_rope(const float* input, int in_stride, const float* __rest
     }
     const int position = positions[(row / heads) * pos_stride + row % heads];
     float c, s;
-    rope_cs<SCALED>(k, theta_scale, mrope_pos(mtab, position, pair), pair, c, s);
+    rope_cs<SCALED>(k, mrope_pos(mtab, position, pair), pair, c, s);
     const float a = values[pair], b = values[pair + n_rot / 2];
     output[pair] = a * c - b * s;
     output[pair + n_rot / 2] = a * s + b * c;
@@ -120,19 +115,15 @@ void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float*
         (input == output && in_stride != n_cols) || spans_overlap(out, gm))
         throw std::invalid_argument("native QSA norm-rope requires a stream, aligned spans, and disjoint buffers or an "
                                     "exact input/output alias");
-    // pinned host-side float powf, as native_rope_apply_tokens
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     if (rope_scaled(scaling))
         norm_rope<true><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon,
-                                                                       n_rot, theta_scale, positions, table, heads,
-                                                                       pos_stride, k);
+                                                                       n_rot, positions, table, heads, pos_stride, k);
     else
-        norm_rope<false><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols,
-                                                                        epsilon, n_rot, theta_scale, positions, table,
-                                                                        heads, pos_stride, k);
+        norm_rope<false><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(
+            input, in_stride, gamma, output, n_cols, epsilon, n_rot, positions, table, heads, pos_stride, k);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output, int n_head, int head_dim,

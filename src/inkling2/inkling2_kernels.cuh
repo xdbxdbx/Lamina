@@ -37,11 +37,11 @@ using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
 using lamina::kernels::gated;
 using lamina::kernels::h2;
+using lamina::kernels::half_range;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 using lamina::kernels::q8_1_ds;
-using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
 using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::sigmoid_fast;
@@ -322,7 +322,7 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
     float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = q8_1_finite(amax / 127.0f);
+    const float d = half_range(amax / 127.0f);
     const int8_t c0 = q8_1_quant(y.x, d, amax), c1 = q8_1_quant(y.y, d, amax), c2 = q8_1_quant(y.z, d, amax),
                  c3 = q8_1_quant(y.w, d, amax);
     int sum_q = (c0 + c1) + (c2 + c3);

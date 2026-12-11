@@ -38,6 +38,7 @@ using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::q8_widen4;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
+using lamina::kernels::warp_dot_f32;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -656,18 +657,10 @@ constexpr int kGemvRows = kThreads / 32;   // k_gemv_f32's rows a block of kThre
 /// kGemvRows), T)),
 /// times `mul`.
 __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, float mul) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int o = blockIdx.x * kGemvRows + warp;
+    const int o = blockIdx.x * kGemvRows + (threadIdx.x >> 5);
     if (o >= n_out) return;
-    const float4* wr = reinterpret_cast<const float4*>(W + (size_t) o * n_in);
-    const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.y * n_in);
-    float acc = 0.f;
-    for (int i = lane; i < n_in / 4; i += 32) {
-        const float4 a = wr[i], b = xr[i];
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc * mul;
+    const float acc = warp_dot_f32(W + (size_t) o * n_in, x + (size_t) blockIdx.y * n_in, n_in);
+    if ((threadIdx.x & 31) == 0) y[(size_t) blockIdx.y * n_out + o] = acc * mul;
 }
 
 /// The router of row t (a block of n_expert <= 1024 threads): p = sigmoid(logit); the top k of p + bias (ties: the

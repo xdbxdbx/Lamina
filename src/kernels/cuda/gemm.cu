@@ -321,7 +321,7 @@ bool aligned16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 void check_scratch(const char* fn, const GemmScratch& s) {
     if (!aligned16(s.p)) refuse("%s: the scratch must be 16-byte aligned", fn);
 }
-size_t part_bytes(int64_t T, int64_t N) { return (size_t) ((T * N + 3) / 4 * 4) * 4; }
+size_t part_bytes(int64_t T, int64_t N) { return (size_t) gp::part_floats(T, N) * sizeof(float); }
 
 /// A launch's split count as it runs, K's parts in whole slabs: `kz` a part's length.
 int whole_slabs(int64_t K, int splits, int slab, int64_t& kz) {
@@ -331,11 +331,12 @@ int whole_slabs(int64_t K, int splits, int slab, int64_t& kz) {
     return (int) ((K + kz - 1) / kz);
 }
 
-void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner, const Gemm16& p, int64_t ldx,
-               int64_t ldy, const GemmScratch& scratch, cudaStream_t st) {
-    const int BM = f.bm(), BN = f.bn();
-    const int nT = (int) ((p.T + BM - 1) / BM), nN = (int) ((p.N + BN - 1) / BN);
-    TcArgs a{};
+/// A launch's arguments (TcArgs, SgArgs) for product p but the flags: its operands, shape and tiles' order, K's parts
+/// in whole slabs; split, each part's sums into the scratch (part_floats apart), else into Y.  Returns the split
+/// count as it runs.
+template <class Args, class P>
+int fill_args(Args& a, const P& p, int64_t ldx, int64_t ldy, bool t_inner, int nT, int nN, int splits, int slab,
+              const GemmScratch& scratch) {
     a.x = p.x;
     a.w = p.w;
     a.ldx = ldx;
@@ -344,76 +345,58 @@ void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner,
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
     int64_t kz = 0;
-    splits = whole_slabs(p.K, splits, f.BK, kz);
+    splits = whole_slabs(p.K, splits, slab, kz);
     a.kz = (int) kz;
-    const int esz = p.y_half ? 2 : 4;
-    // a store of two values: Y's pairs lie at multiples of their size
-    const bool pair = ((uintptr_t) p.y % (2 * esz)) == 0 && ldy % 2 == 0;
+    const bool split = splits > 1;
+    a.y = split ? static_cast<decltype(a.y)>(scratch.p) : p.y;
+    a.ldy = split ? p.N : ldy;
+    a.zstride = split ? gp::part_floats(p.T, p.N) : 0;
+    a.alpha = split ? 1.0f : p.alpha;
+    a.beta = split ? 0.0f : p.beta;
+    return splits;
+}
+/// The split parts' sums into Y (tc_reduce_kernel: four outputs a thread)
+void launch_reduce(const GemmScratch& scratch, void* y, bool y_half, int64_t ldy, int64_t T, int64_t N, int splits,
+                   float alpha, float beta, cudaStream_t st) {
+    const long long zs = gp::part_floats(T, N);
+    const unsigned blocks = (unsigned) ((zs / 4 + 255) / 256);
+    if (y_half)
+        tc_reduce_kernel<true>
+            <<<blocks, 256, 0, st>>>((const float*) scratch.p, y, ldy, zs, (int) T, (int) N, splits, alpha, beta);
+    else
+        tc_reduce_kernel<false>
+            <<<blocks, 256, 0, st>>>((const float*) scratch.p, y, ldy, zs, (int) T, (int) N, splits, alpha, beta);
+}
+
+void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner, const Gemm16& p, int64_t ldx,
+               int64_t ldy, const GemmScratch& scratch, cudaStream_t st) {
+    const int nT = (int) ((p.T + f.bm() - 1) / f.bm()), nN = (int) ((p.N + f.bn() - 1) / f.bn());
+    TcArgs a{};
+    splits = fill_args(a, p, ldx, ldy, t_inner, nT, nN, splits, f.BK, scratch);
+    // a store of two values: Y's pairs (the parts' rows N floats apart in the aligned scratch) at multiples of their
+    // size
     if (splits > 1) {
-        const long long zs = (p.T * p.N + 3) / 4 * 4;
-        a.y = scratch.p;
-        a.ldy = p.N;
-        a.zstride = zs;
-        a.alpha = 1.0f;
-        a.beta = 0.0f;
         a.flags = (p.N % 2 == 0 ? kYPair : 0) | (t_inner ? kTInner : 0);
-        r.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
-        const long long n4 = (p.T * p.N + 3) / 4;
-        const unsigned blocks = (unsigned) ((n4 + 255) / 256);
-        if (p.y_half)
-            tc_reduce_kernel<true><<<blocks, 256, 0, st>>>((const float*) scratch.p, p.y, ldy, zs, (int) p.T, (int) p.N,
-                                                           splits, p.alpha, p.beta);
-        else
-            tc_reduce_kernel<false><<<blocks, 256, 0, st>>>((const float*) scratch.p, p.y, ldy, zs, (int) p.T,
-                                                            (int) p.N, splits, p.alpha, p.beta);
     } else {
-        a.y = p.y;
-        a.ldy = ldy;
-        a.zstride = 0;
-        a.alpha = p.alpha;
-        a.beta = p.beta;
+        const int esz = p.y_half ? 2 : 4;
+        const bool pair = ((uintptr_t) p.y % (2 * esz)) == 0 && ldy % 2 == 0;
         a.flags = (p.y_half ? kYHalf : 0) | (pair ? kYPair : 0) | (t_inner ? kTInner : 0);
-        r.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, 1), st);
     }
+    r.run[p.bf16](a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
+    if (splits > 1) launch_reduce(scratch, p.y, p.y_half, ldy, p.T, p.N, splits, p.alpha, p.beta, st);
 }
 
 void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner, const Gemm32& p, int64_t ldx,
                int64_t ldy, const GemmScratch& scratch, cudaStream_t st) {
-    const int BM = f.bm(), BN = f.bn();
-    const int nT = (int) ((p.T + BM - 1) / BM), nN = (int) ((p.N + BN - 1) / BN);
+    const int nT = (int) ((p.T + f.bm() - 1) / f.bm()), nN = (int) ((p.N + f.bn() - 1) / f.bn());
     SgArgs a{};
-    a.x = p.x;
-    a.w = p.w;
-    a.ldx = ldx;
-    a.T = (int) p.T;
-    a.N = (int) p.N;
-    a.K = (int) p.K;
-    a.nI = t_inner ? nT : nN;
-    int64_t kz = 0;
-    splits = whole_slabs(p.K, splits, kSgK, kz);
-    a.kz = (int) kz;
-    if (splits > 1) {
-        const long long zs = (p.T * p.N + 3) / 4 * 4;
-        a.y = (float*) scratch.p;
-        a.ldy = p.N;
-        a.zstride = zs;
-        a.alpha = 1.0f;
-        a.beta = 0.0f;
-        // a store of four values: Y's fours lie at multiples of 16 bytes (the scratch is aligned)
-        a.flags = (t_inner ? kTInner : 0) | (p.N % 4 == 0 ? kYQuad : 0);
-        r.run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
-        const long long n4 = (p.T * p.N + 3) / 4;
-        tc_reduce_kernel<false><<<(unsigned) ((n4 + 255) / 256), 256, 0, st>>>(
-            (const float*) scratch.p, p.y, ldy, zs, (int) p.T, (int) p.N, splits, p.alpha, p.beta);
-    } else {
-        a.y = p.y;
-        a.ldy = ldy;
-        a.zstride = 0;
-        a.alpha = p.alpha;
-        a.beta = p.beta;
-        a.flags = (t_inner ? kTInner : 0) | (aligned16(p.y) && ldy % 4 == 0 ? kYQuad : 0);
-        r.run(a, dim3((unsigned) (nT * nN), 1, 1), st);
-    }
+    splits = fill_args(a, p, ldx, ldy, t_inner, nT, nN, splits, kSgK, scratch);
+    // a store of four values: Y's fours (the parts' rows N floats apart in the aligned scratch) at multiples of 16
+    // bytes
+    const bool quad = splits > 1 ? p.N % 4 == 0 : aligned16(p.y) && ldy % 4 == 0;
+    a.flags = (t_inner ? kTInner : 0) | (quad ? kYQuad : 0);
+    r.run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
+    if (splits > 1) launch_reduce(scratch, p.y, false, ldy, p.T, p.N, splits, p.alpha, p.beta, st);
 }
 
 /// Rows that take plain loads: the plain instance's tiles, K split for a block an SM where the scratch has the room.

@@ -150,25 +150,16 @@ __global__ void tile_spec_kernel(const int32_t* __restrict__ bounds, int n, int 
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
-// llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) for FP16 rows: one channel, row i of the output from row ids[i]
-// (or i), the same arithmetic on the values the FP16 rows hold
+// llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) from its values on: a thread's four `xi` at i0 of row blockIdx.x
+// (rotated first in blocks of 128 of the row's `ne` values) into the MMQ q8_1 blocks at vy, of ne1 rows
 template <mmq_q8_1_ds_layout ds_layout, bool rotated>
-__global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t* __restrict__ ids,
-                                      void* __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0,
-                                      const int ne1, const float* __restrict__ signs, const float scale) {
+__device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, const int64_t ne, void* __restrict__ vy,
+                                               const int ne1, const float* __restrict__ signs, const float scale) {
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
-    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
-    if (i0 >= ne0) return;
     block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
     const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
-    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (i0 < ne00) {
-        const half2* h = (const half2*) (x + (int64_t) (ids ? ids[blockIdx.x] : (int32_t) blockIdx.x) * s01 + i0);
-        const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
-        xi = make_float4(a.x, a.y, b.x, b.y);
-    }
-    if constexpr (rotated) xi = rotate128(xi, signs, i0, ne00, scale);
+    if constexpr (rotated) xi = rotate128(xi, signs, i0, ne, scale);
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -204,17 +195,30 @@ __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t*
     }
 }
 
+// llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) for FP16 rows: one channel, row i of the output from row ids[i]
+// (or i), the same arithmetic on the values the FP16 rows hold
+template <mmq_q8_1_ds_layout ds_layout, bool rotated>
+__global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t* __restrict__ ids,
+                                      void* __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0,
+                                      const int ne1, const float* __restrict__ signs, const float scale) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0) return;
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < ne00) {
+        const half2* h = (const half2*) (x + (int64_t) (ids ? ids[blockIdx.x] : (int32_t) blockIdx.x) * s01 + i0);
+        const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
+        xi = make_float4(a.x, a.y, b.x, b.y);
+    }
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, ne00, vy, ne1, signs, scale);
+}
+
 // SwiGLU's h (swiglu_kernel's arithmetic) as the values of quantize_mmq_q8_1: H's q8_1 rows without its FP32 rows
 template <mmq_q8_1_ds_layout ds_layout, bool interleaved, bool rotated>
 __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __restrict__ vy, const int64_t n_ff,
                                          const int64_t ne0, const int ne1, const float* __restrict__ signs,
                                          const float scale) {
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
-    block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
-    const int64_t k_block = i0 / QK8_1_MMQ, iqs = i0 % QK8_1_MMQ;
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (i0 < n_ff) {
         const float* row = gu + (int64_t) blockIdx.x * 2 * n_ff;
@@ -244,40 +248,7 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
         for (int k = 0; k < 4; ++k) h[k] = lamina::kernels::silu_fast(g[k]) * u[k];
         xi = make_float4(h[0], h[1], h[2], h[3]);
     }
-    if constexpr (rotated) xi = rotate128(xi, signs, i0, n_ff, scale);
-    float amax = fabsf(xi.x);
-    amax = fmaxf(amax, fabsf(xi.y));
-    amax = fmaxf(amax, fabsf(xi.z));
-    amax = fmaxf(amax, fabsf(xi.w));
-#pragma unroll
-    for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    const float d_inv = 127.0f / amax;
-    char4 q;
-    q.x = roundf(xi.x * d_inv);
-    q.y = roundf(xi.y * d_inv);
-    q.z = roundf(xi.z * d_inv);
-    q.w = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
-    float sum = 0.0f;   // the quantized values' sum, as upstream's
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
-            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
-        sum = d * float(sum_q);
-    }
-    const int64_t ib = k_block * ne1 + blockIdx.x;
-    ((char4*) y[ib].qs)[iqs / 4] = q;
-    if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-        if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = sum;
-            if (iqs % 64 == 0) y[ib].d2s6[iqs / 64] = d;
-        }
-    } else if (iqs % 32 == 0) {
-        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) y[ib].ds4[iqs / 32] = make_half2(d, sum);
-        else y[ib].d4[iqs / 32] = d;
-    }
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, signs, scale);
 }
 
 }   // namespace

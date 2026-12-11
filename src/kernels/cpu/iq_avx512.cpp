@@ -10,6 +10,7 @@
 // model has IQ1_M expert rows: the 'Coder IQ1_M' pack's gate/up are IQ2_S / IQ3_XXS / IQ3_S).
 #include "lamina/kernels/cpu/iq_avx512.hpp"
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/cpu/expert.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP

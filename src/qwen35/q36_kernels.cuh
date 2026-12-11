@@ -129,16 +129,17 @@ __global__ void __launch_bounds__(kMoeOutSmallThreads) k_moe_out_small(float* x,
     }
 }
 
-/// native_router.cu's route_token<256, 8> (its softmax copied, the same expressions; warp_topk's picks) for n_tok <= 8
-/// tokens (one warp each) and, in the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s grouping of the
-/// picks.  block (32, 8).  HY as group_rank.
+/// native_router.cu's route_token<256, 8> (its softmax copied, the same expressions; warp_topk's picks) for n_tok <=
+/// kRouteGroupTokens tokens (one warp each) and, in the same launch, group_rank (lamina/kernels/expert_groups.cuh)'s
+/// grouping of the picks.  block (32, kRouteGroupTokens).  HY as group_rank.
+constexpr int kRouteGroupTokens = 8;
 template <bool HY>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(32 * kRouteGroupTokens)
 k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
               int ld, const int32_t* slot_of, const uint8_t* blobs, unsigned long long blob,
               unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst, int32_t* ent_tok) {
     constexpr int NE = lamina::kernels::kRouteA3BExperts, K = lamina::kernels::kRouteA3BPicks, V = NE / 32;
-    __shared__ int sids[64], sid[64];
+    __shared__ int sids[kRouteGroupTokens * K], sid[kRouteGroupTokens * K];
     const int tk = threadIdx.y;
     const int lane = threadIdx.x;
     if (tk < n_tok) {
@@ -177,7 +178,7 @@ k_route_group(const float* __restrict__ logits, int32_t* __restrict__ ids, float
     }
     __syncthreads();
     const int n_ent = n_tok * K;
-    const int e = tk * 32 + lane;   // 0 .. 255: the entries are the first n_ent threads
+    const int e = tk * 32 + lane;   // the entries are the first n_ent threads
     const int id = e < n_ent ? sids[e] : 0;
     const bool valid = e < n_ent && (!HY || slot_of[id] >= 0);
     int rank = 0;

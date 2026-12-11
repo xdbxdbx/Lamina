@@ -33,6 +33,7 @@ LAMINA_ROWS_FN void dot_rows(const uint8_t* w, size_t row_bytes, int n, const vo
 template <int TY>
 LAMINA_ROWS_FN void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                                float* const* ff, int r0, int r1) {
+    static_assert(MAXT <= 8, "a case a token count");
     switch (nt) {
         case 1: gu_rows<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;

@@ -4,10 +4,10 @@
 // the sum of the 32 codes (what the integer dot products and ggml's CPU backend take). A sum past 65504 (one
 // massive-activation dimension among 32 values is enough) rounds to inf, and d does past amax = 8.3M; the dot
 // products then read inf * 0 = NaN, and a NaN in the residual ends as one token repeated (ggml-org/llama.cpp#23606
-// is the same defect). Clamped to the largest finite half, such a block gives an approximate product instead of NaN,
-// and the values are held to the int8 range they then exceed. Every block that was finite before is stored bit for
-// bit as before: values in (65504, 65520) round to 65504 anyway, and a finite block's |x / d| is at most 127. A NaN
-// stays NaN (the comparisons are false for it), for the non-finite checks after it to see.
+// is the same defect). Clamped to the largest finite half (half_range), such a block gives an approximate product
+// instead of NaN, and the values are held to the int8 range they then exceed. Every block that was finite before is
+// stored bit for bit as before: values in (65504, 65520) round to 65504 anyway, and a finite block's |x / d| is at
+// most 127. A NaN stays NaN, for the non-finite checks after it to see.
 #pragma once
 
 #include "lamina/kernels/f16_bits.hpp"
@@ -19,8 +19,6 @@
 #include <cstdint>
 
 namespace lamina::kernels {
-
-__device__ __forceinline__ float q8_1_finite(const float v) { return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v; }
 
 /// The q8_1 quantizers' division: __fdividef, as llama.cpp's quantize_q8_1 divides in its fast-math build (a
 /// --use_fast_math file makes '/' that division): the same blocks from a file of either compile mode - IEEE division
@@ -40,7 +38,7 @@ __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, cons
 
 /// The block's scale `d` and its sum, d times the codes' sum `sum_q`
 __device__ __forceinline__ half2 q8_1_ds(const float d, const int sum_q) {
-    return make_half2(__float2half(q8_1_finite(d)), __float2half(q8_1_finite(d * (float) sum_q)));
+    return make_half2(__float2half(half_range(d)), __float2half(half_range(d * (float) sum_q)));
 }
 __device__ half2 q8_1_ds(float d, float sum) = delete;   // the sum is the codes', not the values'
 
@@ -63,7 +61,7 @@ template <class At, class Div = DivApprox>
 __device__ __forceinline__ Q81Code q8_1_warp_block(const float x, At at, const int slot, const bool first,
                                                    const Div div = {}) {
     const float amax = warp_max(fabsf(x));
-    const float d = q8_1_finite(div(amax, 127.0f));
+    const float d = half_range(div(amax, 127.0f));
     const int8_t q = q8_1_quant(x, d, amax, div);
     const half2 ds = q8_1_warp_ds(d, q);
     auto* b = at();   // (the block's address after the code, where the copies this replaces computed it)

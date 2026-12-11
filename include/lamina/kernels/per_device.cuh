@@ -1,6 +1,6 @@
 // include/lamina/kernels/per_device.cuh - what the kernels' host code keeps for each CUDA device: the current
-// device's entry of a table, a value each device computes once, its compute capability, a kernel's shared memory opted
-// in once a device.
+// device's entry of a table, a value each device computes once, its compute capability and multiprocessors, a kernel's
+// shared memory opted in once a device.
 #pragma once
 
 #include "lamina/kernels/launch.hpp"
@@ -25,7 +25,8 @@ inline int table_device(const char* what) {
 }
 
 /// A value each device computes once (a capability read, an attribute set), for any host thread: two may compute a
-/// device's first value at once, which agree.  T{} marks an entry not yet computed, so `compute` never returns it.
+/// device's first value at once, which agree.  T{} marks an entry not yet computed: a `compute` that returns it (a
+/// failed query) runs again the next time.
 template <class T> class PerDevice {
 public:
     /// The current device's value; compute(device) the first time
@@ -56,6 +57,19 @@ inline int device_cc(const char* what) {
             cuda_failed("%s: the card's compute capability", what);
         }
         return (int16_t) (10 * major + minor);
+    });
+}
+
+/// The current device's multiprocessors, read once a device (a failure thrown under `what`)
+inline int device_sms(const char* what) {
+    static PerDevice<int16_t> of_device;
+    return of_device.get(what, [what](int dev) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("%s: the card's multiprocessors", what);
+        }
+        return (int16_t) sms;
     });
 }
 

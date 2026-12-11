@@ -63,12 +63,7 @@ template <int SH> __global__ void gate_kernel(const float* key, const float* que
 #pragma unroll
     for (int j = 0; j < 8; ++j) sum += sums[j];
     __shared__ float partials[32];
-    sum = warp_sum(sum);
-    const int lane = threadIdx.x % 32;
-    if (!lane) partials[threadIdx.x / 32] = sum;
-    __syncthreads();
-    sum = lane < kGateThreads / 32 ? partials[lane] : 0.0f;
-    sum = warp_sum(sum);
+    sum = block_reduce_sum<kGateThreads>(sum, partials);
     if (threadIdx.x == 0) {
         const float s = __fmaf_rn(scale, sum, 0.0f);   // ggml SCALE's zero bias
         const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));

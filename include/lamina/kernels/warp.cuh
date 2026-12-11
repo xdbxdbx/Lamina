@@ -1,7 +1,7 @@
 // include/lamina/kernels/warp.cuh - the kernels' warp-level helpers: sums and maxima over a warp's 32 lanes (the XOR
-// butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, named
-// barriers, the ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a
-// bf16 dot of 8.
+// butterfly: every lane gets the result, the additions always in one order), an F32 row's dot, a block's sums, named
+// barriers, the
+// ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a bf16 dot of 8.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -43,6 +43,19 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+/// The dot of F32 rows w and x of n values (n a multiple of 4, both 16-byte aligned) by a warp, every lane's: lane l
+/// sums the float4s l, l + 32, ...
+__device__ __forceinline__ float warp_dot_f32(const float* w, const float* x, int n) {
+    const float4* wr = reinterpret_cast<const float4*>(w);
+    const float4* xr = reinterpret_cast<const float4*>(x);
+    float acc = 0.f;
+    for (int i = (int) (threadIdx.x & 31); i < n / 4; i += 32) {
+        const float4 a = wr[i], b = xr[i];
+        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    }
+    return warp_sum(acc);
+}
+
 /// The largest of a warp's (value, index) pairs, the lower index of equals: every lane's (the XOR butterfly), for
 /// values without NaN (a NaN compares false both ways, so lanes could keep different pairs)
 __device__ __forceinline__ void warp_argmax(float& v, int& i) {
@@ -71,6 +84,18 @@ __device__ __forceinline__ float block_sum_wide(float v, float* sh) {
     if (threadIdx.x == 0) sh[0] = t;
     __syncthreads();
     return sh[0];
+}
+
+/// The sum over a block of THREADS threads (whole warps), every thread's, in ggml's block_reduce<SUM> order: each
+/// warp's sum, then every warp the butterfly over those (`sh` 32 floats of shared memory, read after one barrier: a
+/// caller that writes them again first waits for every thread's read)
+template <int THREADS> __device__ __forceinline__ float block_reduce_sum(float v, float* sh) {
+    static_assert(THREADS % 32 == 0 && THREADS <= 1024, "whole warps of a block");
+    v = warp_sum(v);
+    const int lane = threadIdx.x % 32;
+    if (lane == 0) sh[threadIdx.x / 32] = v;
+    __syncthreads();
+    return warp_sum(lane < THREADS / 32 ? sh[lane] : 0.0f);
 }
 
 /// The sum over a block of 128 threads: `part` 4 floats of shared memory, read after one barrier (a caller that writes

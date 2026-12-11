@@ -502,6 +502,24 @@ __device__ __forceinline__ void query_limbs(const Smem<G, KQ4, VQ4>& sm, Place m
             }
 }
 
+// The three limbs' products of A fragments a[limb][k] (the top limb signed) with B fragments b[n] = (b0, b1), into
+// acc[limb][n]
+template <int K>
+__device__ __forceinline__ void mma_limbs(int (&acc)[3][2][4], const unsigned (&a)[3][K][4], int k,
+                                          const unsigned (&b)[2][2]) {
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            if (j < 2) mma_u8s8(acc[j][n], a[j][k], b[n][0], b[n][1]);
+            else mma_s8s8(acc[j][n], a[j][k], b[n][0], b[n][1]);
+        }
+}
+// The sum at acc[.][n][ii] from its limbs' sums, times w (limbs3 at w)
+__device__ __forceinline__ float limbs_value(const int (&acc)[3][2][4], int n, int ii, float w) {
+    return limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f * w, 256.0f * w, w, LIMB_BIAS * w);
+}
+
 // A score warp's raw scores of K ring slot s with 4-bit K: blocks 2g and 2g + 1 of each dim group g, matrix 2n + kk
 // holding n-tile n's cells of block 2g + kk, a lane's word the codes of dims 4tig.. (low nibbles: k 4tig..) and
 // 16 + 4tig.. (high: k 16 + 4tig..)
@@ -522,29 +540,21 @@ __device__ __forceinline__ void tile_scores_q4(const Smem<G, KQ4, VQ4>& sm, Plac
         for (int e = 0; e < 4; ++e) kw[e] = reinterpret_cast<const unsigned*>(&sm.ks[s][16 * w + 4 * tig + e])[g];
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            int acc[3][2][4];
-#pragma unroll
-            for (int j = 0; j < 3; ++j)
-#pragma unroll
-                for (int n = 0; n < 2; ++n)
-#pragma unroll
-                    for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
+            unsigned b[2][2];   // [n][b0, b1]
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 const unsigned x = r4[2 * n + kk];
-                const unsigned b0 = nib_s8(x & 0x0F0F0F0Fu), b1 = nib_s8((x >> 4) & 0x0F0F0F0Fu);
-#pragma unroll
-                for (int j = 0; j < 3; ++j) {
-                    if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
-                    else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b0, b1);
-                }
+                b[n][0] = nib_s8(x & 0x0F0F0F0Fu);
+                b[n][1] = nib_s8((x >> 4) & 0x0F0F0F0Fu);
             }
+            int acc[3][2][4] = {};
+            mma_limbs(acc, qa, 2 * g + kk, b);
 #pragma unroll
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int ii = 0; ii < 4; ++ii)
                     sv[n][ii] =
-                        fmaf(limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, LIMB_BIAS),
+                        fmaf(limbs_value(acc, n, ii, 1.0f),
                              __half2float(__ushort_as_half((unsigned short) (kw[2 * n + (ii & 1)] >> (16 * kk)))),
                              sv[n][ii]);
         }
@@ -567,28 +577,17 @@ __device__ __forceinline__ void tile_scores_q8(const Smem<G, KQ4, VQ4>& sm, Plac
             const int cb = 16 * w + 4 * ((lane & 7) >> 1) + 2 * n + (lane & 1);
             ldsm4(b[n], &sm.k[s][cb * HD + (((4 * g + (lane >> 3)) ^ ksw(cb)) << 4)]);
         }
-        int acc[3][2][4];
+        int acc[3][2][4] = {};
 #pragma unroll
-        for (int j = 0; j < 3; ++j)
-#pragma unroll
-            for (int n = 0; n < 2; ++n)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) acc[j][n][ii] = 0;
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-            for (int j = 0; j < 3; ++j)
-#pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    if (j < 2) mma_u8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
-                    else mma_s8s8(acc[j][n], qa[j][2 * g + kk], b[n][2 * kk], b[n][2 * kk + 1]);
-                }
+        for (int kk = 0; kk < 2; ++kk) {
+            const unsigned bk[2][2] = {{b[0][2 * kk], b[0][2 * kk + 1]}, {b[1][2 * kk], b[1][2 * kk + 1]}};
+            mma_limbs(acc, qa, 2 * g + kk, bk);
+        }
 #pragma unroll
         for (int n = 0; n < 2; ++n)
 #pragma unroll
             for (int ii = 0; ii < 4; ++ii)
-                sv[n][ii] = fmaf(limbs3(acc[0][n][ii], acc[1][n][ii], acc[2][n][ii], 65536.0f, 256.0f, 1.0f, LIMB_BIAS),
-                                 scale_of(kr[2 * n + (ii & 1)], g), sv[n][ii]);
+                sv[n][ii] = fmaf(limbs_value(acc, n, ii, 1.0f), scale_of(kr[2 * n + (ii & 1)], g), sv[n][ii]);
     }
 }
 
@@ -688,6 +687,35 @@ __device__ __forceinline__ void score_tiles(Smem<G, KQ4, VQ4>& sm, Place me, con
     bar_sync(END, NPB);
 }
 
+// The fixed point of p * vs for a row whose largest is `big`: 2^-23 of its power-of-two bound, `inv` into it and `ps`
+// back; both 0 where the bound is below the fixed point's reach
+__device__ __forceinline__ void fixed_scales(float big, float& inv, float& ps) {
+    const int eb = exp_of(big) - 126;
+    const bool ok = eb >= -103;
+    inv = ok ? pow2f(23 - eb) : 0.0f;
+    ps = ok ? pow2f(eb - 23) : 0.0f;
+}
+// A k-step's B fragments of both parities [parity][b0, b1] from its ldmatrix.trans words (two byte permutes)
+__device__ __forceinline__ void v_fragments(const unsigned (&r4)[4], unsigned (&bv)[2][2]) {
+    bv[0][0] = __byte_perm(r4[0], r4[1], 0x6420);
+    bv[1][0] = __byte_perm(r4[0], r4[1], 0x7531);
+    bv[0][1] = __byte_perm(r4[2], r4[3], 0x6420);
+    bv[1][1] = __byte_perm(r4[2], r4[3], 0x7531);
+}
+// A 16-dim block's sums of the probabilities' limbs (pa: [limb][k-step][register]) times V's fragments (bv:
+// [k-step][parity][b0, b1]), folded into its o after the rows' rescale `al`
+__device__ __forceinline__ void values_into(const unsigned (&pa)[3][2][4], const unsigned (&bv)[2][2][2],
+                                            const float (&al)[2], const float (&ps)[2], float (&o)[2][4]) {
+    int acc[3][2][4] = {};
+#pragma unroll
+    for (int kk = 0; kk < 2; ++kk) mma_limbs(acc, pa, kk, bv[kk]);
+#pragma unroll
+    for (int par = 0; par < 2; ++par)
+#pragma unroll
+        for (int ii = 0; ii < 4; ++ii)
+            o[par][ii] = fmaf(o[par][ii], al[ii >> 1], limbs_value(acc, par, ii, ps[ii >> 1]));
+}
+
 // A value warp's tile from V ring slot s with 4-bit V: blocks 2g (dims 64g..: db 0 and 1) and 2g + 1 (db 2 and 3),
 // each with its own scales, so p * vs and its fixed point per block; a block's chunk through ldmatrix.trans gives the
 // words an INT8 chunk would for db 2hb (low nibbles) and 2hb + 1 (high).  A 4-bit scale has the sign of its block's
@@ -713,12 +741,7 @@ __device__ __forceinline__ void tile_values_q4(const Smem<G, KQ4, VQ4>& sm, Plac
         vmax = warp_max(vmax);
         float inv[2], ps[2];
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            const int eb = exp_of(sm.pmax[sp][gid + 8 * r] * vmax) - 126;
-            const bool ok = eb >= -103;
-            inv[r] = ok ? pow2f(23 - eb) : 0.0f;
-            ps[r] = ok ? pow2f(eb - 23) : 0.0f;
-        }
+        for (int r = 0; r < 2; ++r) fixed_scales(sm.pmax[sp][gid + 8 * r] * vmax, inv[r], ps[r]);
         unsigned pa[3][2][4];   // [limb][k-step][register]
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk)
@@ -751,36 +774,9 @@ __device__ __forceinline__ void tile_values_q4(const Smem<G, KQ4, VQ4>& sm, Plac
                 ldsm4t(r4, &sm.v[s][cell * SM::VB + ((blk ^ (cell & 7)) << 4)]);
 #pragma unroll
                 for (int m = 0; m < 4; ++m) r4[m] = nib_s8((r4[m] >> (4 * hl)) & 0x0F0F0F0Fu);
-                bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
-                bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
-                bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
-                bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
+                v_fragments(r4, bv[kk]);
             }
-            int acc[3][2][4];
-#pragma unroll
-            for (int j = 0; j < 3; ++j)
-#pragma unroll
-                for (int par = 0; par < 2; ++par)
-#pragma unroll
-                    for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
-#pragma unroll
-            for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-                for (int j = 0; j < 3; ++j)
-#pragma unroll
-                    for (int par = 0; par < 2; ++par) {
-                        if (j < 2) mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-                        else mma_s8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-                    }
-#pragma unroll
-            for (int par = 0; par < 2; ++par)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) {
-                    const int r = ii >> 1;
-                    o[db][par][ii] = fmaf(o[db][par][ii], al[r],
-                                          limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii], 65536.0f * ps[r],
-                                                 256.0f * ps[r], ps[r], LIMB_BIAS * ps[r]));
-                }
+            values_into(pa, bv, al, ps, o[db]);
         }
     }
 }
@@ -797,10 +793,7 @@ __device__ __forceinline__ void tile_values_q8(const Smem<G, KQ4, VQ4>& sm, Plac
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int row = gid + 8 * r;
-        const int eb = exp_of(sm.pmax[sp][row] * vmax) - 126;
-        const bool ok = eb >= -103;
-        inv[r] = ok ? pow2f(23 - eb) : 0.0f;
-        ps[r] = ok ? pow2f(eb - 23) : 0.0f;
+        fixed_scales(sm.pmax[sp][row] * vmax, inv[r], ps[r]);
         al[r] = sm.alpha[sp][row];
     }
     unsigned pa[3][2][4];   // [limb][k-step][register]
@@ -830,33 +823,9 @@ __device__ __forceinline__ void tile_values_q8(const Smem<G, KQ4, VQ4>& sm, Plac
             const int cell = 32 * kk + 8 * (lane >> 3) + (lane & 7);
             unsigned r4[4];
             ldsm4t(r4, &sm.v[s][cell * HD + (((4 * g + db) ^ (cell & 7)) << 4)]);
-            bv[kk][0][0] = __byte_perm(r4[0], r4[1], 0x6420);
-            bv[kk][1][0] = __byte_perm(r4[0], r4[1], 0x7531);
-            bv[kk][0][1] = __byte_perm(r4[2], r4[3], 0x6420);
-            bv[kk][1][1] = __byte_perm(r4[2], r4[3], 0x7531);
+            v_fragments(r4, bv[kk]);
         }
-        int acc[3][2][4];
-#pragma unroll
-        for (int j = 0; j < 3; ++j)
-#pragma unroll
-            for (int par = 0; par < 2; ++par)
-#pragma unroll
-                for (int ii = 0; ii < 4; ++ii) acc[j][par][ii] = 0;
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk)
-#pragma unroll
-            for (int j = 0; j < 3; ++j)
-#pragma unroll
-                for (int par = 0; par < 2; ++par) mma_u8s8(acc[j][par], pa[j][kk], bv[kk][par][0], bv[kk][par][1]);
-#pragma unroll
-        for (int par = 0; par < 2; ++par)
-#pragma unroll
-            for (int ii = 0; ii < 4; ++ii) {
-                const int r = ii >> 1;
-                o[db][par][ii] = fmaf(o[db][par][ii], al[r],
-                                      limbs3(acc[0][par][ii], acc[1][par][ii], acc[2][par][ii], 65536.0f * ps[r],
-                                             256.0f * ps[r], ps[r], LIMB_BIAS * ps[r]));
-            }
+        values_into(pa, bv, al, ps, o[db]);
     }
 }
 
@@ -1059,9 +1028,7 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
 int64_t max_splits(int64_t cap) { return std::max<int64_t>(1, std::min<int64_t>(SPLIT_MAX, (cap + PT - 1) / PT)); }
 // n_q queries' splits: a block of the INT8 kernel takes an SM, so all queries' blocks in one wave
 int decode_splits(int64_t cap, int64_t n_q, int64_t n_kv) {
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = device_sms("qsa_decode_attn");
     return (int) std::max<int64_t>(1, std::min<int64_t>(max_splits(cap), sms / (n_kv * n_q)));
 }
 

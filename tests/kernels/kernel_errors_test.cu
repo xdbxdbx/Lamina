@@ -141,6 +141,15 @@ int main() {
              L.act = 1;
              K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2048, bytes, buf, s);
          }},
+        {"native_expert_grouped, folded with Inkling 2's activation",
+         [&] {
+             K::NativeExpertLayout L = K::native_expert_layout(lamina::GgmlType::TQP5, lamina::GgmlType::TQP5, 2560,
+                                                               640, lamina::GgmlType::Q8_1, lamina::GgmlType::Q8_1);
+             L.had_block = 128;
+             L.act = 1;
+             K::native_expert_grouped(L, nullptr, ids, ids, ids, ids, 1, 1, bytes, 2560 / 32 * 36, bytes, buf, s);
+         }},
+        {"hadamard_rows, 100 values", [&] { K::hadamard_rows(buf, buf, 1, 100, nullptr, s); }},
         {"iq_dequant_f16, 100 values",
          [&] { K::iq_dequant_f16(lamina::GgmlType::IQ4_NL, bytes, 100, (uint16_t*) bytes, s); }},
         {"dequant_f16, no such type", [&] { K::dequant_f16(kBadType, bytes, 0, 1, 256, (uint16_t*) bytes, s); }},

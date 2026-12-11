@@ -1,6 +1,7 @@
 // src/kernels/cuda/qsa_select.cu - see include/lamina/kernels/qsa_select.hpp.
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/order_key.cuh"
+#include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -8,9 +9,7 @@
 
 #include <algorithm>
 #include <cfloat>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace lamina::kernels {
 namespace {
@@ -847,19 +846,16 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 }   // namespace
 
 int64_t qsa_score_grid_blocks() {
-    static std::mutex mu;
-    static std::unordered_map<int, int64_t> of;   // per device (a split prompt path runs this on two)
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const std::lock_guard<std::mutex> lock(mu);
-    int64_t& g = of[dev];
-    if (g == 0) {
-        int sms = 0, per_sm = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_scores_reg_kernel<4>, SCORE_WARPS * 32, 0);
-        g = (int64_t) std::max(sms, 1) * std::max(per_sm, 1) * SCORE_TILE;
-    }
-    return g;
+    static PerDevice<int64_t> of_device;   // (a split prompt path runs this on two)
+    return of_device.get("qsa_score_grid_blocks", [](int) {
+        int per_sm = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_scores_reg_kernel<4>, SCORE_WARPS * 32, 0) !=
+            cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("qsa_score_grid_blocks: the scores kernel's blocks an SM");
+        }
+        return (int64_t) device_sms("qsa_score_grid_blocks") * std::max(per_sm, 1) * SCORE_TILE;
+    });
 }
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -876,19 +872,9 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (nq >= kBatchMinQueries) {
         // one block an SM (the prompt path's GPU), each with the same share of the units
         constexpr int smem = (BATCH_TILE * IDX_DIM + BATCH_QC * QD) * (int) sizeof(float);
-        static std::mutex mu;
-        static std::unordered_map<int, int> sms_of;   // per device (a split prompt path runs this on two)
-        int dev = 0, sms = 0;
-        cudaGetDevice(&dev);
-        {
-            const std::lock_guard<std::mutex> lock(mu);
-            int& n = sms_of[dev];
-            if (n == 0) {
-                cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-                cudaFuncSetAttribute(batch_scores_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-            }
-            sms = n;
-        }
+        static SmemOnce opt_in;
+        opt_in(batch_scores_kernel, smem, "qsa_block_scores");
+        const int sms = device_sms("qsa_block_scores");
         const int64_t units = ((covered + BATCH_TILE - 1) / BATCH_TILE) * ((nq + BATCH_QC - 1) / BATCH_QC);
         const unsigned grid = (unsigned) (units < sms ? units : sms);
         batch_scores_kernel<<<grid, BATCH_T, smem, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
@@ -926,15 +912,19 @@ size_t topk_smem_bytes(int64_t tab_rows, int64_t cap) {
     return (size_t) (tabs > hists ? tabs : hists) * sizeof(int);
 }
 
-// The dynamic shared memory a block of the kernel can have on the current device
+// The dynamic shared memory a block of block_topk_kernel can have on the current device, read once a device
 size_t topk_smem_limit() {
-    int dev = 0, optin = 0;
-    cudaFuncAttributes fa{};
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        cudaFuncGetAttributes(&fa, block_topk_kernel) != cudaSuccess)
-        return 0;
-    return (size_t) optin > fa.sharedSizeBytes ? (size_t) optin - fa.sharedSizeBytes : 0;
+    static PerDevice<size_t> of_device;
+    return of_device.get("qsa_block_topk", [](int dev) {
+        int optin = 0;
+        cudaFuncAttributes fa{};
+        if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+            cudaFuncGetAttributes(&fa, block_topk_kernel) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("qsa_block_topk: the card's shared memory a block");
+        }
+        return (size_t) optin > fa.sharedSizeBytes ? (size_t) optin - fa.sharedSizeBytes : 0;
+    });
 }
 
 }   // namespace
@@ -954,21 +944,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     }
     if (nq <= MT_MAXQ) {
         // the chunks a query: from the capacity, at most what stays resident with the other queries' (the barriers)
-        static std::mutex mu;
-        static std::unordered_map<int, int> resident_of;
-        int dev = 0, resident = 0;
-        cudaGetDevice(&dev);
-        {
-            const std::lock_guard<std::mutex> lock(mu);
-            int& r = resident_of[dev];
-            if (r == 0) {
-                int sms = 0, per_sm = 0;
-                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel, MT_T, 0);
-                r = sms * per_sm;
+        static PerDevice<int> resident_of;
+        const int resident = resident_of.get("qsa_block_topk", [](int) {
+            int per_sm = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_multi_kernel, MT_T, 0) !=
+                cudaSuccess) {
+                (void) cudaGetLastError();
+                cuda_failed("qsa_block_topk: the kernel's blocks an SM");
             }
-            resident = r;
-        }
+            return device_sms("qsa_block_topk") * per_sm;
+        });
         const int64_t want = (max_blocks - 1 + MT_CHUNK - 1) / MT_CHUNK;
         const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, resident / nq}));
         cudaLaunchAttribute coop{};
@@ -989,24 +974,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         }
         return;
     }
-    {
-        // once a device for the largest size asked: a function attribute, not a stream operation (capturable).  Below
-        // 48 KiB too: the default limit counts the kernel's static shared memory, so tables just under 48 KiB pass it
-        static std::mutex mu;
-        static std::unordered_map<int, size_t> set;
-        int dev = 0;
-        cudaGetDevice(&dev);
-        const std::lock_guard<std::mutex> lock(mu);
-        if (set[dev] < smem) {
-            if (smem > topk_smem_limit() ||
-                cudaFuncSetAttribute(block_topk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) !=
-                    cudaSuccess) {
-                (void) cudaGetLastError();   // (a refused attribute's error is this refusal, not the next launch's)
-                refuse("qsa_block_topk: %lld blocks are past this GPU's selection capacity", (long long) max_blocks);
-            }
-            set[dev] = smem;
-        }
-    }
+    // the kernel opted in to all the shared memory a block can have, once a device
+    const size_t limit = topk_smem_limit();
+    if (smem > limit)
+        refuse("qsa_block_topk: %lld blocks are past this GPU's selection capacity", (long long) max_blocks);
+    static SmemOnce opt_in;
+    opt_in(block_topk_kernel, (int) limit, "qsa_block_topk");
     block_topk_kernel<<<(unsigned) nq, TOPK_T, smem, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap,
                                                                               (int) tab_rows, ids);
     const cudaError_t e = cudaGetLastError();

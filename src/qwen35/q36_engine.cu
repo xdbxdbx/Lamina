@@ -26,6 +26,7 @@ using lamina::kernels::gated;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::silu_expf;
 using lamina::kernels::silu_rn;
+using lamina::kernels::warp_dot_f32;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 using lamina::qwen35::kArgBlocks;
@@ -133,13 +134,14 @@ void Engine::group_old(const Layer& L, const int32_t* slot_of, int T, unsigned l
 bool Engine::route_group(const Layer& L, const int32_t* slot_of, int T, int ld) {
     const int Kp = (int) m->top_k;
     grouped_by_route = false;
-    if (!fast_k || T > 8 || m->g.n_expert != K::kRouteA3BExperts || Kp != K::kRouteA3BPicks) return false;
+    if (!fast_k || T > q36k::kRouteGroupTokens || m->g.n_expert != K::kRouteA3BExperts || Kp != K::kRouteA3BPicks)
+        return false;
     if (slot_of)
-        q36k::k_route_group<true><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride,
-                                                             grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+        q36k::k_route_group<true><<<1, dim3(32, q36k::kRouteGroupTokens), 0, st>>>(
+            logits_r, ids, ewts, T, ld, slot_of, L.blobs, L.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
     else
-        q36k::k_route_group<false><<<1, dim3(32, 8), 0, st>>>(logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride,
-                                                              grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+        q36k::k_route_group<false><<<1, dim3(32, q36k::kRouteGroupTokens), 0, st>>>(
+            logits_r, ids, ewts, T, ld, nullptr, L.blobs, L.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
     grouped_by_route = true;
     return true;
 }
@@ -485,8 +487,9 @@ void Engine::ffn_moe(const Layer& L, size_t li, int T, const float* wn, float* h
     const int N = (int) g.n_embd, Kp = (int) m->top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
     // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
     const bool one = T == 1;
-    // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257)
-    // when the fused router follows; the prompt chunks keep the separate products
+    // a decode batch of up to kGemmT rows takes the router and the shared expert's gate in one product too (rows of
+    // 257) when the fused router follows; the prompt chunks keep the separate products
+    static_assert(kGemmT <= q36k::kRouteGroupTokens, "route_group alone reads the rows of 257");
     const bool ext =
         one || (fast_k && std::getenv("LAMINA_Q36_NO_EXT") == nullptr && T <= kGemmT && g.n_expert == 256 && Kp == 8);
     if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);

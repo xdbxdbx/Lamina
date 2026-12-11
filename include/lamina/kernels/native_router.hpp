@@ -13,9 +13,9 @@ inline constexpr int kRoutePrunedExperts = kRouteExperts / 2;
 inline constexpr int kRouteA3BExperts = (int) lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert;
 inline constexpr int kRouteA3BPicks = (int) lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_expert_used;
 
-/// The routings the router kernels of the Flash-Next path (verify_router, the prompt path's route;
-/// native_router_route_multi, their tests' reference) are compiled for: Flash-Next's, its pruned files' and
-/// Qwen4-35B-A3B's.  Calls f(experts, picks) as std::integral_constants; false for another pair.
+/// The routings the router kernels (verify_router, native_router_topk, the prompt path's route) are compiled for:
+/// Flash-Next's, its pruned files' and Qwen4-35B-A3B's.  Calls f(experts, picks) as std::integral_constants; false
+/// for another pair.
 template <class F> bool with_routing(int n_expert, int k, F&& f) {
     using std::integral_constant;
     if (n_expert == kRouteExperts && k == kRoutePicks)
@@ -28,30 +28,20 @@ template <class F> bool with_routing(int n_expert, int k, F&& f) {
     return true;
 }
 
-// Pinned CUDA topk-moe contract for ONE token, 512 experts, top 10, softmax,
-// no selection bias, lower normalization clamp 2^-14, and scale 1.
-// Reads 512 finite F32 logits; writes 10 I32 IDs and 10 F32 weights. Equal
-// computed probabilities select the lower expert index. All spans must be
-// four-byte aligned and outputs disjoint from each other and the input.
-// Requires a nonnull ordered CUDA stream. No allocation or synchronization.
-void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
-// `native_router_top10` for n_tok tokens in one launch: logits (n_tok, 512) -> ids, weights (n_tok, 10).
-void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
-// `native_router_top10_multi` at any of with_routing's routings (n_expert, k): logits (n_tok, n_expert) -> ids, weights
-// (n_tok, k), verify_router's arithmetic at that routing (verify_parity's reference for it at 256 / 10 and 256 / 8,
-// which no engine path routes through here).
-void native_router_route_multi(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
-                               void* stream);
-// The same contract for (n_expert, k) = (512, 10), through the two above, and Qwen3.6-35B-A3B's (256, 8): logits
-// (n_tok, n_expert) -> ids, weights (n_tok, k).
+// Pinned CUDA topk-moe contract, n_tok tokens at one of with_routing's routings (n_expert, k): softmax, no selection
+// bias, lower normalization clamp 2^-14, and scale 1.  Reads (n_tok, n_expert) finite F32 logits; writes (n_tok, k)
+// I32 IDs and F32 weights. Equal computed probabilities select the lower expert index. All spans must be four-byte
+// aligned and outputs disjoint from each other and the input. Requires a nonnull ordered CUDA stream. No allocation
+// or synchronization. verify_router's arithmetic (verify_parity's reference for it).
 constexpr bool native_router_topk_supported(int64_t n_expert, int64_t k) {
-    return (n_expert == kRouteExperts && k == kRoutePicks) || (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
+    return ((n_expert == kRouteExperts || n_expert == kRoutePrunedExperts) && k == kRoutePicks) ||
+           (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
 }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream);
 
 // A verify window layer's router in one kernel: bf16_gemv_fp32_mmvf_multi's logits,
-// native_router_top10_multi's ids and weights (its arithmetic at the other routings too) and doorbell_publish's ring,
+// native_router_topk's ids and weights and doorbell_publish's ring,
 // bitwise, and verify_hit_plan's plan.  The forms of x are written while the logits run (with `xq1`, its q8_1 rows
 // bitwise quantize_q8_1_rows' and its Q8_K rows ggml's quantize_row_q8_K's); the ids and weights (and their mapped
 // copies) once every token's logits are in; then the sequence number; then the plan.  The routings (n_expert, k):

@@ -77,6 +77,7 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
 // nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
 // pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
+static_assert(native_q8_1_il_cp(kMmvqMaxCols) >= kMmvqMaxCols, "the interleaved copy holds a window's columns");
 /// The copy's alignment: its readers load 8 and 16 bytes at a time
 inline constexpr std::size_t kQ81IlAlign = 16;
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);

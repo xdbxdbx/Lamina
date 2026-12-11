@@ -36,8 +36,8 @@
 namespace lamina::kernels {
 namespace {
 template <bool SCALED>
-__global__ void apply(const float* x, float* out, int rows, int width, int n_rot, float theta_scale,
-                      const int* positions, const int32_t* mtab, int heads, int pos_stride, RopeKernelArgs k) {
+__global__ void apply(const float* x, float* out, int rows, int width, int n_rot, const int* positions,
+                      const int32_t* mtab, int heads, int pos_stride, RopeKernelArgs k) {
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows || pair >= width / 2) return;
@@ -51,7 +51,7 @@ __global__ void apply(const float* x, float* out, int rows, int width, int n_rot
         return;
     }
     float c, s;
-    rope_cs<SCALED>(k, theta_scale, mrope_pos(mtab, position, pair), pair, c, s);
+    rope_cs<SCALED>(k, mrope_pos(mtab, position, pair), pair, c, s);
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
     out[start + pair] = a * c - b * s;
     out[start + pair + n_rot / 2] = a * s + b * c;
@@ -84,17 +84,15 @@ void native_rope_apply_tokens(const float* x, float* out, int rows, int head_dim
         spans_overlap({positions, pos_bytes}, {x, bytes})) {
         throw std::invalid_argument("native RoPE buffers partially overlap");
     }
-    // Match pinned host-side float powf before device fast powf/trigonometry.
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const dim3 grid((head_dim / 2 + 127) / 128, rows);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (rope_scaled(scaling))
-        apply<true><<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table(), heads,
-                                          pos_stride, k);
+        apply<true>
+            <<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, positions, mrope_table(), heads, pos_stride, k);
     else
-        apply<false><<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, theta_scale, positions, mrope_table(), heads,
-                                           pos_stride, k);
+        apply<false>
+            <<<grid, 128, 0, st>>>(x, out, rows, head_dim, n_rot, positions, mrope_table(), heads, pos_stride, k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_rope_apply: %s", cudaGetErrorString(error));
 }

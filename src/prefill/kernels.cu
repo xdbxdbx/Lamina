@@ -485,14 +485,13 @@ constexpr int kRopeRot = (int) lamina::core::kCompiledGeometry.n_rot, kRopePairs
 static_assert(lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B].n_rot == kRopeRot, "one rotation width");
 template <bool SCALED>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-                            float theta_scale, const int32_t* __restrict__ mtab, lamina::kernels::RopeKernelArgs k) {
+                            const int32_t* __restrict__ mtab, lamina::kernels::RopeKernelArgs k) {
     const int64_t row = blockIdx.x;   // t * heads + h
     const int pair = threadIdx.x;     // 0 .. kRopePairs - 1
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    lamina::kernels::rope_cs<SCALED>(k, theta_scale, lamina::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
-                                     s);
+    lamina::kernels::rope_cs<SCALED>(k, lamina::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c, s);
     const float a = p[pair], b = p[pair + kRopePairs];
     p[pair] = a * c - b * s;
     p[pair + kRopePairs] = a * s + b * c;
@@ -1160,13 +1159,11 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     using namespace lamina::kernels;
     if (T <= 0) return;
     const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
-    const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) kRopeRot);
     const RopeKernelArgs k = scaling.kernel_args(kRopeRot);
     const unsigned grid = (unsigned) (T * heads);
     const cudaStream_t st = (cudaStream_t) stream;
-    if (rope_scaled(scaling))
-        rope_kernel<true><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, table, k);
-    else rope_kernel<false><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, table, k);
+    if (rope_scaled(scaling)) rope_kernel<true><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, table, k);
+    else rope_kernel<false><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, table, k);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) {

@@ -367,7 +367,7 @@ int test_mmvf_multi(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the top-10 router: one launch per token  vs  native_router_top10_multi
+// ---- the top-10 router: one launch per token  vs  one for them all (native_router_topk)
 int test_router_multi(std::mt19937& rng, cudaStream_t s) {
     int bad = 0;
     for (int n_tok = 1; n_tok <= 8; ++n_tok) {
@@ -381,8 +381,8 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
         int32_t *d_ia = dev<int32_t>((size_t) n_tok * 10), *d_ib = dev<int32_t>((size_t) n_tok * 10);
         up(d_l, logits);
         for (int t = 0; t < n_tok; ++t)
-            lamina::kernels::native_router_top10(d_l + t * 512, d_ia + t * 10, d_wa + t * 10, s);
-        lamina::kernels::native_router_top10_multi(d_l, d_ib, d_wb, n_tok, s);
+            lamina::kernels::native_router_topk(d_l + t * 512, d_ia + t * 10, d_wa + t * 10, 512, 10, 1, s);
+        lamina::kernels::native_router_topk(d_l, d_ib, d_wb, 512, 10, n_tok, s);
         check(cudaStreamSynchronize(s), "router");
         int b = bitwise_diff(down(d_wa, (size_t) n_tok * 10), down(d_wb, (size_t) n_tok * 10), "router weights");
         if (down(d_ia, (size_t) n_tok * 10) != down(d_ib, (size_t) n_tok * 10)) {
@@ -397,8 +397,7 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
 }
 
 // ---- a layer's router: the gemv, the top K, doorbell_publish and verify_hit_plan  vs  verify_router, at a routing of
-// with_routing's (NE experts, K a token) on rows of N; the top K's reference native_router_top10_multi (512 / 10), the
-// qwen35 path's native_router_topk (256 / 8), native_router_route_multi (another)
+// with_routing's (NE experts, K a token) on rows of N; the top K's reference native_router_topk
 int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 512, int K = 10) {
     const int slots = 300;
     const lamina::kernels::PlanLayout at{8 * K};
@@ -456,9 +455,7 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             }
             // the kernels verify_router stands in for
             lamina::kernels::bf16_gemv_fp32_mmvf_multi(d_x, d_w, d_logits[0], N, NE, n_tok, s);
-            if (NE == 512) lamina::kernels::native_router_top10_multi(d_logits[0], d_ids[0], d_wts[0], n_tok, s);
-            else if (K == 8) lamina::kernels::native_router_topk(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
-            else lamina::kernels::native_router_route_multi(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
+            lamina::kernels::native_router_topk(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
             lamina::kernels::doorbell_publish(d_x, d_ids[0], d_wts[0], (int64_t) n_tok * N, (int64_t) n_tok * K, m_x[0],
                                               m_ids[0], m_w[0], m_seq[0], s);
             lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, s);

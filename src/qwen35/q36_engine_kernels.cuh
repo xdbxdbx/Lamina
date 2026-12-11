@@ -84,20 +84,12 @@ __global__ void k_moe_out(float* x, const float* parts, const int32_t* prow, con
 /// `dab` [T][2 HV]: the adapters' deltas of the products, added before the epilogues (null: none).
 __global__ void k_gdn_ab(const float* Wa, const float* Wb, const float* x, const float* dt, const float* ssm_a,
                          float* alpha, float* beta, int n_in, int HV, const float* dab) {
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int o = blockIdx.x * kGemvRows + warp;
+    const int o = blockIdx.x * kGemvRows + threadIdx.x / 32;
     if (o >= 2 * HV) return;
     const bool isb = o >= HV;
     const int r = isb ? o - HV : o;
-    const float4* wr = (const float4*) ((isb ? Wb : Wa) + (size_t) r * n_in);
-    const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
-    float acc = 0.f;
-    for (int i = lane; i < n_in / 4; i += 32) {
-        const float4 a = wr[i], b = xr[i];
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    acc = warp_sum(acc);
-    if (lane != 0) return;
+    float acc = warp_dot_f32((isb ? Wb : Wa) + (size_t) r * n_in, x + (size_t) blockIdx.y * n_in, n_in);
+    if (threadIdx.x % 32 != 0) return;
     if (dab != nullptr) acc += dab[(size_t) blockIdx.y * 2 * HV + o];
     if (isb) beta[(size_t) blockIdx.y * HV + r] = sigmoid_expf(acc);
     else alpha[(size_t) blockIdx.y * HV + r] = softplus(acc + dt[r]) * ssm_a[r];
@@ -109,18 +101,10 @@ __global__ void k_swiglu(const float* g, const float* u, float* h, int64_t n) {
 /// y[t][o] = W[o] . x[t] for f32 W [n_out][n_in], n_in a multiple of 128: one warp per row, float4 loads, 8 rows per
 /// block (grid (ceil(n_out / 8), T)).
 __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out) {
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int o = blockIdx.x * kGemvRows + warp;
+    const int o = blockIdx.x * kGemvRows + threadIdx.x / 32;
     if (o >= n_out) return;
-    const float4* wr = (const float4*) (W + (size_t) o * n_in);
-    const float4* xr = (const float4*) (x + (size_t) blockIdx.y * n_in);
-    float acc = 0.f;
-    for (int i = lane; i < n_in / 4; i += 32) {
-        const float4 a = wr[i], b = xr[i];
-        acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
+    const float acc = warp_dot_f32(W + (size_t) o * n_in, x + (size_t) blockIdx.y * n_in, n_in);
+    if (threadIdx.x % 32 == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
 unsigned rows8(int n) { return (unsigned) ((n + (kGemvRows - 1)) / kGemvRows); }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
