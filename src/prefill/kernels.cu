@@ -1156,16 +1156,17 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
     check("rms_rows");
 }
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-          const lamina::kernels::RopeScaling& scaling, void* stream) {
+          const lamina::kernels::RopeScaling& scaling, void* stream, const int32_t* mrope) {
     using namespace lamina::kernels;
     if (T <= 0) return;
+    const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / (float) kRopeRot);
     const RopeKernelArgs k = scaling.kernel_args(kRopeRot);
     const unsigned grid = (unsigned) (T * heads);
     const cudaStream_t st = (cudaStream_t) stream;
     if (rope_scaled(scaling))
-        rope_kernel<true><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
-    else rope_kernel<false><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
+        rope_kernel<true><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, table, k);
+    else rope_kernel<false><<<grid, kRopePairs, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, table, k);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) {

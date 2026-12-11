@@ -152,8 +152,8 @@ public:
     lamina::core::ExpertSource* srcp = nullptr;
     uint64_t ple_ram = 0;   // --ple-io ram: the PLE table's bytes in RAM beside the arena
     lamina::core::MtpDrafter mtp;
-    /// --batch: a lane, one more session beside `ss` (make_lanes), with --batch-mtp its own drafter over the draft
-    /// layer's weights, and its copy of a lane window's final rows it drafts from
+    /// --batch: a lane, one more session beside `ss` (make_lanes), with the draft layer its own drafter over that
+    /// layer's weights, and its copy of a window's final rows it drafts from
     struct Lane {
         lamina::core::DeviceBuffer buf;   // the session's arena
         lamina::core::SessionState ss;
@@ -165,6 +165,8 @@ public:
         lamina::core::DeviceBuffer positions;
     };
     std::vector<std::unique_ptr<Lane>> lanes;   // (after the drafter: theirs borrow its weights, and go first)
+    /// --batch with the draft layer: `mtp`'s own copy of a window's final rows (MtpDrafter::own_rows), as a lane's
+    lamina::core::DeviceBuffer mtp_rows;
     std::optional<lamina::kernels::cpu::CorePlacement> placement;
     std::optional<lamina::kernels::cpu::ExpertPool> pool;
     std::optional<lamina::kernels::cpu::HostPin> host_pin;   // the core the workers leave it

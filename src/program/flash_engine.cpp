@@ -182,9 +182,8 @@ void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
 }
 
 int FlashEngine::start() {
-    // --window-exact: every window's projections on the dp4a kernels, a row's values those of a window of one (the
-    // process's setting, which an earlier run in lamina's process may have left otherwise)
-    lamina::kernels::native_mmvq_il_tensor_cores(!o.window_exact);
+    // --window-exact: every window's projections on the dp4a kernels, a row's values those of a window of one
+    // (Verifier::set_exact_rows, SplitHead::set_tensor_cores)
     if (o.window_exact)
         std::fprintf(stderr, "lamina: --window-exact: each window row computed as alone (no tensor-core products, a "
                              "query's attention a launch of its own); slower, for tests\n");
@@ -863,9 +862,9 @@ int FlashEngine::load_drafter() {
     return 0;
 }
 
-// --batch: the lanes, each a session carved as `ss` (its own GDN, QSA, indexer and PLE state) and with --batch-mtp a
-// drafter of its own over the draft layer's weights; each made for its lane (the elastic K/V's owner) at the least
-// first mapping, the cells growing with the others'.  More lanes than a window has rows are said and run as many; lanes
+// --batch: the lanes, each a session carved as `ss` (its own GDN, QSA, indexer and PLE state) and with the draft layer
+// a drafter of its own over its weights; each made for its lane (the elastic K/V's owner) at the least first mapping,
+// the cells growing with the others'.  More lanes than a window has rows are said and run as many; lanes
 // that do not fit end the start.
 int FlashEngine::make_lanes() {
     int n = o.batch;
@@ -885,21 +884,26 @@ int FlashEngine::make_lanes() {
         n = most;
     }
     if (n < 2) return 0;
-    const bool drafts = o.batch_mtp && !rv.mtp.empty();
+    // every session can read a prompt and decode alone, so each has a drafter where the layer is loaded; --batch-mtp
+    // has the lanes draft in their windows too
+    const bool drafts = !rv.mtp.empty();
     if (o.batch_mtp && !drafts)
         std::fprintf(stderr, "lamina: --batch-mtp needs the draft layer: each lane verifies its token alone\n");
     size_t free0 = 0, total = 0;
     lamina::core::device_mem_info(&free0, &total);
-    const int64_t init = lamina::core::qsa_kv_elastic_init();
-    lamina::core::qsa_set_kv_elastic(kv_elastic, 1);   // (a lane's states map their least at first)
+    const size_t rows_bytes = (size_t) o.max_window() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
+    if (drafts && !mtp_rows.alloc(rows_bytes)) {   // the engine's own session's drafter's copy of its rows
+        std::fprintf(stderr, "lamina: the draft layer's rows for --batch do not fit\n");
+        return 1;
+    }
     bool ok = true;
     for (int i = 0; i < n && ok; ++i) {
         auto L = std::make_unique<Lane>();
-        lamina::core::qsa_set_kv_elastic_owner(i);
+        const lamina::core::KvOwner owner{i, 1};   // (a lane's states map their least at first)
         if (!L->buf.alloc(lamina::core::session_bytes(g, rv.max_context))) {
             std::fprintf(stderr, "lamina: lane %d's session does not fit\n", i);
             ok = false;
-        } else if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, L->buf.get(), L->ss) == 0) {
+        } else if (lamina::core::session_init(g, rv.max_context, g.n_expert_used, L->buf.get(), L->ss, owner) == 0) {
             std::fprintf(stderr, "lamina: lane %d's session_init failed\n", i);
             L->free.emplace(L->ss);
             ok = false;
@@ -909,7 +913,7 @@ int FlashEngine::make_lanes() {
             L->ss.ple.hist = L->ss.ple_hist;
             lamina::core::session_zero(L->ss, g, main_cs);
             const size_t pos_bytes = mrope_host.size() * sizeof(int32_t);
-            if (!L->rows.alloc((size_t) o.max_window() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float))) {
+            if (!L->rows.alloc(rows_bytes)) {
                 std::fprintf(stderr, "lamina: lane %d's rows do not fit\n", i);
                 ok = false;
             } else if (pos_bytes > 0 &&
@@ -919,7 +923,7 @@ int FlashEngine::make_lanes() {
                 ok = false;
             } else if (drafts) {
                 L->mtp = std::make_unique<lamina::core::MtpDrafter>();
-                if (!L->mtp->load_lane(mtp, L->ss, err)) {
+                if (!L->mtp->load_lane(mtp, L->ss, owner, L->positions.as<int32_t>(), err)) {
                     std::fprintf(stderr, "lamina: lane %d: %s\n", i, err.c_str());
                     ok = false;
                 }
@@ -927,8 +931,6 @@ int FlashEngine::make_lanes() {
         }
         lanes.push_back(std::move(L));
     }
-    lamina::core::qsa_set_kv_elastic_owner(-1);
-    lamina::core::qsa_set_kv_elastic(kv_elastic, init);
     // a lane that does not fit ends the start: its elastic ranges, once reserved, would grow with every other state's
     if (!ok) {
         std::fprintf(stderr,
@@ -2200,6 +2202,7 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
         }();
         const bool on = head_peer && lamina::core::PeerLinks::get().reaches(split_head->device(), rv.main_gpu);
         split_head->set_source(on ? ver.head_mixed() : nullptr);
+        split_head->set_tensor_cores(!o.window_exact);
         ver.set_head_peer(on);
     }
     return !use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err);

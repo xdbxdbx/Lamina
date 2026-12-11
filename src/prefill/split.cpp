@@ -92,8 +92,8 @@ struct PromptSplit::Impl {
     Prefill* p1 = nullptr;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* geo = nullptr;
-    core::SessionState* ss = nullptr;
-    core::MtpDrafter* mtp = nullptr;
+    core::SessionState* ss = nullptr;   // the prompt's session on the main GPU (begin's; init's until then)
+    core::MtpDrafter* mtp = nullptr;    // ... and its draft layer
     int64_t max_chunk = 0;
     int main = 0;
     lamina::kernels::QsaShapes shapes;
@@ -802,8 +802,16 @@ uint64_t PromptSplit::bytes_for(int stage, int64_t chunk, int64_t cells) const {
 }
 
 bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64_t pos0, int64_t cells,
-                        bool checkpoints, std::string& err) {
+                        bool checkpoints, const Prefill::Session& at, std::string& err) {
     Impl& m = *impl_;
+    if (at.ss == nullptr || (at.draft == nullptr) != (m.mtp == nullptr)) {
+        err = "prompt split: a session with a draft layer where init had one";
+        return false;
+    }
+    if (!m.on) {
+        m.ss = at.ss;
+        m.mtp = at.draft;
+    }
     if (m.on) {
         err = "prompt split: begin twice";
         return false;

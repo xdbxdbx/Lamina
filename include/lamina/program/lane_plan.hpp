@@ -55,18 +55,4 @@ inline std::vector<LaneShare> plan_lanes(const std::vector<LaneWant>& wants, int
     return out;
 }
 
-/// The lane a BGEN takes (an engine session, not the server's slot number): of the lanes not decoding, the one holding
-/// the longest start of the prompt (`held[i]`: its cells that match, 0: none), else the one used longest ago
-/// (`used[i]`: the time it was last used, 0 never); -1 when every lane decodes.
-inline int pick_lane(const std::vector<bool>& busy, const std::vector<long long>& held,
-                     const std::vector<unsigned long long>& used) {
-    int best = -1, lru = -1;
-    for (int i = 0; i < (int) busy.size(); ++i) {
-        if (busy[(size_t) i]) continue;
-        if (held[(size_t) i] > 0 && (best < 0 || held[(size_t) i] > held[(size_t) best])) best = i;
-        if (lru < 0 || used[(size_t) i] < used[(size_t) lru]) lru = i;
-    }
-    return best >= 0 ? best : lru;
-}
-
 }   // namespace lamina::program

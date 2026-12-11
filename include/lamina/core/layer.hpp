@@ -61,10 +61,16 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
+/// Whose an elastic state is (the elastic K/V, below): the session it is made for (-1: the engine's own; an engine
+/// with several sessions, its index), and the cells it maps at first (0: qsa_kv_elastic_init()).
+struct KvOwner {
+    int session = -1;
+    int64_t init_cells = 0;
+};
 /// A QSA state's bytes in its arena for `max_cells` cells, and the state carved from `base`.  `kv`: the K/V format.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        KvFormat kv = qsa_kv_format());
+                        KvFormat kv = qsa_kv_format(), KvOwner owner = {});
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
@@ -109,12 +115,8 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
-/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`).
+/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`; a state's KvOwner can say fewer).
 int64_t qsa_kv_elastic_init();
-/// The session the elastic states made from here on belong to (-1: the engine's own; a lane's index): set before a
-/// lane's session and drafter state are made.  Today a tag (every elastic state grows together); per-session growth
-/// reads it.
-void qsa_set_kv_elastic_owner(int session);
 /// Cells every elastic state can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells();
 /// Chunks still to map for every elastic state to hold `cells` cells.

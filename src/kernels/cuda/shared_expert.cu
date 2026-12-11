@@ -68,7 +68,7 @@ void shared_expert_gate_rows(float* out, float* g, int64_t n_embd, int n_tok, vo
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                          float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream,
-                         void* gate_stream) {
+                         void* gate_stream, bool tensor_cores) {
     if (n_tok < 1 || n_tok > kMmvqMaxCols || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
         !gate_stream)
         refuse("shared_expert_multi: needs 1..%d tokens, native weights and gate, scratch and streams", kMmvqMaxCols);
@@ -84,7 +84,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     }
     auto proj = [&](int type, const void* w, float* y) {
         if (type == GgmlType::BF16) bf16_gemv_fp32_mmvf_multi(x, (const uint16_t*) w, y, n_embd, n_ff, n_tok, stream);
-        else if (il) native_mmvq_il(type, w, nw.q8_1, nw.q8_1_il, y, (int) n_embd, (int) n_ff, n_tok, stream);
+        else if (il)
+            native_mmvq_il(type, w, nw.q8_1, nw.q8_1_il, y, (int) n_embd, (int) n_ff, n_tok, stream, tensor_cores);
         else native_mmvq(type, w, nw.q8_1, y, (int) n_embd, (int) n_ff, n_tok, stream);
     };
     if (bf_gate && bf_up) {

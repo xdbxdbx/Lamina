@@ -157,6 +157,9 @@ public:
         int a = 0;
         int max_drafts = 0;
         float min_p = 0.0f;
+        /// The window's final residuals of row 0 on (device), where they are not the ones the drafter is bound to:
+        /// copied there first (null: they are)
+        const float* rows = nullptr;
     };
     /// Round `r`: the catch-up over the cells up to row a (the rejected rows' cells are written by the draft chain or
     /// the next round before anything reads them), then the draft chain from row a at cells p+a+1 ... into `drafts`
@@ -167,13 +170,23 @@ public:
     int draft(const Round& r, int32_t* drafts, float* probs, std::string& err);
     /// A prompt window's catch-up alone: the layer's front over its T cells from `p` (their K/V) from the window's
     /// final residuals and `tokens` as a round reads them, and no draft (the prompt's own tokens come next)
-    bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err);
+    /// (`rows`: as Round::rows)
+    bool catch_up(const int32_t* tokens, int64_t p, int T, const float* rows, std::string& err);
 
-    /// A lane's drafter (--batch-mtp): the draft layer `from` has loaded, its weights, experts and draft head
-    /// borrowed (`from` outlives this), and of its own the K/V state for `ss`'s cells, the buffers, the streams and the
-    /// graphs.  Then, once `from` is bound, bind_lane: the lane's copy of a window's final residuals it drafts from.
-    bool load_lane(const MtpDrafter& from, SessionState& ss, std::string& err);
-    bool bind_lane(const float* window_R, std::string& err);
+    /// Another session's drafter: the draft layer `from` has loaded, its weights, experts and draft head borrowed
+    /// (`from` outlives this), and of its own the K/V state for `ss`'s cells (its elastic K/V `owner`'s), the buffers,
+    /// the streams and the graphs, which rotate its cells by `positions` (the session's table, mrope.hpp; null: the
+    /// process's).  Then, once `from` is bound, bind_lane: the session's copy of a window's final residuals it drafts
+    /// from (own_rows).
+    bool load_lane(const MtpDrafter& from, SessionState& ss, KvOwner owner, const int32_t* positions, std::string& err);
+    bool bind_lane(float* rows, std::string& err);
+    /// The drafter's own copy of a window's final residuals (max_t rows), which a round's or catch-up's rows are copied
+    /// into (Round::rows), in place of the window's own: before capture_all.  An engine whose sessions decode together
+    /// gives each drafter one, its first session's too.
+    void own_rows(float* rows) {
+        own_rows_ = rows;
+        window_R_ = rows;
+    }
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
     /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
@@ -219,7 +232,7 @@ private:
     /// load's steps: the weights (load_folder, load_nextn or load_file, then mtp_tensors_problem), the layer's own
     /// K/V, the graphs' buffers (carve: their layout in one arena)
     bool load_weights(const std::string& path, uint64_t& dense_bytes, std::string& err);
-    bool make_state(std::string& err);
+    bool make_state(std::string& err, KvOwner owner = {});
     bool make_buffers(int64_t window, std::string& err);
     void carve(Bump& b);
     /// A dense tensor on its way to VRAM: the name and kind the layer reads it by, its shape, its bytes
@@ -274,6 +287,10 @@ private:
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
+    float* own_rows_ = nullptr;            // own_rows: window_R_ is it
+    const int32_t* positions_ = nullptr;   // load_lane's table (null: the process's)
+    /// `rows` (Round::rows) into own_rows_, T rows of them; false with `err`
+    bool take_rows(const float* rows, int T, std::string& err);
     int max_t_ = 0;
     bool pass_ = false;   // a sampled request: the drafts' chances to pass (set_sampling)
     uint64_t pass_seed_ = 0;

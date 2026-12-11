@@ -272,7 +272,7 @@ bool MtpDrafter::load_weights(const std::string& path, uint64_t& dense_bytes, st
 }
 
 // The layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format), zeroed
-bool MtpDrafter::make_state(std::string& err) {
+bool MtpDrafter::make_state(std::string& err, KvOwner owner) {
     const ModelGeometry& g = *g_;
     const int64_t max_cells = ss_->qsa_states[0].max_cells;
     const uint64_t sb = qsa_state_bytes(g, max_cells, qsa_draft_kv_format());
@@ -280,7 +280,7 @@ bool MtpDrafter::make_state(std::string& err) {
         err = "mtp: the K/V state does not fit";
         return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format()) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format(), owner) == 0) {
         err = "mtp: state init failed";
         return false;
     }
@@ -819,7 +819,8 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     return true;
 }
 
-bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string& err) {
+bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, KvOwner owner, const int32_t* positions,
+                           std::string& err) {
     if (from.g_ == nullptr || from.dense_ == nullptr || from.experts_ == nullptr || from.wsrc_ != &from) {
         err = "mtp: a lane's drafter needs the loaded draft layer";
         return false;
@@ -831,7 +832,8 @@ bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string
     tensors_ = from.tensors_;
     blob_ = from.blob_;
     nat_ = from.nat_;
-    if (!make_state(err) || !make_buffers(from.window_, err)) return false;
+    positions_ = positions;
+    if (!make_state(err, owner) || !make_buffers(from.window_, err)) return false;
     if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
         !sh_fork_.create(cudaEventDisableTiming) || !sh_join_.create(cudaEventDisableTiming)) {
         err = "mtp: streams";
@@ -840,7 +842,7 @@ bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string
     return true;
 }
 
-bool MtpDrafter::bind_lane(const float* window_R, std::string& err) {
+bool MtpDrafter::bind_lane(float* rows, std::string& err) {
     const MtpDrafter& w = *wsrc_;
     if (&w == this || w.head_ == nullptr) {
         err = "mtp: a lane's drafter binds after the draft layer's own bind";
@@ -850,7 +852,7 @@ bool MtpDrafter::bind_lane(const float* window_R, std::string& err) {
     head_ = w.head_;
     n_vocab_ = w.n_vocab_;
     n_dvocab_ = w.n_dvocab_;
-    window_R_ = window_R;
+    own_rows(rows);
     if (w.proxy_ != nullptr && proxy_scratch_ == nullptr) {   // the 2-bit copy's scratch is a round's own
         const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
         if (!proxy_scratch_.alloc(sb) || cudaMemset(proxy_scratch_, 0, sb) != cudaSuccess) {
@@ -1006,7 +1008,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
     // the keys' norm and rope, the T tokens' heads in one launch (token t's positions at pos + t * NH)
     native_qsa_norm_rope_tokens(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS,
-                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs);
+                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs, positions_);
     qsa_kv_append_steps(st_, g, step, kStepCount, kcur_, vcur_, T, cs);
     return true;
 }
@@ -1026,7 +1028,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     // the queries out of the projection's rows (a head's queries, then its gate logits), normed and rotated in one
     // launch
     native_qsa_norm_rope_tokens(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH),
-                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs);
+                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs, positions_);
     const QsaAttnPools pools = qsa_attn_pools(st_);
     if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
     qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);
@@ -1249,12 +1251,26 @@ void MtpDrafter::stage_cell(int row, int64_t cell) {
     for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
 }
 
-bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) {
+bool MtpDrafter::take_rows(const float* rows, int T, std::string& err) {
+    if (rows == nullptr || rows == window_R_) return true;
+    if (own_rows_ == nullptr) {
+        err = "mtp: rows other than the bound ones need own_rows";
+        return false;
+    }
+    const size_t bytes = (size_t) T * (size_t) g_->hc * (size_t) g_->n_embd * sizeof(float);
+    if (cudaMemcpyAsync(own_rows_, rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = std::string("mtp: a window's rows: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, const float* rows, std::string& err) {
     if (T < 1 || T > max_t_) {
         err = "mtp: a catch-up's rows are out of range";
         return false;
     }
-    if (!capture_front(T, err)) return false;
+    if (!capture_front(T, err) || !take_rows(rows, T, err)) return false;
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = tokens[t];
         stage_cell(t, p + t);
@@ -1277,7 +1293,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     // the accepted rows' K/V and row a's layer: no read reaches a cell past the one being drafted, and the chain or the
     // next round writes the rejected rows' cells first
     const int T = a + 1;
-    if (!capture_round(T, err)) return -1;
+    if (!capture_round(T, err) || !take_rows(r.rows, T, err)) return -1;
     const Clock::time_point t0 = Clock::now();
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = r.tokens[t];

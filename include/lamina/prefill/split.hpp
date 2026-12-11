@@ -93,8 +93,10 @@ public:
     /// copied from the main GPU's (on its thread, while the first chunk runs there); `first` then runs the layers
     /// before the first stage's and hands each chunk on.  `checkpoints`: the prompt cache may checkpoint at the end of
     /// a run() call (`ran` says when it has decided).
+    /// `at`: the session the prompt is read in, as `first.run` reads it (its draft layer one whenever init's was); the
+    /// stages rotate by their GPUs' own tables, which hold the prompt's positions.
     bool begin(const std::vector<Region>& regions, int64_t chunk, int64_t pos0, int64_t cells, bool checkpoints,
-               std::string& err);
+               const Prefill::Session& at, std::string& err);
     /// Before the first stage's run() with marks (Prefill::set_marks): the same positions and buffers.  Each stage
     /// saves its layers' state at one as it passes it: a mark inside its chunk as its prompt path's, one at its
     /// chunk's end after that chunk.  false: a stage's GPU has no VRAM for them (Prefill::reserve_marks): none taken.

@@ -75,7 +75,6 @@ void bind_kv_arrays(QsaState& st, const std::vector<uint8_t*>& a) {
 // its K/V arrays and the indexer's pooled keys.
 bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
-int g_kv_elastic_owner = -1;   // (qsa_set_kv_elastic_owner) the session the next states are made for
 struct ElasticPool {
     VmmRange range;
     int owner = -1;   // the session it was made for: -1 the engine's own, else a lane
@@ -209,20 +208,21 @@ void carve_prompt_state(Bump& b, const QsaShapes& s, int64_t max_cells, int64_t 
 
 /// The elastic K/V of a state: its arrays, then the indexer's pooled keys (a row per idx_block cells, and two past the
 /// last), each at a chunk boundary of the state's own range, the first cells mapped
-bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
+bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st, KvOwner owner) {
     if (s.page_size % s.idx_block != 0) {
         std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
         return false;
     }
     auto pool = std::make_unique<ElasticPool>();
-    pool->owner = g_kv_elastic_owner;
+    pool->owner = owner.session;
     pool->n_pages = pages;
     pool->page_size = s.page_size;
     for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
         pool->add((uint64_t) s.n_head_kv * s.page_size * row);
     const uint64_t key = (uint64_t) s.idx_dim * 4;
     pool->add((uint64_t) (s.page_size / s.idx_block) * key, 2 * key);
-    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
+    if (!pool->range.reserve(pool->bytes()) ||
+        !pool_grow(*pool, owner.init_cells > 0 ? owner.init_cells : g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
         std::fprintf(stderr, "lamina: the elastic K/V could not reserve or map its pools\n");
         return false;
     }
@@ -255,7 +255,6 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
-void qsa_set_kv_elastic_owner(int session) { g_kv_elastic_owner = session; }
 int64_t qsa_kv_elastic_init() { return g_kv_elastic_init; }
 int64_t qsa_kv_elastic_cells() {
     int64_t cells = std::numeric_limits<int64_t>::max();
@@ -312,7 +311,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv)
     carve_state(count, qsa_shapes(g), max_cells, st);
     return count.used;
 }
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvFormat kv) {
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvFormat kv,
+                        KvOwner owner) {
     const QsaShapes s = qsa_shapes(g);
     const int64_t pages = kv_pages(max_cells, s);
     st = QsaState{};
@@ -322,7 +322,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     Bump b;
     b.base = (uint8_t*) base;
     carve_state(b, s, max_cells, st);
-    if (g_kv_elastic && !elastic_kv(s, pages, st)) return 0;
+    if (g_kv_elastic && !elastic_kv(s, pages, st, owner)) return 0;
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
     return write_page_table(st.page_table, pages, 0, nullptr) ? b.used : 0;

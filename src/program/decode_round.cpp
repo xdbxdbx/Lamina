@@ -10,13 +10,18 @@ DecodeRound::DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& 
                          lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
                          const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every, bool use_mtp)
     : window((size_t) o.max_window()), outv((size_t) o.max_window()), drafts((size_t) o.max_window(), 0),
-      ldrafts((size_t) o.max_window(), 0), ver_(ver), mtp_(mtp), drive_(drive), lookup_(lookup), rounds_(rounds),
+      ldrafts((size_t) o.max_window(), 0), ver_(ver), mtp_(&mtp), drive_(drive), lookup_(lookup), rounds_(rounds),
       eos_ids_(eos_ids), W_(o.max_window()), S_(o.spec), spec_lookup_(o.spec_lookup), adapt_every_(adapt_every),
       max_context_(max_context), use_mtp_(use_mtp) {}
 
 DecodeRound::~DecodeRound() {
     drive_.join_adapt();
-    mtp_.on_draft = nullptr;
+    mtp_->on_draft = nullptr;
+}
+
+void DecodeRound::set_drafter(lamina::core::MtpDrafter& mtp) {
+    mtp_->on_draft = nullptr;
+    mtp_ = &mtp;
 }
 
 void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r) {
@@ -27,7 +32,7 @@ void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRul
     first_window = true;
     produced = 0;
     lk = 0;
-    mtp_.on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
+    mtp_->on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
         if (lk == 0 && keeps) ver_.ple_ahead(j + 1, tok);
     };
 }
@@ -106,7 +111,8 @@ DecodeRound::Step DecodeRound::step(std::string& err) {
         for (int i = 0; i < T - 1; ++i) outv[(size_t) i] = (int32_t) r_.first[i + 1];
     bool drafted = true;
     if (!eos && produced < max_new && use_mtp_) {   // (no layer: kept stays 0)
-        const int k = mtp_.draft({outv.data(), p, a, lk > 0 ? 1 : S_ - 1, r_.min_p}, drafts.data(), r_.dprob, err);
+        const int k = mtp_->draft({outv.data(), p, a, lk > 0 ? 1 : S_ - 1, r_.min_p, ver_.final_R_all()}, drafts.data(),
+                                  r_.dprob, err);
         drafted = k >= 0;
         if (drafted) kept = k;
     }

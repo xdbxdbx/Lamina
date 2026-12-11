@@ -77,7 +77,8 @@ int GenerateMode::prompt() {
             const int64_t b = a < cut ? cut : n_batched;
             run_at = a;
             run_chunks = 0;
-            if ((split_on && !psplit.begin(pbuf.split_regions, chunk, a, n_batched, false, err)) ||
+            if ((split_on &&
+                 !psplit.begin(pbuf.split_regions, chunk, a, n_batched, false, {&ss, nullptr, prefill.draft}, err)) ||
                 !prefill.run(o.tokens.data() + a, b - a, a, err) || (split_on && !psplit.finish(err))) {
                 std::fprintf(stderr, "lamina: %s\n", err.c_str());
                 return 1;
