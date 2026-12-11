@@ -1,0 +1,62 @@
+# A test release of the integration branch, by hand: the Windows x64 CUDA build (build.yml) published as a prerelease of
+# this repository, tagged lanes-<the commit's short hash>.  No version, tag or release-branch checks: it is not a
+# version.  It runs on integration alone, and never on the upstream repository.
+name: Lanes release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lanes-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    # (integration only; never the upstream repository, whose releases are its own)
+    if: github.ref == 'refs/heads/integration' && github.repository != 'eddoursul/Lamina'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: The tag, not released yet
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="lanes-${GITHUB_SHA::8}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$tag is released already"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.tag.outputs.tag }}
+      platforms: '[{"os":"win","cpu":"x64","runner":"windows-2022"}]'
+
+  publish:
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          NOTES: |
+            A test build of the integration branch at ${{ github.sha }}, Windows x64 alone: `lamina-<tag>-bin-win-cuda-<x.y>-x64`, the server with the CUDA runtime linked in (it needs the NVIDIA driver alone, one for CUDA 13 or newer). Extract it into a folder and run `lamina serve -m MODEL.gguf`. It is built for RTX 30, 40 and 50 GPUs. Not a version.
+        run: |
+          ls -l dist
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "$TAG" --notes "$NOTES"
