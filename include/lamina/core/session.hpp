@@ -59,13 +59,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                       KvOwner owner = {});
 /// Frees what session_init took outside `base`: the QSA states (`base` stays the caller's, freed after it).
 void session_free(SessionState& s);
-/// `src`'s sequence at `cells` into `dst`, a session of the same size (a conversation moved between the engine's
-/// sessions): every GDN layer's state, the PLE history and token window, each QSA layer's first `cells` cells and its
-/// indexer (qsa_state_copy_cells); synchronous.  false: they differ, or a copy failed.
-bool session_copy(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t cells, void* stream);
-/// The same without the QSA layers' cells and pooled keys (qsa_state_copy_fixed): a conversation whose elastic K/V
-/// moved between the sessions with its chunks (qsa_kv_elastic_swap).
-bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, void* stream);
 /// Zeroes every layer's state, so a fresh sequence starts from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, void* stream);
 

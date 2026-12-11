@@ -9,11 +9,10 @@
 
 namespace lamina::program {
 
-/// A holder of the pool's chunks: the engine's session (-1) or a lane, what it maps, its least mapping (a page of
-/// each array), what its conversation needs (`least` when it holds none), whether it may give anything (not when it
-/// decodes, reads a prompt, or is what a request continues from), whether it keeps its conversation whatever happens
-/// (the engine's session, the prompt cache's: Strata's main session never gives way) and when it was used last
-/// (0: never)
+/// A holder of the pool's chunks: an engine session, what it maps, its least mapping (a page of each array), what its
+/// conversation needs (`least` when it holds none), whether it may give anything (not when it decodes, reads a prompt,
+/// or lends a request its start), whether it keeps its conversation whatever happens (none of Flash-Next's sessions
+/// does) and when it was used last (0: never)
 struct KvHolder {
     int id = -1;
     int64_t mapped = 0, least = 0, keep = 0;
@@ -66,8 +65,9 @@ inline bool kv_pool_give_way(const std::vector<KvHolder>& holders, int64_t need,
 /// The pool's default bound in chunks: what the K/V pools hold at the start and the room they can still take there -
 /// what one stream can reach.  It holds with lanes; one stream alone never reaches past it.
 inline int64_t kv_pool_default(int64_t held, int64_t room) { return held + room; }
-/// What --kv-pool-tokens N means in chunks: one session's chunks at N cells (`session_at_n`) beside every other
-/// holder's least (`others_least`), so one lane still reaches N cells.  (Strata's N is the pool's whole.)
+/// What --kv-pool-tokens N means in chunks: N cells' K/V for all the sessions together, one session's chunks at N cells
+/// (`session_at_n`), beside every other holder's least (`others_least`), so the pool's whole is N tokens (Strata's
+/// rule) and one session alone reaches N, of which --max-context is each one's own limit.
 inline int64_t kv_pool_cap(int64_t session_at_n, int64_t others_least) { return session_at_n + others_least; }
 
 /// The pool's bound in chunks: `room`, its default (kv_pool_default), and with --kv-pool-tokens (`cap_chunks` > 0,

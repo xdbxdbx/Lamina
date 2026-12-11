@@ -118,8 +118,17 @@ public:
     /// With several sessions (choose_start, conversation_cache.hpp): bit s of `busy` says session s decodes, so its
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
+    /// With `plan` (plan()'s, nothing begun since), that start.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr);
+                  int* session = nullptr, const Start* plan = nullptr);
+    /// The start begin() would take, nothing moved: its session (-1: every session decodes), its kind and its lender
+    /// (an engine makes room for the request there first).  A cache whose conversations were poisoned forgets them
+    /// here, as begin() would.
+    Start plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy);
+    /// The session the last begin() selected
+    int current() const { return cur_; }
+    /// When session `s` was last used (touch: larger is later)
+    uint64_t stamp_of(int s) const { return lives_[(size_t) s].stamp; }
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);
@@ -338,7 +347,7 @@ private:
 
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
-                       int* session);
+                       int* session, const Start* plan);
     /// Its starts, by kind (conversation_cache.hpp's Start): each returns the cells the session continues from, the
     /// request's pictures and tag the session's
     int64_t start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);

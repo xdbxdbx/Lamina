@@ -316,42 +316,6 @@ uint64_t qsa_kv_elastic_mapped_bytes(int owner) {
         if (owned_by(*p, owner)) n += (uint64_t) p->range.mapped_count() * vmm_granularity();
     return n;
 }
-bool qsa_kv_elastic_swap(const std::vector<std::pair<const QsaState*, const QsaState*>>& pairs) {
-    std::vector<ElasticPool*> pa, pb;
-    for (const auto& [x, y] : pairs) {
-        if (x == nullptr || y == nullptr || x->kv_elastic < 0 || y->kv_elastic < 0 || x->kv != y->kv) return false;
-        pa.push_back(g_pools[(size_t) x->kv_elastic].get());
-        pb.push_back(g_pools[(size_t) y->kv_elastic].get());
-    }
-    const size_t n = pairs.size();
-    for (size_t i = 0; i < n; ++i)
-        if (pa[i] == pb[i] || pa[i]->off != pb[i]->off || pa[i]->per_page != pb[i]->per_page ||
-            pa[i]->extra != pb[i]->extra || pa[i]->n_pages != pb[i]->n_pages ||
-            pa[i]->range.chunks() != pb[i]->range.chunks())
-            return false;
-    if (cudaDeviceSynchronize() != cudaSuccess) return false;
-    bool ok = true;
-    // each chunk's handles traded, then mapped again in runs of consecutive chunks (one access call a run)
-    const auto map_runs = [&](VmmRange& r, const std::vector<std::pair<int64_t, VmmChunk>>& got) {
-        for (size_t k = 0; k < got.size();) {
-            size_t e = k + 1;
-            while (e < got.size() && got[e].first == got[e - 1].first + 1) ++e;
-            size_t at = k;
-            ok = r.map_range(got[k].first, got[e - 1].first + 1, [&] { return got[at++].second; }) && ok;
-            k = e;
-        }
-    };
-    for (size_t i = 0; i < n; ++i) {
-        std::vector<std::pair<int64_t, VmmChunk>> to_a, to_b;
-        for (int64_t c = 0; c < pa[i]->range.chunks(); ++c) {
-            if (const VmmChunk h = pb[i]->range.unmap(c)) to_a.emplace_back(c, h);
-            if (const VmmChunk h = pa[i]->range.unmap(c)) to_b.emplace_back(c, h);
-        }
-        map_runs(pa[i]->range, to_a);
-        map_runs(pb[i]->range, to_b);
-    }
-    return ok;
-}
 uint64_t qsa_kv_elastic_full_bytes() {
     uint64_t n = 0;
     for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * vmm_granularity();
@@ -465,18 +429,6 @@ bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelG
             return false;
     }
     return true;
-}
-
-bool qsa_state_copy_fixed(const QsaState& dst, const QsaState& src, const ModelGeometry& g, void* stream) {
-    const QsaShapes s = qsa_shapes(g);
-    cudaStream_t cs = (cudaStream_t) stream;
-    const uint64_t key = (uint64_t) s.idx_dim * sizeof(float);
-    if (dst.kv != src.kv || dst.max_cells != src.max_cells || (dst.idx_tail == nullptr) != (src.idx_tail == nullptr))
-        return false;
-    if (src.idx_tail == nullptr) return true;   // (a state without the indexer)
-    return cudaMemcpyAsync(dst.idx_tail, src.idx_tail, (size_t) ((s.idx_block - 1) * key), cudaMemcpyDeviceToDevice,
-                           cs) == cudaSuccess &&
-           cudaMemcpyAsync(dst.idx_dead, src.idx_dead, (size_t) key, cudaMemcpyDeviceToDevice, cs) == cudaSuccess;
 }
 
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream) {

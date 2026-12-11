@@ -52,6 +52,11 @@ namespace lamina::program {
 /// `BDONE <slot> <produced> <finish> <ms>`; `BSTOP <slot>` ends it at its next window.  The lanes decode between a
 /// prompt's runs and between a GEN's windows; the server's slot is its name for the lane.
 ///
+/// THE K/V POOL (the elastic K/V with lanes): each session's K/V grows with its own conversation, up to the context,
+/// all of them inside one bound (KvGrow).  Where it is full, idle conversations give way, the oldest first
+/// (kv_pool.hpp); a prompt it still cannot back is refused, `ERR kv_pool_full: ...` and nothing else; a window it
+/// cannot back ends that request alone, with the finish `pool` (DONE's, or the lane's BDONE).
+///
 /// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
 /// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
 /// were.  A request's state is a Request its steps share.
@@ -96,7 +101,8 @@ private:
         // a BGEN's: the slot, the sampler it decodes with as a lane; `go`: its first window left it going
         bool admit = false, go = false;
         int slot = -1;
-        int sess = 0;   // the session it runs in (the prompt cache's pick)
+        int sess = 0;            // the session it runs in (the prompt cache's pick)
+        bool pool_dry = false;   // the K/V pool could not back its next window: it ends with the finish "pool"
         lamina::kernels::SamplerParams sp{};
     };
     /// A session decoding as a lane (--batch): its request's state; the conversation's tokens are the prompt cache's
@@ -189,8 +195,15 @@ private:
     void lane_stop(int slot);
     /// A lane's end: BDONE, the lane free (its session keeps the conversation for a later request)
     void lane_end(int lane, const char* finish);
-    /// Room for `cells` cells of every session's K/V (the elastic K/V); false: none left
-    bool lane_room(int64_t cells);
+    // ---- the K/V pool (KvGrow's bound): who gives way
+    /// KvGrow's make_room: `need` chunks given by the sessions other than `self` that may give (kv_pool.hpp's rule,
+    /// the oldest idle conversation first); false, nothing given: they cannot cover it
+    bool give_way(int self, int64_t need);
+    /// `ERR kv_pool_full: ...` for a prompt of `n` tokens the pool cannot back
+    void pool_full(int64_t n);
+    /// The sessions that do not give way: the running request's, and at its admission the one it copies its start
+    /// from (-1: none)
+    int pool_self = -1, pool_lender = -1;
     /// After a BGEN's first window: its session decodes on as a lane, where it is
     void to_lane(Request& rq);
     /// Whether the prompt path holds its loans, or the image encoder one: the lanes' windows then leave the adaptive

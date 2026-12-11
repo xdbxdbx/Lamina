@@ -866,23 +866,33 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
 }
 
 int64_t SequenceCache::begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
-                             uint64_t busy, int* session) {
+                             uint64_t busy, int* session, const Start* plan) {
     if (poisoned_) {
         poisoned_ = false;
         clear(busy);
     }
-    begun_ = begin_from(ids, imgs, tag, busy, session);
+    begun_ = begin_from(ids, imgs, tag, busy, session, plan);
     return begun_;
 }
 
-int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
-                                  uint64_t busy, int* session) {
-    drop_prepared();
-    trim();
+Start SequenceCache::plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
+                          uint64_t busy) {
+    if (poisoned_) {
+        poisoned_ = false;
+        clear(busy);
+    }
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
     else st.session = new_session(lives_, busy);   // (one session: it, unless it decodes)
+    return st;
+}
+
+int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
+                                  uint64_t busy, int* session, const Start* planned) {
+    drop_prepared();
+    trim();
+    const Start st = planned != nullptr ? *planned : plan(ids, imgs, tag, busy);
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
     if (!enabled()) {

@@ -107,34 +107,6 @@ void session_zero(SessionState& s, const ModelGeometry& g, void* stream) {
 }
 
 namespace {
-/// session_copy's, and with `cells` below 0 session_copy_state's: every QSA layer's cells left out
-bool copy_session(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t cells, void* stream) {
-    cudaStream_t cs = (cudaStream_t) stream;
-    if (dst.max_cells != src.max_cells || dst.qsa_states == nullptr || src.qsa_states == nullptr) return false;
-    if (cudaMemcpyAsync(dst.gdn_state, src.gdn_state, (size_t) g.n_gdn_layers() * gdn_state_floats(g) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess ||
-        cudaMemcpyAsync(dst.ple_hist, src.ple_hist, (size_t) ple_hist_bytes(g), cudaMemcpyDeviceToDevice, cs) !=
-            cudaSuccess)
-        return session_copy_failed(stream);
-    for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
-        if (cells < 0 ? !qsa_state_copy_fixed(dst.qsa_states[i], src.qsa_states[i], g, stream)
-                      : !qsa_state_copy_cells(dst.qsa_states[i], src.qsa_states[i], g, cells, stream))
-            return session_copy_failed(stream);
-    dst.ple_prev[0] = src.ple_prev[0];
-    dst.ple_prev[1] = src.ple_prev[1];
-    return cudaStreamSynchronize(cs) == cudaSuccess || session_copy_failed(stream);
-}
-}   // namespace
-
-bool session_copy(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t cells, void* stream) {
-    return cells >= 0 && copy_session(dst, src, g, cells, stream);
-}
-
-bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, void* stream) {
-    return copy_session(dst, src, g, -1, stream);
-}
-
-namespace {
 
 /// The parts of a checkpoint of the layers [lo, hi), from a state whose GDN and QSA states are indexed from `first` <=
 /// lo (a split prompt path's later stage, prefill/split.hpp, which holds its own layers alone: no state of a layer
