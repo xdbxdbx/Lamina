@@ -1,6 +1,7 @@
 // include/lamina/kernels/warp.cuh - the kernels' warp-level helpers: sums and maxima over a warp's 32 lanes (the XOR
-// butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, the
-// ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a bf16 dot of 8.
+// butterfly: every lane gets the result, the additions always in one order), a block of 128 threads' sum, named
+// barriers, the ldmatrix, cp.async and mma instructions of the tensor-core kernels, a __half2's bits as a word, and a
+// bf16 dot of 8.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -12,6 +13,17 @@ namespace lamina::kernels {
 
 constexpr unsigned kFullMask = 0xffffffffu;   ///< every lane of a warp
 constexpr int kWarpSize = 32;
+
+/// Named barrier `id` (0-15; __syncthreads is barrier 0 over the whole block, so a kernel that names 0 calls no
+/// __syncthreads where those threads wait) over `threads` of the block's threads (whole warps): bar_sync
+/// waits until they have all arrived, bar_arrive counts the caller's warp in and goes on (a producer's signal).  The
+/// "memory" clobber keeps the compiler's shared memory accesses on their side of it.
+__device__ __forceinline__ void bar_sync(int id, int threads) {
+    asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(threads) : "memory");
+}
+__device__ __forceinline__ void bar_arrive(int id, int threads) {
+    asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(threads) : "memory");
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

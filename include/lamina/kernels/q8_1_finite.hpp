@@ -10,7 +10,6 @@
 // stays NaN (the comparisons are false for it), for the non-finite checks after it to see.
 #pragma once
 
-#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/q8_1_block.hpp"
 #include "lamina/kernels/warp.cuh"

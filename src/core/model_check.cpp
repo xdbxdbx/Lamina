@@ -25,7 +25,9 @@
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/ngram.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml.h"
 
@@ -128,6 +130,10 @@ std::string dequant_problem(const std::string& name, const TensorInfo& t) {
 // and widths the arena and the kernels take
 std::string flash_experts_problem(const std::vector<std::string>& shards, const ModelGeometry& g,
                                   const FileCheckOptions& o, PackImage& pack) {
+    // the exact kernels sum as ggml's x86-64 dots do (native_expert.hpp); an arm64 pool runs ggml's ARM dots
+    if (o.expert_exact && !LAMINA_X86)
+        return "--expert-math exact reproduces the CPU arithmetic of x86-64 builds, and this build's CPU experts run "
+               "ggml's arm64 dot products: use --expert-math fast";
     std::string err;
     if (!PackImage::build(shards, pack, err)) return err;
     C::ExpertLayout lay;
@@ -335,11 +341,15 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
     const bool moe = g.family == ModelFamily::Qwen35Moe;
     size_t n_checked = 0;
     if (!check_gguf_layout(m, g, err, &n_checked)) return err;
-    if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 ||
-        (moe && (g.n_expert > 512 || g.n_expert_used > 15)) || g.n_head_kv < 1 || g.n_head % g.n_head_kv != 0 ||
-        g.n_head / g.n_head_kv > 8)
-        return "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15, "
-               "<= 8 query heads a KV head)";
+    if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_head_kv < 1 ||
+        g.n_head % g.n_head_kv != 0 || g.n_head / g.n_head_kv > 8)
+        return "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 8 query heads a KV head)";
+    if (moe && !lamina::kernels::native_router_topk_supported(g.n_expert, g.n_expert_used))
+        return "qwen35moe.expert_count = " + std::to_string(g.n_expert) +
+               " at expert_used_count = " + std::to_string(g.n_expert_used) + ", the router kernels are compiled for " +
+               std::to_string(lamina::kernels::kRouteExperts) + " at " + std::to_string(lamina::kernels::kRoutePicks) +
+               " and " + std::to_string(lamina::kernels::kRouteA3BExperts) + " at " +
+               std::to_string(lamina::kernels::kRouteA3BPicks);
     // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the native MMVQ), the experts
     FirstProblem fp(m);
     auto f32 = [&](const std::string& name) { fp.need(name, floats_problem); };

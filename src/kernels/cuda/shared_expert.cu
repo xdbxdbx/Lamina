@@ -69,8 +69,9 @@ void shared_expert_gate_rows(float* out, float* g, int64_t n_embd, int n_tok, vo
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                          float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream,
                          void* gate_stream) {
-    if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream || !gate_stream)
-        refuse("shared_expert_multi: needs 1..8 tokens, native weights and gate, scratch and streams");
+    if (n_tok < 1 || n_tok > kMmvqMaxCols || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream ||
+        !gate_stream)
+        refuse("shared_expert_multi: needs 1..%d tokens, native weights and gate, scratch and streams", kMmvqMaxCols);
     cudaStream_t cs = (cudaStream_t) stream;
     bf16_gemv_fp32_mmvf_multi(x, gate_inp_bf16, g, n_embd, 1, n_tok, gate_stream);
     // a BF16 projection reads the FP32 rows (MMVF; gate and up in one launch), a quantized one their q8_1 copy:

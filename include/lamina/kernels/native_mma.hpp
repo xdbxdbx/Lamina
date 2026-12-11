@@ -8,10 +8,12 @@ namespace lamina::kernels {
 
 // y = W x for `ncols` (2-8) columns of n_in quantized by native_quantize_q8_1_il (x_il, its interleaved copy), where a
 // table measured on the RTX 3090 puts that format, row count and column count on the tensor cores (each format from a
-// column count by its rows); false (nothing launched): the dp4a kernels take it (native_mmvq_il). A column's values
-// do not depend on ncols; they are native_mmvq's to float rounding (the integer sums exact, the scales applied per q8_1
-// block in another order). Weights: GGUF blocks, Q6_K's rows at 4-byte and the others' at 16-byte multiples (else
-// false); y: column j at y + j * n_out.
+// column count by its rows); false (nothing launched): the dp4a kernels take it (native_mmvq_il), and so they do for
+// null weights or y or an x_il not kQ81IlAlign-aligned. A column's values do not depend on ncols; they are
+// native_mmvq's to float rounding (the integer sums exact, the scales applied per q8_1 block in another order).
+// Weights: GGUF blocks, Q6_K's rows at 4-byte and the others' at 16-byte multiples (else false); y: column j at
+// y + j * n_out.  Both entry points refuse a null stream (std::invalid_argument) and throw a failed launch's error
+// (std::runtime_error).
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream);
 
@@ -21,7 +23,7 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
 // native_mmvq_il takes 13.1 / 13.8, 2,304 -> 1,024 6.5 / 6.0 against 8.2 / 9.2 (an RTX 5070 Ti 8.5 against 9.5 /
 // 12.0, 4.9 / 5.0 against 5.4 / 7.1), and under 6 columns the dp4a kernels are as fast. A column's values do not
 // depend on ncols; they are native_mmvq's to float rounding. False (nothing launched): n_in not a multiple of 768, a
-// matrix not 16-byte aligned, or more than kMmaJobs jobs.
+// matrix not 16-byte aligned, a job's x_il null or not kQ81IlAlign-aligned, or more than kMmaJobs jobs.
 inline constexpr int kMmaJobs = 5;
 struct MmaJob {
     const void* weights;

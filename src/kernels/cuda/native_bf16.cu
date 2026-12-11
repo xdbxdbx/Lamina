@@ -1,5 +1,6 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "mmvf_multi.cuh"
 
 #include <cuda_runtime.h>
@@ -85,10 +86,12 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, const ui
                 if (r < rows && k < n_tok) (first ? y : y2)[(size_t) k * n + row0 + r] = acc[r][k];
 }
 
+constexpr int kMmvfMostBlock = 256;   // the block sizes are whole warps up to it
+
 int mmvf_block_size(int64_t n_in) {
-    int best = 32;
-    int64_t best_iterations = (n_in + 63) / 64;
-    for (int candidate = 64; candidate <= 256; candidate += 32) {
+    int best = kWarpSize;
+    int64_t best_iterations = (n_in + 2 * kWarpSize - 1) / (2 * kWarpSize);
+    for (int candidate = 2 * kWarpSize; candidate <= kMmvfMostBlock; candidate += kWarpSize) {
         const int64_t iterations = (n_in + 2 * candidate - 1) / (2 * candidate);
         if (iterations < best_iterations) {
             best_iterations = iterations;
@@ -108,29 +111,18 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y, int64_t n_
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 || (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
-    // clang-format off
-#define LAMINA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in); break
-    switch (mmvf_block_size(n_in)) {
-        LAMINA_MMVF_CASE(32);
-        LAMINA_MMVF_CASE(64);
-        LAMINA_MMVF_CASE(96);
-        LAMINA_MMVF_CASE(128);
-        LAMINA_MMVF_CASE(160);
-        LAMINA_MMVF_CASE(192);
-        LAMINA_MMVF_CASE(224);
-        LAMINA_MMVF_CASE(256);
-    }
-#undef LAMINA_MMVF_CASE
+    with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(n_in) / kWarpSize, [&](auto warps) {
+        constexpr int N = warps * kWarpSize;
+        bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in);
+    });
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
 }
-// clang-format on
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int n_tok,
                                void* stream, const uint16_t* w2, float* y2, int64_t n_out2) {
-    if (n_tok < 1 || n_tok > kMultiT) throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: 1..8 activation rows");
+    if (n_tok < 1 || n_tok > kMultiT) refuse("bf16_gemv_fp32_mmvf_multi: 1..%d activation rows", kMultiT);
     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out <= 0 || n_out2 < 0 ||
         n_out + n_out2 > std::numeric_limits<int>::max())
         throw std::invalid_argument(
@@ -146,25 +138,14 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int6
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const unsigned blocks = (unsigned) ((n_out + kRows - 1) / kRows + (n_out2 + kRows - 1) / kRows);
-    // clang-format off
-#define LAMINA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_multi_kernel<N><<<blocks, N, 0, st>>>(x, w, y, (int) n_in, (int) n_out, n_tok, w2, y2, (int) n_out2); \
-    break
-    switch (mmvf_block_size(n_in)) {
-        LAMINA_MMVF_CASE(32);
-        LAMINA_MMVF_CASE(64);
-        LAMINA_MMVF_CASE(96);
-        LAMINA_MMVF_CASE(128);
-        LAMINA_MMVF_CASE(160);
-        LAMINA_MMVF_CASE(192);
-        LAMINA_MMVF_CASE(224);
-        LAMINA_MMVF_CASE(256);
-    }
-#undef LAMINA_MMVF_CASE
+    with_count<1, kMmvfMostBlock / kWarpSize>(mmvf_block_size(n_in) / kWarpSize, [&](auto warps) {
+        constexpr int N = warps * kWarpSize;
+        bf16_f32_mmvf_multi_kernel<N>
+            <<<blocks, N, 0, st>>>(x, w, y, (int) n_in, (int) n_out, n_tok, w2, y2, (int) n_out2);
+    });
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
 }
-// clang-format on
 
 }   // namespace lamina::kernels

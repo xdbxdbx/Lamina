@@ -20,7 +20,7 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
 //   { float d ; int8_t qs[256] ; int16_t bsums[16] }
 // n must be a multiple of 256.
 //
-// This is `quantize_row_q8_K_ref` (ggml-quants.c L2768) transcribed, including the two things that look like
+// This is ggml-quants.c's `quantize_row_q8_K_ref` transcribed, including the two things that look like
 // mistakes and are not:
 //
 //   * the scale is `-127/max`, NOT `-128/max`.  The source carries the `-128` version COMMENTED OUT with the

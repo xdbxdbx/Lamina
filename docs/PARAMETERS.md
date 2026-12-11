@@ -273,7 +273,7 @@ A card's settings, each optional:
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |
-| `--rope-freq-base N` | Flash-Next | 0: the model's, 1e7 | The rotation base. |
+| `--rope-freq-base N` | Flash-Next | 0: the file's rope.freq_base | The rotation base. |
 | `--rope-freq-scale F` | Flash-Next | 0: 1 / `--rope-scale` | The frequency scale. |
 | `--yarn-orig-ctx N` | Flash-Next | 0: 262,144 | YaRN's trained context. |
 | `--yarn-ext-factor F` | Flash-Next | below 0: 1 with `yarn` | YaRN's extrapolation mix. |
@@ -341,7 +341,7 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 | `--ssd-keepalive` | Hy4-flash | off (`--no-ssd-keepalive`) | Keep the Engram drive active to avoid first-read stalls on affected SSDs. Drives without the stall gain nothing. |
 | `--no-file-cache` | Flash-Next, Hy4-flash, Inkling 2 | off (`--file-cache`) | Bypass the OS file cache so model data does not occupy a second copy in RAM. This protects expert bandwidth on memory-rich systems but forces every start to reread the disk. |
 | `--hc-q8` | Flash-Next | on | The hyper-connection projections in 8 bits only: 644 MiB of VRAM, read ~30% faster. `--no-hc-q8`: BF16 copies, 1.27 GiB, a step 2-4% longer. |
-| `--expert-math fast\|exact` | Flash-Next | `fast` | `exact` (K-quant files): the GPUs compute their experts with the CPU's arithmetic, so that the output does not depend on where an expert is computed; 22-28% slower generation. For tests. |
+| `--expert-math fast\|exact` | Flash-Next | `fast` | `exact` (K-quant files, x86-64 builds): the GPUs compute their experts with the CPU's arithmetic, so that the output does not depend on where an expert is computed; 22-28% slower generation. For tests. |
 | `--expert-vram G` | Qwen3.6, Hy4-flash, Inkling 2 | available VRAM above the reserve | GiB of VRAM for routed experts. Experts that do not fit run from RAM or on the CPU, depending on the engine. |
 | `--hybrid-rows N` | Qwen3.6 | 128 | With experts in RAM: a prompt chunk of more rows streams its experts to the GPU, a smaller batch runs them from the VRAM slots and the CPU (at least 8). |
 | `--ple-gguf PATH` | Flash-Next | the model's shard that holds it | The per-layer embedding table from another GGUF, such as one of unsloth's engram tables (BF16, Q8_0, Q5_1 or IQ4_NL); the model's own table shard may then be missing, as llama.cpp's `--ple` takes it. |

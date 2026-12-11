@@ -20,7 +20,7 @@
 //   * a missing predecessor is `LLAMA_TOKEN_NULL = -1`, tested as `t < 0`.  Token id 0 is a REAL token.
 //   * the token's OWN eos does not cut its own context - only the predecessors are examined.
 //
-// No test of its own asserts them: the rows' agreement with llama.cpp end to end holds them.
+// tests/ngram/ngram_rows_test.cpp asserts each on inputs where its rival reading gives other rows.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
@@ -37,7 +37,8 @@ class GgufFile;
 namespace lamina::kernels {
 
 // ---- geometry: Flash-Next's, the widest shape's (the bounds of the buffers below); the hash's n-gram and heads are
-// both models' (docs/gguf-metadata.txt).  A model's own row width is its table's (PleTable::head_dim: n_embd / 16) ----
+// both models' (the files' qwen4exp.ple.* keys).  A model's own row width is its table's (PleTable::head_dim: n_embd /
+// 16) ----
 inline constexpr int NG_N_EMBD = 2560;                                   // n_embd
 inline constexpr int PLE_HEAD_DIM = 160;                                 // qwen4exp.embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;                                     // qwen4exp.ple.ngram_size
@@ -77,7 +78,7 @@ static_assert(ple_row_bytes(GgmlType::IQ4_NL) == PLE_ROW_BYTES_IQ4_NL &&
                   ple_row_bytes(GgmlType::BF16) == PLE_ROW_BYTES_BF16,
               "a row's bytes by its width");
 
-/// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:
+/// The artifact's own hash constants, transcribed from Flash-Next's qwen4exp.ple.* keys:
 ///
 ///     layer_multipliers = [23703573157769, 20109073645365, 8052911324071]
 ///     head_vocab_sizes  = [20000003, 20000023, ...]          16 entries, NOT an arithmetic sequence
@@ -166,11 +167,12 @@ public:
 
     /// Tokens read ahead, each in a slot of its own: `ahead` starts reading a token's 16 rows (a slot still holding
     /// other rows waits for them first; in Mmap mode it only prefetches, in Ram mode only records them),
-    /// `ahead_holds` tells whether a slot holds exactly these rows, `ahead_collect` waits and gives the 2560 floats.
+    /// `ahead_holds` tells whether a slot holds exactly these rows, `ahead_collect` waits and gives the 16 x head_dim()
+    /// floats.
     static constexpr int kAheadSlots = 8;
     void ahead(int slot, const uint32_t* rows16);
     bool ahead_holds(int slot, const uint32_t* rows16) const;
-    bool ahead_collect(int slot, float* out2560, std::string& err);
+    bool ahead_collect(int slot, float* out, std::string& err);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);
@@ -195,8 +197,9 @@ public:
     /// A row's values: the table's ne0 (160 for Flash-Next, 128 for Qwen4-35B-A3B)
     int head_dim() const;
 
-    /// One row -> head_dim() floats, for diagnostics and for the parity test's oracle comparison.
-    void read_row(uint32_t row, float* out160) const;
+    /// One row -> head_dim() floats: gather_batch's and ahead_collect's rows the reader does not read (mapped, or in
+    /// RAM), and the tests' oracle comparison.
+    void read_row(uint32_t row, float* out) const;
 
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;

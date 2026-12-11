@@ -553,8 +553,9 @@ private:
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_logits_ = nullptr;
-    uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
-    int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
+    uint8_t* arg_scratch_ = nullptr;      ///< argmax_rows' partials and counters
+    uint8_t* sample_scratch_ = nullptr;   ///< sample_tokens' split lists (null: a vocabulary it does not split)
+    int32_t* one_ = nullptr;              ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;   // T * NG_HIST * NG_HC_DIM
     // the PLE block's projections (keys T * NG_HC_DIM, values T * n_embd) and the rest of the block's rows

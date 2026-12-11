@@ -26,7 +26,6 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr int64_t kCells = 1024;    // the context the sessions are carved for
-constexpr int64_t kPos = 517;       // the checkpoint's position: an open indexer block
 constexpr uint64_t kGuard = 4096;   // bytes after the session's, which must stay as they were
 constexpr uint8_t kGuardByte = 0x5A;
 
@@ -76,14 +75,14 @@ int main() {
         std::vector<uint8_t> pattern((size_t) cb), back((size_t) cb, 0xff);
         for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = (uint8_t) (i * 13 + shape + 1);
         session_zero(s, g, cs);
-        const bool loaded = session_ckpt_load(s, g, kPos, pattern.data(), cs);
-        const bool saved = session_ckpt_save(s, g, kPos, back.data(), cs);
+        const bool loaded = session_ckpt_load(s, g, pattern.data(), cs);
+        const bool saved = session_ckpt_save(s, g, back.data(), cs);
         check(loaded && saved && back == pattern,
               "a checkpoint loaded and saved: the same " + std::to_string(cb) + " B");
         session_zero(s, g, cs);
         session_ckpt_put_window(g, pattern.data(), -1, -1);
         std::vector<uint8_t> zeroed((size_t) cb, 0xff);
-        const bool saved0 = session_ckpt_save(s, g, kPos, zeroed.data(), cs);
+        const bool saved0 = session_ckpt_save(s, g, zeroed.data(), cs);
         const std::vector<uint8_t> window(pattern.end() - 2 * sizeof(int32_t), pattern.end());   // (its two tokens)
         size_t first = 0;   // the first byte that is not zero
         while (first + window.size() < zeroed.size() && zeroed[first] == 0) ++first;
@@ -97,8 +96,7 @@ int main() {
         bool fit = true;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             uint64_t room = 0;
-            for (const CkptPart& p : session_ckpt_parts(s, g, kPos, l, l + 1, 0))
-                room += session_ckpt_stage_room(p.bytes);
+            for (const CkptPart& p : session_ckpt_parts(s, g, l, l + 1, 0)) room += session_ckpt_stage_room(p.bytes);
             fit = fit && room <= session_ckpt_layer_bytes(g);
             most = std::max(most, room);
         }

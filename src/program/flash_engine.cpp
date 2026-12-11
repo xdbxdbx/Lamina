@@ -575,7 +575,7 @@ int FlashEngine::make_session() {
             return 2;
         }
         if (o.rope_freq_base != 0 && o.rope_freq_base <= 1.0) {
-            std::fprintf(stderr, "lamina: --rope-freq-base must be a base above 1 (0 = 1e7)\n");
+            std::fprintf(stderr, "lamina: --rope-freq-base must be a base above 1 (0: the file's)\n");
             return 2;
         }
         if (o.rope_freq_scale < 0 || o.yarn_orig_ctx < 0 || o.yarn_ext_factor < -1.0 || o.yarn_attn_factor <= 0 ||
@@ -584,7 +584,7 @@ int FlashEngine::make_session() {
             return 2;
         }
         if (o.rope_scale > 0) rope_cfg.factor = o.rope_scale;
-        if (o.rope_freq_base > 0) rope_cfg.freq_base = o.rope_freq_base;
+        rope_cfg.freq_base = o.rope_freq_base > 0 ? o.rope_freq_base : g.rope_base;
         rope_cfg.orig_ctx = o.yarn_orig_ctx > 0 ? o.yarn_orig_ctx : (double) trained_ctx;
         rope_cfg.freq_scale_in = o.rope_freq_scale;
         rope_cfg.ext_factor = o.yarn_ext_factor >= 0 ? o.yarn_ext_factor : (rope_cfg.type == RST::YaRN ? 1.0 : 0.0);

@@ -35,6 +35,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -85,16 +86,7 @@ __global__ void k_bf16_to_f16(uint16_t* w, int64_t n) {
     if (i >= n) return;
     const unsigned bits = (unsigned) w[i] << 16;
     const __half h = __float2half(__uint_as_float(bits));
-    w[i] = *reinterpret_cast<const uint16_t*>(&h);
-}
-
-/// Q8_0 blocks (an FP16 scale, 32 int8) to FP16 values
-__global__ void k_q8_to_f16(const uint8_t* blocks, __half* y, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const uint8_t* b = blocks + (i / 32) * kQ8_0Bytes;
-    const float d = __half2float(*reinterpret_cast<const __half*>(b));
-    y[i] = __float2half(d * (float) (int8_t) b[2 + i % 32]);
+    w[i] = __half_as_ushort(h);
 }
 
 /// the sum of a block's partial sums: `v` this thread's, `part` a double a warp in shared memory
@@ -932,8 +924,8 @@ private:
     /// the same from FP16 rows, for an FP16 matrix (several of them over one input)
     void mul16(const Mat& w, const __half* x16, int64_t T, float* y, int64_t ld) {
         const void* values = w.d;
-        if (w.type == kQ8_0) {   // its values, 0.06-0.12 ms a matrix
-            k_q8_to_f16<<<grid1(w.n_out * w.n_in), kThreads, 0, st_>>>((const uint8_t*) w.d, w16_, w.n_out * w.n_in);
+        if (w.type == kQ8_0) {   // its values
+            lamina::kernels::dequant_f16(kQ8_0, w.d, 0, w.n_out, w.n_in, (uint16_t*) w16_, st_);
             values = w16_;
         }
         lamina::kernels::Gemm16 p;

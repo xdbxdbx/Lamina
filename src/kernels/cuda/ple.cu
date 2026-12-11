@@ -15,12 +15,6 @@ namespace {
 
 constexpr int THREADS = 256;
 
-bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
-    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
-    const uintptr_t aa = reinterpret_cast<uintptr_t>(a), bb = reinterpret_cast<uintptr_t>(b);
-    return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
-}
-
 // a template of the compiled shape (core/geometry.hpp): its hc x n_embd channels
 template <int SH>
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
@@ -46,7 +40,7 @@ void ple_history_advance(float* hist, const float* normalized, void* stream, int
     if (shape < 0 || shape >= lamina::core::kShapeCount)
         throw std::invalid_argument("ple_history_advance: no compiled shape " + std::to_string(shape));
     const int channels = NG_HC * (int) lamina::core::kCompiledShapes[shape].n_embd;
-    if (overlap(hist, (size_t) NG_HIST * channels * sizeof(float), normalized, (size_t) channels * sizeof(float)))
+    if (spans_overlap({hist, (size_t) NG_HIST * channels * sizeof(float)}, {normalized, channels * sizeof(float)}))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
     lamina::core::with_shape(shape, [&](auto sh) {
         history_advance_kernel<sh>

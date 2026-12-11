@@ -39,6 +39,8 @@
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/mrope.hpp"
+#include "lamina/kernels/native_router.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -945,6 +947,26 @@ inline std::string check_architecture_qwen35(const GgufFile& g, const std::strin
 // and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
 // shape is refused with the key that differs rather than silently mis-run.
 
+/// "" when the file's rope.dimension_sections (under prefix `p`), if it has them, are the M-RoPE sections the rotary
+/// kernels take over its n_rot / 2 pairs: a picture's h and w positions would rotate other pairs
+inline std::string imrope_sections_problem(const GgufFile& f, const std::string& p, int64_t n_rot) {
+    const std::string key = p + "rope.dimension_sections";
+    if (f.get(key) == nullptr) return {};
+    std::vector<uint64_t> sec;
+    if (!f.numbers(key, &sec)) return key + " is not a list of numbers";
+    const auto& want = kernels::kImropeSections;
+    int64_t pairs = 0;
+    bool same = sec.size() >= std::size(want);
+    for (size_t i = 0; i < sec.size(); ++i) same = same && sec[i] == (uint64_t) (i < std::size(want) ? want[i] : 0);
+    for (const int64_t s : want) pairs += s;
+    if (same && n_rot / 2 <= pairs) return {};
+    std::string have;
+    for (const uint64_t s : sec) have += (have.empty() ? "" : "/") + std::to_string(s);
+    return key + " = " + have + " over " + std::to_string(n_rot / 2) + " rotated pairs, the M-RoPE kernels take " +
+           std::to_string(want[0]) + "/" + std::to_string(want[1]) + "/" + std::to_string(want[2]) + "/" +
+           std::to_string(want[3]) + " over at most " + std::to_string(pairs);
+}
+
 /// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
 /// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
 /// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
@@ -1040,6 +1062,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         if (!v->is_num() || !(v->num() > 0)) return p + "attention.layer_norm_rms_epsilon must be a positive number";
         g.rms_eps = v->num();
     }
+    if (const MetaValue* v = f.get(p + "rope.freq_base")) {
+        if (!v->is_num() || !(v->num() > 1)) return p + "rope.freq_base must be a number above 1";
+        g.rope_base = v->num();
+    }
     if (const MetaValue* v = f.get("tokenizer.ggml.tokens")) {
         if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a list of tokens";
         g.n_vocab = (int64_t) v->count;
@@ -1059,6 +1085,7 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
                std::to_string(std::min<int64_t>(g.n_expert, 64)) + " of " + std::to_string(g.n_expert) + " experts";
     if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
+    if (std::string e = imrope_sections_problem(f, p, g.n_rot); !e.empty()) return e;
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
@@ -1100,8 +1127,9 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
 
 /// Returns "" when the compiled kernels can run `g` (its dimensions one of core::kCompiledShapes'), else the first
 /// metadata key whose value they are not compiled for, against the shape of the file's width (Flash-Next's where
-/// none has it).  The layer count, the expert count and the vocabulary are free: the engine takes them at run time
-/// (the head and the embedding their tensors' shapes); the experts per token are the shape's.
+/// none has it).  The layer count and the vocabulary are free: the engine takes them at run time (the head and the
+/// embedding their tensors' shapes); the experts per token are the shape's, and the expert count one the router
+/// kernels are compiled for at that (kernels::with_routing: a pruned file's half of Flash-Next's 512).
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     const int width_shape = core::shape_of_width(g.n_embd);
     const core::ModelGeometry& c = core::kCompiledShapes[width_shape >= 0 ? width_shape : core::kShapeFlashNext];
@@ -1141,6 +1169,13 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
                       "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g", g.rms_eps,
                       c.rms_eps);
         return buf;
+    }
+    if (!kernels::with_routing((int) g.n_expert, (int) g.n_expert_used, [](auto, auto) {})) {
+        using namespace kernels;
+        return "qwen4exp.expert_count = " + std::to_string(g.n_expert) + ", the router kernels are compiled for " +
+               std::to_string(kRouteExperts) + " or " + std::to_string(kRoutePrunedExperts) + " at " +
+               std::to_string(kRoutePicks) + " a token and " + std::to_string(kRouteA3BExperts) + " at " +
+               std::to_string(kRouteA3BPicks);
     }
     return {};
 }

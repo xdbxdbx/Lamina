@@ -5,6 +5,7 @@
 // occupancy calculator's), and a probe of the multiply-adds a clock an SM issues, counted in the SM's own clocks.
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/per_device.cuh"
 
 #include "gemm_plan.hpp"
 #include "gemm_tc.cuh"
@@ -31,14 +32,6 @@ namespace gp = gemm_plan;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) die(what, e);
-}
-
-constexpr int kMaxDevices = 16;
-
-int device() {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    return dev;
 }
 
 // ---- the probe: mma.sync's and FFMA's multiply-adds a clock and SM, from clock64 around their loops on one SM -
@@ -132,19 +125,6 @@ void probe_rates(int& mma, int& ffma) {
     ffma = power((double) kProbeWarps * 32 * kProbeFmaSteps * 64 / (double) least[1]);
 }
 
-// A kernel's dynamic shared memory above the default limit is set once a device.
-struct SmemOnce {
-    std::atomic<uint32_t> done{0};
-    template <typename F> void operator()(F kernel, int bytes) {
-        const uint32_t bit = 1u << device();
-        if (done.load(std::memory_order_relaxed) & bit) return;
-        if (const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-            e != cudaSuccess)
-            die("a kernel's shared memory", e);
-        done.fetch_or(bit, std::memory_order_relaxed);
-    }
-};
-
 // ---- the instances' launches, in gemm_plan.hpp's order (the same lists)
 using TcRun = void (*)(const TcArgs&, dim3, cudaStream_t);
 using SgRun = void (*)(const SgArgs&, dim3, cudaStream_t);
@@ -176,7 +156,7 @@ template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL>
 void run_tc(const TcArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
     constexpr int smem = tc_smem_bytes<MT, NT, WM, WN, BK, ST>();
-    once(tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL>, smem);
+    once(tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL>, smem, "gemm");
     tc_kernel<BF, MT, NT, WM, WN, BK, ST, PL><<<grid, 32 * WM * WN, smem, st>>>(a);
 }
 template <int MT, int NT, int WM, int WN, int BK, int ST> int tc_blocks() {
@@ -194,14 +174,16 @@ constexpr TcLaunch kTcRun[] = {
 };
 #undef LAMINA_TC
 static_assert(sizeof kTcRun / sizeof kTcRun[0] == gp::kTcCount);
-// rows that are not 16-byte aligned: plain loads, one tile
-constexpr TcLaunch kTcPlainRun{{&run_tc<false, 2, 2, 2, 2, 32, 3, true>, &run_tc<true, 2, 2, 2, 2, 32, 3, true>},
-                               nullptr};
+// rows that are not 16-byte aligned: plain loads, gemm_plan.hpp's one instance
+template <bool BF>
+constexpr auto kTcPlainFn = &run_tc<BF, gp::kTcPlain.MT, gp::kTcPlain.NT, gp::kTcPlain.WM, gp::kTcPlain.WN,
+                                    gp::kTcPlain.BK, gp::kTcPlain.ST, true>;
+constexpr TcLaunch kTcPlainRun{{kTcPlainFn<false>, kTcPlainFn<true>}, nullptr};
 
 template <int GM, int GN, int TM, int TN, int ST, bool PL> void run_sg(const SgArgs& a, dim3 grid, cudaStream_t st) {
     static SmemOnce once;
     constexpr int smem = sg_smem_bytes<GM, GN, TM, TN, ST>();
-    once(sg_kernel<GM, GN, TM, TN, ST, PL>, smem);
+    once(sg_kernel<GM, GN, TM, TN, ST, PL>, smem, "gemm");
     sg_kernel<GM, GN, TM, TN, ST, PL><<<grid, GM * GN, smem, st>>>(a);
 }
 template <int GM, int GN, int TM, int TN, int ST> int sg_blocks() {
@@ -214,14 +196,33 @@ constexpr SgLaunch kSgRun[] = {
 };
 #undef LAMINA_SG
 static_assert(sizeof kSgRun / sizeof kSgRun[0] == gp::kSgCount);
-constexpr SgLaunch kSgPlainRun{&run_sg<16, 16, 4, 4, 3, true>, nullptr};
+constexpr SgLaunch kSgPlainRun{
+    &run_sg<gp::kSgPlain.GM, gp::kSgPlain.GN, gp::kSgPlain.TM, gp::kSgPlain.TN, gp::kSgPlain.ST, true>, nullptr};
+
+/// The thread's stream capture mode relaxed while it lives, the thread's own restored however the scope ends (a
+/// throw too: a global-mode capture after it would no longer refuse unsafe calls)
+class RelaxedCapture {
+public:
+    RelaxedCapture() : relaxed_(cudaThreadExchangeStreamCaptureMode(&mode_) == cudaSuccess) {
+        if (!relaxed_) (void) cudaGetLastError();   // (its own failure: describe() threw a pending one first)
+    }
+    ~RelaxedCapture() {
+        if (relaxed_) (void) cudaThreadExchangeStreamCaptureMode(&mode_);
+    }
+    RelaxedCapture(const RelaxedCapture&) = delete;
+    RelaxedCapture& operator=(const RelaxedCapture&) = delete;
+
+private:
+    cudaStreamCaptureMode mode_ = cudaStreamCaptureModeRelaxed;
+    bool relaxed_;
+};
 
 /// A card as the driver reports it, the probe counts it and the occupancy calculator holds its instances, with the
-/// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture
+/// thread's capture mode relaxed meanwhile: a card's first product may come inside a graph capture.  An error an
+/// earlier call left is thrown under gemm's name first, not cleared with the queries' own.
 gp::Device describe(int dev) {
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    const bool relaxed = cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
-    (void) cudaGetLastError();
+    check("an error pending before the card's first product");
+    const RelaxedCapture relaxed;
     gp::Device d;
     const auto attr = [dev](cudaDeviceAttr a) {
         int v = 0;
@@ -249,7 +250,6 @@ gp::Device describe(int dev) {
     probe_rates(d.mma, d.ffma);
     for (int i = 0; i < gp::kTcCount; ++i) d.tc_blocks[i] = kTcRun[i].blocks();
     for (int i = 0; i < gp::kSgCount; ++i) d.sg_blocks[i] = kSgRun[i].blocks();
-    if (relaxed) cudaThreadExchangeStreamCaptureMode(&mode);
     return d;
 }
 
@@ -273,11 +273,7 @@ const gp::Card& card() {
     static gp::Card cards[kMaxDevices];
     static std::atomic<bool> have[kMaxDevices];
     static std::mutex making;
-    int dev = 0;
-    if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) die("cudaGetDevice", e);
-    if (dev < 0 || dev >= kMaxDevices) {
-        refuse("gemm: device %d (at most %d)", dev, kMaxDevices);
-    }
+    const int dev = table_device("gemm");
     if (!have[dev].load(std::memory_order_acquire)) {
         const std::lock_guard<std::mutex> lock(making);
         if (!have[dev].load(std::memory_order_relaxed)) {
@@ -305,13 +301,13 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
     constexpr int kSlots = 32;
     thread_local Slot cache[kSlots];
     thread_local int filled = 0, next = 0;
-    const int dev = device();
+    const int dev = table_device("gemm");
     for (int i = 0; i < filled; ++i)
         if (cache[i].T == T && cache[i].N == N && cache[i].K == K && cache[i].scratch == scratch_bytes &&
             cache[i].dev == dev)
             return cache[i].p;
     const gp::Plan best = gp::choose(c, list, T, N, K, scratch_bytes, other);
-    if (best.cfg < 0 && !(other < 1e300)) {   // (every card of compute capability 8.0 and newer runs them all)
+    if (best.cfg < 0 && !(other < gp::kNoOther)) {   // (every card of compute capability 8.0 and newer runs them all)
         refuse("gemm: no instance runs on this card (%lld x %lld x %lld)", (long long) T, (long long) N, (long long) K);
     }
     cache[next] = {T, N, K, scratch_bytes, dev, best};
@@ -321,6 +317,10 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
 }
 
 bool aligned16(const void* p) { return ((uintptr_t) p & 15) == 0; }
+/// The splits' scratch, read and written four floats at a time
+void check_scratch(const char* fn, const GemmScratch& s) {
+    if (!aligned16(s.p)) refuse("%s: the scratch must be 16-byte aligned", fn);
+}
 size_t part_bytes(int64_t T, int64_t N) { return (size_t) ((T * N + 3) / 4 * 4) * 4; }
 
 /// A launch's split count as it runs, K's parts in whole slabs: `kz` a part's length.
@@ -343,7 +343,6 @@ void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner,
     a.N = (int) p.N;
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
-    a.nO = t_inner ? nN : nT;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, f.BK, kz);
     a.kz = (int) kz;
@@ -390,7 +389,6 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
     a.N = (int) p.N;
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
-    a.nO = t_inner ? nN : nT;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, kSgK, kz);
     a.kz = (int) kz;
@@ -401,8 +399,8 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
         a.zstride = zs;
         a.alpha = 1.0f;
         a.beta = 0.0f;
-        // a store of four values: Y's fours lie at multiples of 16 bytes
-        a.flags = (t_inner ? kTInner : 0) | (aligned16(scratch.p) && p.N % 4 == 0 ? kYQuad : 0);
+        // a store of four values: Y's fours lie at multiples of 16 bytes (the scratch is aligned)
+        a.flags = (t_inner ? kTInner : 0) | (p.N % 4 == 0 ? kYQuad : 0);
         r.run(a, dim3((unsigned) (nT * nN), 1, (unsigned) splits), st);
         const long long n4 = (p.T * p.N + 3) / 4;
         tc_reduce_kernel<false><<<(unsigned) ((n4 + 255) / 256), 256, 0, st>>>(
@@ -418,11 +416,12 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
     }
 }
 
-/// Rows that take plain loads: 64 x 64 tiles, K split for a block an SM where the scratch has the room.
-int plain_splits(const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
+/// Rows that take plain loads: the plain instance's tiles, K split for a block an SM where the scratch has the room.
+template <class Form>
+int plain_splits(const Form& f, const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmScratch& scratch) {
     const size_t part = part_bytes(T, N);
-    const int64_t tiles = ((T + 63) / 64) * ((N + 63) / 64);
-    int z = (int) std::min<int64_t>((c.d.sms + tiles - 1) / tiles, (K + 31) / 32);
+    const int64_t tiles = ((T + f.bm() - 1) / f.bm()) * ((N + f.bn() - 1) / f.bn());
+    int z = (int) std::min<int64_t>((c.d.sms + tiles - 1) / tiles, (K + f.bk() - 1) / f.bk());
     z = (int) std::min<size_t>((size_t) z, scratch.p != nullptr && part > 0 ? scratch.bytes / part : 1);
     return std::max(1, z);
 }
@@ -434,7 +433,7 @@ int plain_splits(const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmS
 
 /// the row kernel's time where it may run (a few outputs a row), else never cheaper
 double rows_price(const gp::Card& c, int64_t T, int64_t N, int64_t K) {
-    return N <= kRdN ? gp::price_rows(c, T, N, K) : 1e300;
+    return N <= kRdN ? gp::price_rows(c, T, N, K) : gp::kNoOther;
 }
 
 // ---- LAMINA_GEMM_LOG=<file>: every product counted by its card, kind, shape, plan and scratch, the table written to
@@ -493,7 +492,7 @@ void log_call(const char* kind, bool half_out, bool acc, int64_t T, int64_t N, i
               const std::string& instance, int splits, bool x_inner, const GemmScratch& scratch, cudaStream_t st) {
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess) (void) cudaGetLastError();
-    const int dev = device();
+    const int dev = table_device("gemm");
     CallLog& g = *g_call_log;
     const std::lock_guard<std::mutex> lock(g.mu);
     if (g.cards.find(dev) == g.cards.end()) {
@@ -522,6 +521,7 @@ size_t gemm_scratch_bytes(int64_t T, int64_t N) {
 
 void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm16", scratch);
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
         refuse("gemm16: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
@@ -530,7 +530,7 @@ void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     const gp::Card& c = card();
     const char* kind = p.bf16 ? "bf16" : "f16";
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 8 == 0 && p.K % 8 == 0)) {
-        const int z = plain_splits(c, p.T, p.N, p.K, scratch);
+        const int z = plain_splits(gp::kTcPlain, c, p.T, p.N, p.K, scratch);
         if (logging())
             log_call(kind, p.y_half, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kTcPlain), z, false, scratch,
                      st);
@@ -582,6 +582,7 @@ int gemm16_forms(int form, char* name, size_t name_size) {
 
 void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm16_form", scratch);
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     if (form < 0 || form >= gp::kTcCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 8 != 0 ||
         p.K % 8 != 0 || splits < 1 ||
@@ -626,7 +627,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
         }
         a.first[a.n] = blocks;
         if (blocks == 0) continue;
-        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem);
+        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem, "gemm16_grouped");
         tc_group_kernel<MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
     }
     check("gemm16_grouped");
@@ -634,6 +635,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
 
 void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm32", scratch);
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
         refuse("gemm32: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
@@ -641,13 +643,13 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     const gp::Card& c = card();
     if (!(aligned16(p.x) && aligned16(p.w) && ldx % 4 == 0 && p.K % 4 == 0)) {
-        const int z = plain_splits(c, p.T, p.N, p.K, scratch);
+        const int z = plain_splits(gp::kSgPlain, c, p.T, p.N, p.K, scratch);
         if (logging())
             log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plain", name_of(gp::kSgPlain), z, false, scratch,
                      st);
         launch_sg(gp::kSgPlain, kSgPlainRun, z, false, p, ldx, ldy, scratch, st);
     } else {
-        const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, 1e300);
+        const gp::Plan pl = plan(c, gp::kSg, p.T, p.N, p.K, scratch.p != nullptr ? scratch.bytes : 0, gp::kNoOther);
         if (logging())
             log_call("f32", false, p.beta != 0.0f, p.T, p.N, p.K, "plan", name_of(gp::kSg[pl.cfg]), pl.splits,
                      pl.t_inner, scratch, st);
@@ -657,7 +659,7 @@ void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
 }
 
 int gemm32_plan(int64_t T, int64_t N, int64_t K, size_t scratch_bytes, char* name, size_t name_size, bool* x_inner) {
-    const gp::Plan pl = plan(card(), gp::kSg, T, N, K, scratch_bytes, 1e300);
+    const gp::Plan pl = plan(card(), gp::kSg, T, N, K, scratch_bytes, gp::kNoOther);
     gp::kSg[pl.cfg].name(name, name_size);
     if (x_inner != nullptr) *x_inner = pl.t_inner;
     return pl.splits;
@@ -670,6 +672,7 @@ int gemm32_forms(int form, char* name, size_t name_size) {
 
 void gemm32_form(int form, int splits, bool x_inner, const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
+    check_scratch("gemm32_form", scratch);
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
     if (form < 0 || form >= gp::kSgCount || p.K <= 0 || !aligned16(p.x) || !aligned16(p.w) || ldx % 4 != 0 ||
         p.K % 4 != 0 || splits < 1 ||

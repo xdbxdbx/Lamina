@@ -15,8 +15,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdio>
-#include <cstdlib>
 #include <exception>
 
 namespace lamina::kernels {
@@ -216,9 +214,9 @@ __global__ void copy_indexed_kernel(float* __restrict__ dst, const float* __rest
         dst[i] = src[(size_t) idx * stride + i];
 }
 
-__global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
+__global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n, int cap,
                                    uint4* __restrict__ dst, long long per) {
-    const long long total = (long long) *n * per;
+    const long long total = (long long) min(*n, cap) * per;
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
          i += (long long) gridDim.x * blockDim.x) {
         const long long k = i / per, off = i - k * per;
@@ -234,18 +232,19 @@ __global__ void fetch_listed_rows_kernel(const int32_t* list, const float4* src,
     const bool first = blockIdx.x == 0 && threadIdx.x == 0;
     if (i == 0 && first) list_dev[0] = n;   // every part writes the same count
     if (i < lo || i >= hi) return;
-    const int r = list[4 + i];
-    if (first) list_dev[4 + i] = r;
+    const int r = list[kListedHeader + i];
+    if (first) list_dev[kListedHeader + i] = r;
     if (src == nullptr || r < 0 || r >= cap) return;   // (no src: the list words alone)
     const long long step = (long long) gridDim.x * blockDim.x;
     for (long long c = (long long) blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += step)
         dst[r * n4 + c] = src[r * n4 + c];
 }
 
-__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, unsigned long long base,
+__global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, int cap, unsigned long long base,
                                    long long bytes) {
-    const int k = threadIdx.x;
-    if (k < *n) ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
+    const int m = min(*n, cap);
+    for (int k = threadIdx.x; k < m; k += blockDim.x)
+        ptr[k] = base + (unsigned long long) k * (unsigned long long) bytes;
 }
 
 __global__ void hit_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
@@ -274,12 +273,13 @@ __global__ void gather_rows_kernel(const U* __restrict__ src, long long row_unit
 }
 
 __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, int n) {
-    const int i = threadIdx.x;
-    if (i < n) ids[i] = table[ids[i]];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ids[i] = table[ids[i]];
 }
 
-__global__ void row_top_prob_kernel(const float* __restrict__ logits, int n_vocab, const int32_t* __restrict__ ids,
-                                    float* __restrict__ probs) {
+constexpr int kTopProbThreads = 1024;
+__global__ void __launch_bounds__(kTopProbThreads) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                       const int32_t* __restrict__ ids,
+                                                                       float* __restrict__ probs) {
     __shared__ float part[32];
     const int t = blockIdx.x;
     const float* l = logits + (size_t) t * n_vocab;
@@ -319,13 +319,16 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     if (blob_bytes % 16 != 0) {
         refuse("fetch_blobs: blob size must be a multiple of 16");
     }
-    fetch_blobs_kernel<<<kCopyBlocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst,
+    fetch_blobs_kernel<<<kCopyBlocks, 256, 0, (cudaStream_t) stream>>>(src, n, cap, (uint4*) dst,
                                                                        (long long) (blob_bytes / 16));
     check("fetch_blobs");
 }
 
 void fetch_listed_rows(const int32_t* list, const float* src, float* dst, int32_t* list_dev, int cap, int64_t n_embd,
                        void* stream, int part) {
+    if (part >= kListedParts) {
+        refuse("fetch_listed_rows: part %d of a list of %d", part, kListedParts);
+    }
     if (cap <= 0) return;
     const long long n4 = n_embd / 4;
     const unsigned bx = src == nullptr ? 1u : (unsigned) ((n4 + 255) / 256);
@@ -334,8 +337,10 @@ void fetch_listed_rows(const int32_t* list, const float* src, float* dst, int32_
     check("fetch_listed_rows");
 }
 
-void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {
-    rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, (unsigned long long) base, (long long) blob_bytes);
+void rebase_ptrs(unsigned long long* ptr, const int32_t* n, int cap, uint8_t* base, int64_t blob_bytes, void* stream) {
+    if (cap <= 0) return;
+    rebase_ptrs_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ptr, n, cap, (unsigned long long) base,
+                                                             (long long) blob_bytes);
     check("rebase_ptrs");
 }
 
@@ -399,7 +404,7 @@ void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    row_top_prob_kernel<<<n_rows, kTopProbThreads, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
     check("row_top_prob");
 }
 
@@ -624,6 +629,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
         refuse("gdn_ab_multi: invalid arguments");
     }
+    if (h_v < 1) return;
     gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + (kAbRows - 1)) / kAbRows), kAbRows * 32, 0, (cudaStream_t) stream>>>(
         x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
     check("gdn_ab_multi");
@@ -699,6 +705,7 @@ void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_t
 }
 
 void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* index, int64_t n, void* stream) {
+    if (n <= 0) return;
     const unsigned blocks = (unsigned) ((n + 255) / 256 < 64 ? (n + 255) / 256 : 64);
     copy_indexed_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, src, stride, index, n);
     check("copy_indexed");

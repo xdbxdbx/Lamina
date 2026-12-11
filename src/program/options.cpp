@@ -89,7 +89,7 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: rotary positions for a context past the trained 262,144 tokens, as llama.cpp computes them "
          "(default none); fixed for the run, so the output changes at every length"},
         {"--rope-scale", "F", S, "Flash-Next: the context's extension factor (2: 524,288 tokens)"},
-        {"--rope-freq-base", "N", S, "Flash-Next: the rotation base (0, the default: the model's 1e7)"},
+        {"--rope-freq-base", "N", S, "Flash-Next: the rotation base (0, the default: the file's rope.freq_base)"},
         {"--rope-freq-scale", "F", S, "Flash-Next: the frequency scale (0, the default: 1 / --rope-scale)"},
         {"--yarn-orig-ctx", "N", S, "Flash-Next: YaRN's trained context (0, the default: 262,144)"},
         {"--yarn-ext-factor", "F", S, "Flash-Next: YaRN's extrapolation mix (below 0, the default: 1 for yarn)"},

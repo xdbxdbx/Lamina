@@ -570,15 +570,15 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
         session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1));
     } else {
         cudaDeviceSynchronize();
-        if (!(split ? session_ckpt_save_layers(ss_, g_, pos, host, stream_, 0, split_from, 0)
-                    : session_ckpt_save(ss_, g_, pos, host, stream_)))
+        if (!(split ? session_ckpt_save_layers(ss_, g_, host, stream_, 0, split_from, 0)
+                    : session_ckpt_save(ss_, g_, host, stream_)))
             return false;
     }
     if (split) split_save(pos, host);
     return true;
 }
 
-bool PromptCache::state_load(int64_t pos, const void* host) { return session_ckpt_load(ss_, g_, pos, host, stream_); }
+bool PromptCache::state_load(int64_t, const void* host) { return session_ckpt_load(ss_, g_, host, stream_); }
 
 void PromptCache::state_zero() {
     session_zero(ss_, g_, stream_);
@@ -702,7 +702,8 @@ void SequenceCache::drop_prepared() {
 
 std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) const {
     // [page][kv_head][page_size][head_dim] with an identity page table: a run of pages is one range of each pool.
-    // The indexer's pooled rows are one per idx_block cells, and two more past a range's last (as for its end).
+    // The indexer's pooled rows: those of the blocks the range's cells complete (an open block's is not read: its
+    // key is the checkpoint's).
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);
     const uint64_t row = (uint64_t) g_.idx_key_dim * sizeof(float);
     const uint64_t page = (uint64_t) g_.n_head_kv * (uint64_t) sh.page_size;   // rows a page
@@ -713,8 +714,8 @@ std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) con
         for (const KvArray& a : qsa_kv_arrays(*st, g_))
             parts.push_back({(uint8_t*) a.data + (uint64_t) p0 * page * a.row_bytes,
                              (uint64_t) std::max<int64_t>(0, p1 - p0) * page * a.row_bytes});
-        const int64_t rows = st->max_cells / sh.idx_block + 2;
-        const int64_t r0 = std::min(rows, lo / sh.idx_block), r1 = std::min(rows, hi / sh.idx_block + 2);
+        const int64_t rows = st->max_cells / sh.idx_block;
+        const int64_t r0 = std::min(rows, lo / sh.idx_block), r1 = std::min(rows, hi / sh.idx_block);
         parts.push_back(
             {(uint8_t*) st->idx_pooled + (uint64_t) r0 * row, (uint64_t) std::max<int64_t>(0, r1 - r0) * row});
     }

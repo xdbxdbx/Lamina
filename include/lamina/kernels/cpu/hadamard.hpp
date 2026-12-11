@@ -19,12 +19,12 @@ inline constexpr int kHadamardBlock = 128;
 
 struct HadamardSpec {
     int block = 0;                             ///< 0: no Hadamard-folded experts
-    std::map<int, std::vector<float>> signs;   ///< width -> +1/-1 per input value (none: identity signs)
+    std::map<int, std::vector<float>> signs;   ///< width -> +1/-1 per input value, one each folded width
     std::vector<uint8_t> roles;                ///< per layer: bit 0 gate, bit 1 up, bit 2 down
     bool any() const { return block > 0; }
     bool gu(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 3u) != 0; }
     bool down(int64_t layer) const { return block > 0 && (roles[(size_t) layer] & 4u) != 0; }
-    /// The sign vector of `width`, or nullptr (identity signs)
+    /// The sign vector of `width`, or nullptr: no fold of that width (the loader refuses a fold without its vector)
     const float* signs_of(int width) const {
         const auto it = signs.find(width);
         return it == signs.end() ? nullptr : it->second.data();

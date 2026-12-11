@@ -9,7 +9,7 @@
 // V, k8v4's V) the same way, their codes made signed bytes: the queries of a rotated K are rotated and the output of a
 // rotated V rotated back inside, so callers pass and get the model's vectors whatever the format.  FP16 pools in FP32.
 //
-// The prompt path's queries fill the GPU by their number.  A verify window's 1-4 queries would leave most of it idle,
+// The prompt path's queries fill the GPU by their number.  A verify window's 1-8 queries would leave most of it idle,
 // so the decode splits each query's cells among up to 20 blocks (a tile's cells at least, all queries' blocks in one
 // wave) whose partial sums a merge adds with the usual log-sum-exp rescale.  Grids are sized by the capacity; the real
 // count comes from `step[kStepWidth]` as for every other capturable QSA kernel.

@@ -4,7 +4,7 @@
 // --yarn-orig-ctx names another).  Scaling re-uses positions past that by rescaling the rotation angles; the
 // Flash-Next path's command line sets it (it reads no `rope.scaling` keys).  Three types, the llama.cpp set:
 //
-//   none    freq_scale 1, no correction                      - today's behaviour, exactly
+//   none    freq_scale 1, no correction                      - the unscaled rotation, exactly
 //   linear  Position Interpolation: angles shrunk by 1/factor - every position fits again, all
 //           frequencies compressed uniformly
 //   yarn    YaRN: high-frequency pairs keep their trained angles (extrapolate), low-frequency
@@ -23,21 +23,18 @@
 // HOW IT REACHES THE ROPE.  Every rope kernel takes the resolved constants as kernel arguments
 // (`RopeKernelArgs`, through `rope_scaled_angle`), in an instance of its own: the unscaled kernels carry no scaling.
 //
-// **PROCESS CONSTANTS, SET ONCE BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
+// **A RUN'S CONSTANTS, SET BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
 // time, so the scaling must be fixed before `session_init` captures the layers - which is exactly
 // the constraint the per-token positions already respect by living in device memory (the window's staging).
-// `rope_scaling_set()` is called once from the engine's startup, after CLI and GGUF defaults meet,
-// before any graph exists.  There is deliberately no way to change it mid-process: the K already in
-// the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.
+// `rope_scaling_set()` is called at each run's start (lamina's server runs one model after another in its process),
+// after CLI and GGUF defaults meet, before any of the run's graphs exist and with no kernel of an earlier run in
+// flight.  There is deliberately no way to change it within a run: the K already in the cache is stored POST-RoPE,
+// so a change would mix two scalings in one cache.
 #pragma once
 
-#include <cmath>
+#include "lamina/kernels/hd.hpp"
 
-#if defined(__CUDACC__)
-#define LAMINA_ROPE_SCALING_HD __host__ __device__
-#else
-#define LAMINA_ROPE_SCALING_HD
-#endif
+#include <cmath>
 
 namespace lamina::kernels {
 
@@ -45,7 +42,7 @@ enum class RopeScalingType { None, Linear, YaRN };
 
 /// The float32 constants the rope kernels take (`rope_scaled_angle`'s arguments).  The defaults are
 /// the identity: freq_scale 1, no correction, magnitude 1 - with them the helper computes `cosf(theta) * 1.0f`
-/// on `1.0f * theta`, which is exactly today's unscaled `cosf(theta)` bit for bit.
+/// on `1.0f * theta`, which is the unscaled `cosf(theta)` bit for bit.
 struct RopeKernelArgs {
     float freq_scale = 1.0f;
     float corr_low = 0.0f;
@@ -59,7 +56,7 @@ struct RopeKernelArgs {
 /// Default-constructed: no scaling (freq_scale 1, mscale 1, no correction).
 struct RopeScaling {
     RopeScalingType type = RopeScalingType::None;
-    double freq_base = 1e7;     ///< `--rope-freq-base`, else 1e7 (the file's rope.freq_base is not read)
+    double freq_base = 1e7;     ///< `--rope-freq-base`, else the file's rope.freq_base
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
     double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)
@@ -85,25 +82,25 @@ struct RopeScaling {
 
     /// The correction window, in PAIR indices: below `out[0]` pairs extrapolate (keep the trained
     /// angles), above `out[1]` they interpolate, in between they blend.  Transcribed from ggml's
-    /// `ggml_rope_yarn_corr_dims` (see the derivation comment at `rope_yarn_corr_dim` below).
-    void corr_dims(int n_rot, double out[2]) const {
-        const double start = std::floor(rope_yarn_corr_dim(n_rot, orig_ctx, beta_fast, freq_base));
-        const double end = std::ceil(rope_yarn_corr_dim(n_rot, orig_ctx, beta_slow, freq_base));
+    /// `ggml_rope_yarn_corr_dims` in its float32 (see the derivation comment at `rope_yarn_corr_dim` below).
+    void corr_dims(int n_rot, float out[2]) const {
+        const float start = std::floor(rope_yarn_corr_dim(n_rot, (int) orig_ctx, (float) beta_fast, (float) freq_base));
+        const float end = std::ceil(rope_yarn_corr_dim(n_rot, (int) orig_ctx, (float) beta_slow, (float) freq_base));
         out[0] = start < 0 ? 0 : start;
-        out[1] = end > (double) (n_rot - 1) ? (double) (n_rot - 1) : end;
+        out[1] = end > (float) (n_rot - 1) ? (float) (n_rot - 1) : end;
     }
 
     /// The rope kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold, so an
-    /// unscaled run computes exactly what it computed before scaling existed.  Linear/YaRN: ggml's `rope_yarn`
+    /// unscaled run computes the unscaled rotation exactly.  Linear/YaRN: ggml's `rope_yarn`
     /// arguments (`attn_factor` is the raw knob; the helper applies the log term when correcting).
     RopeKernelArgs kernel_args(int n_rot) const {
         RopeKernelArgs a;
         if (type == RopeScalingType::None) return a;
-        double cd[2];
+        float cd[2];
         corr_dims(n_rot, cd);
         a.freq_scale = (float) freq_scale();
-        a.corr_low = (float) cd[0];
-        a.corr_high = (float) cd[1];
+        a.corr_low = cd[0];
+        a.corr_high = cd[1];
         a.ext_factor = (float) ext_factor;
         a.attn_factor = (float) attn_factor;
         return a;
@@ -112,10 +109,11 @@ struct RopeScaling {
 private:
     /// ggml/src/ggml.c: "Apparently solving `n_rot = 2pi * x * base^((2 * max_pos_emb) / n_dims)`
     /// for x, we get `corr_dim(n_rot) = n_dims * log(max_pos_emb / (n_rot * 2pi)) / (2 * log(base))`".
-    /// float64 where ggml's takes float32: the two floor and ceil alike unless a dim lies within float32's
-    /// rounding of an integer.
-    static double rope_yarn_corr_dim(int n_dims, double n_ctx_orig, double n_rot, double base) {
-        return (double) n_dims * std::log(n_ctx_orig / (n_rot * 2.0 * 3.14159265358979323846)) / (2.0 * std::log(base));
+    /// float32 as ggml's: a dim within float32's rounding of an integer floors or ceils to ggml's pair (in float64,
+    /// base 13,197,151 over 262,144 cells puts the low bound at 13, ggml's at 14).
+    static float rope_yarn_corr_dim(int n_dims, int n_ctx_orig, float n_rot, float base) {
+        return (float) n_dims * std::log((float) n_ctx_orig / (n_rot * 2.0f * 3.14159265358979323846f)) /
+               (2.0f * std::log(base));
     }
 };
 
@@ -125,7 +123,7 @@ private:
 /// `y = (i0 / 2 - low) / max(0.001, high - low)`.  ggml passes the even dim index `i0`; this takes
 /// the pair index (ggml's `i0/2`) so Lamina's pair-indexed kernels don't re-derive the mapping.  The
 /// 0.001 floor on the denominator is ggml's, kept verbatim: `corr_dims` can produce low == high.
-LAMINA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pair) {
+LAMINA_HD inline float rope_yarn_ramp(float low, float high, int pair) {
     const float y = ((float) pair - low) / (high - low > 0.001f ? high - low : 0.001f);
     const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
     return 1.0f - clamped;
@@ -137,9 +135,8 @@ LAMINA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pa
 /// to take cos/sin of, with ggml's mscale already folded in.  `mscale_in` must be `attn_factor`
 /// (ggml's kernels receive the raw knob and apply the log term here, where it is per-pair constant;
 /// this helper keeps that shape so the native path reads against ggml line by line).
-LAMINA_ROPE_SCALING_HD inline void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low,
-                                                     float corr_high, float ext_factor, float mscale_in, int pair,
-                                                     float& cos_out, float& sin_out) {
+LAMINA_HD inline void rope_scaled_angle(float theta_extrap, float freq_scale, float corr_low, float corr_high,
+                                        float ext_factor, float mscale_in, int pair, float& cos_out, float& sin_out) {
     // The interpolation, always applied; the correction mixed in on top (ggml-cuda/rope.cu rope_yarn).
     float theta = freq_scale * theta_extrap;
     float mscale = mscale_in;
@@ -176,9 +173,9 @@ inline const char* rope_scaling_invalid(const RopeScaling& s) {
     return nullptr;
 }
 
-/// The process's one rope configuration.  Set it ONCE at startup, after the CLI and the model file
+/// The running engine's rope configuration.  Set at each run's start, after the CLI and the model file
 /// have agreed on the values and BEFORE `session_init` (which captures the graphs); read it when launching
-/// the rope kernels.  Plain storage, no atomics: one writer on the startup thread, every reader after it.
+/// the rope kernels.  Plain storage, no atomics: one writer on the starting thread, every reader after it.
 void rope_scaling_set(const RopeScaling& scaling);
 const RopeScaling& rope_scaling();
 

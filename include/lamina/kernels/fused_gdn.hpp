@@ -1,10 +1,10 @@
 // include/lamina/kernels/fused_gdn.hpp - the gated delta-net step and its output norm in ONE kernel.
 //
-// The state is stored `[row][head][col]`.  llama.cpp's gated_delta_net.cu gives each warp one (head, column) and
-// strides its 32 lanes over the 128 ROWS, which in this layout puts every lane's load 24.5 KB from its neighbour's:
-// each 32 B sector would deliver 4 useful bytes.  Here a block owns one whole head, its 512 threads are (row group
-// of 32, column), and a row's 128 columns are one contiguous 512 B load.  With the head in one block, the per-head
-// RMS norm, the norm weight and the output gate run in the same kernel.
+// The state is stored `[row][head][col]`.  A warp of one (head, column) striding its 32 lanes over the 128 ROWS would
+// put every lane's load 24.5 KB from its neighbour's in this layout: each 32 B sector would deliver 4 useful bytes.
+// Here a block owns one whole head, its 512 threads are (row group of 32, column), and a row's 128 columns are one
+// contiguous 512 B load.  With the head in one block, the per-head RMS norm, the norm weight and the output gate run in
+// the same kernel.
 //
 //   S <- g S + k (beta (v - g S^T k))^T      (g = exp(gate[head]) per value head; value head h reads q/k head h % h_k)
 //   o  = (S^T q) / sqrt(128)

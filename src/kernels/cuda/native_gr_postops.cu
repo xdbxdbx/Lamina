@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_gr_postops.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
@@ -51,10 +52,6 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
     // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }
-void check_pointer(const void* p) {
-    if (!p || reinterpret_cast<std::uintptr_t>(p) % alignof(float))
-        throw std::invalid_argument("native GR postops require non-null four-byte aligned pointers");
-}
 void check_shape(int n, int hc) {
     if (n <= 0 || hc <= 0 || std::uint64_t(n) * hc > std::uint64_t(std::numeric_limits<int>::max()))
         throw std::invalid_argument("native GR postops require positive bounded dimensions");
@@ -70,11 +67,16 @@ void check_launch() {
 void native_gr_post(const float* residual, const float* block_out, const float* inject, float* output, int n_embd,
                     int hc, void* stream, int n_tok) {
     check_shape(n_embd, hc);
-    check_pointer(residual);
-    check_pointer(block_out);
-    check_pointer(inject);
-    check_pointer(output);
     if (n_tok < 1) throw std::invalid_argument("native GR postops require one token or more");
+    const std::size_t stack = std::size_t(n_tok) * n_embd * hc * sizeof(float);
+    const Span r{residual, stack}, b{block_out, std::size_t(n_tok) * n_embd * sizeof(float)},
+        in{inject, std::size_t(n_tok) * hc * sizeof(float)}, o{output, stack};
+    if (!span_ok(r) || !span_ok(b) || !span_ok(in) || !span_ok(o))
+        throw std::invalid_argument("native GR postops require non-null four-byte aligned bounded buffers");
+    // the output may be the residual exactly; no other two overlap
+    if (spans_overlap(r, b) || spans_overlap(r, in) || spans_overlap(b, in) || spans_overlap(o, b) ||
+        spans_overlap(o, in) || (output != residual && spans_overlap(o, r)))
+        throw std::invalid_argument("native GR postops: buffers overlap (the output may be the residual exactly)");
     post<<<dim3(blocks(std::size_t(n_embd) * hc), unsigned(n_tok)), THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
         residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc));
     check_launch();

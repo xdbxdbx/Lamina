@@ -32,7 +32,7 @@ struct Options {
     /// rope.scaling keys).  A process constant, resolved before session_init and any graph capture.
     std::string rope_scaling;           ///< --rope-scaling none|linear|yarn
     double rope_scale = 0;              ///< --rope-scale F (0 = absent; >= 1 when given)
-    double rope_freq_base = 0;          ///< --rope-freq-base N (0 = 1e7)
+    double rope_freq_base = 0;          ///< --rope-freq-base N (0: the file's rope.freq_base)
     double rope_freq_scale = 0;         ///< --rope-freq-scale F (0 = 1/factor)
     double yarn_orig_ctx = 0;           ///< --yarn-orig-ctx N (0 = 262144)
     double yarn_ext_factor = -1.0;      ///< --yarn-ext-factor F (< 0 = auto: 1 for yarn, else 0)

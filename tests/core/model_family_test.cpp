@@ -1,7 +1,8 @@
 // tests/core/model_family_test.cpp - the model families on synthetic GGUFs: no model, no GPU.
 //
 //   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the compiled kernels'
-//     guard (geometry_unsupported) refuses Qwen3.6's geometry and takes Flash-Next's;
+//     guard (geometry_unsupported) refuses Qwen3.6's geometry and an expert count no router takes, and takes
+//     Flash-Next's;
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults, and
 //     refuses a key past kGeometryKeyMax by its name (before the products of it overflow);
@@ -270,6 +271,35 @@ int main(int argc, char** argv) {
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
         check(geometry_of(cp, f, err) && f.n_expert == 256 && lamina::geometry_unsupported(f).empty(),
               "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+        Dims pruned = kFlashNext;
+        pruned.experts = 384;
+        const fs::path pp = d.path / "pruned.gguf";
+        fixture::write(pp, metadata("qwen4exp", pruned, 8), {});
+        // the rotations' base is the file's (1e7 where it has none), a base not above 1 refused
+        std::vector<Kv> rk = metadata("qwen4exp", kFlashNext, 8);
+        rk.push_back(fixture::f32("qwen4exp.rope.freq_base", 5e6f));
+        const fs::path rp = d.path / "rope.gguf";
+        fixture::write(rp, rk, {});
+        check(geometry_of(rp, f, err) && f.rope_base == 5e6 && geometry_of(fn, f, err) && f.rope_base == 1e7,
+              "rope.freq_base is the file's, 1e7 where it has none");
+        rk.back() = fixture::f32("qwen4exp.rope.freq_base", 0.5f);
+        fixture::write(rp, rk, {});
+        const bool okr = geometry_of(rp, f, err);
+        check(!okr && err == "qwen4exp.rope.freq_base must be a number above 1",
+              "a rope.freq_base not above 1 is refused: " + err);
+        // the M-RoPE sections the kernels rotate taken, others refused
+        rk.back() = fixture::u32s("qwen4exp.rope.dimension_sections", {11, 11, 10, 0});
+        fixture::write(rp, rk, {});
+        err.clear();
+        check(geometry_of(rp, f, err), "rope.dimension_sections 11/11/10/0 taken" + err);
+        rk.back() = fixture::u32s("qwen4exp.rope.dimension_sections", {12, 10, 10, 0});
+        fixture::write(rp, rk, {});
+        const bool oks = geometry_of(rp, f, err);
+        check(!oks && err.find("qwen4exp.rope.dimension_sections = 12/10/10/0 over 32 rotated pairs") == 0,
+              "other M-RoPE sections are refused, naming the key: " + err);
+        const bool okp = geometry_of(pp, f, err);
+        check(!okp && err.find("qwen4exp.expert_count = 384") == 0,
+              "an expert count no router is compiled for is refused, naming the key: " + err);
         // an MTP block inside a Flash-Next file (block_count 49 counting it, nextn_predict_layers 1): the trunk's 48
         // layers are the compiled geometry, the block apart, and compress_ratios lists all 49
         Dims with_mtp = kFlashNext;
