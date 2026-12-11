@@ -261,7 +261,7 @@ drafts can. `tools/flash_lanes_gate.py --exact` requires them equal token for to
 pin each of those: `--window-exact` (every row computed as in a window of one: no tensor-core products, each query's
 attention a launch of its own), `LAMINA_IQ_MT_MIN=1` (the CPU pool's kernels the same for one row as for several),
 `--adapt-every 0`, `--pcie-frac 0`, no GPU tier, `--no-prefill-borrow` and `--no-kv-grow` (no expert changes place
-while the runs go on). That gate has not been run on a GPU yet.
+while the runs go on), and passes at 2 and 8 lanes, with and without `--batch-mtp`.
 
 ## Qwen3.6-35B-A3B and Qwen3.8-27B
 

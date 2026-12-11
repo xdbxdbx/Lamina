@@ -210,8 +210,11 @@ struct Options {
     /// drafts than --spec gives the draft layer, the next window verifies up to kVerifyMaxT - 1 of them instead;
     /// 0 = off.
     int spec_lookup = 16;
-    /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup.
-    int max_window() const { return spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec; }
+    /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup or lanes (--serve --batch: a
+    /// lane window holds a row of each lane, whatever the drafts)
+    int max_window() const {
+        return spec_lookup > 0 || (serve && batch > 1) ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec;
+    }
     /// Stop when the model emits an end-of-turn token: --eos-ids, else the model file's (GgufFile::end_ids:
     /// <|endoftext|> and <|im_end|>).
     bool stop_eos = false;
