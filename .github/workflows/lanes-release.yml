@@ -1,10 +1,12 @@
-# A test release of the integration branch, by hand: the Windows x64 CUDA build (build.yml) published as a prerelease of
-# this repository, tagged lanes-<the commit's short hash>.  No version, tag or release-branch checks: it is not a
-# version.  It runs on integration alone, and never on the upstream repository.
+# A test release of the integration branch: pushing a tag lanes-<the commit's first 8 hex digits> on a commit of
+# integration builds the Windows x64 CUDA build (build.yml) and publishes it as a prerelease of this repository under that
+# tag.  No version or release-branch checks: it is not a version.  A tag runs the workflow from its own commit, where a run
+# by hand would need the workflow on the default branch, which mirrors upstream.  Never on the upstream repository.
 name: Lanes release
 
 on:
-  workflow_dispatch:
+  push:
+    tags: ['lanes-*']
 
 permissions:
   contents: read
@@ -15,18 +17,27 @@ concurrency:
 
 jobs:
   tag:
-    # (integration only; never the upstream repository, whose releases are its own)
-    if: github.ref == 'refs/heads/integration' && github.repository != 'eddoursul/Lamina'
+    # (never the upstream repository, whose releases are its own)
+    if: github.repository != 'eddoursul/Lamina'
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: The tag, not released yet
+      - name: The tag names its commit, which is on integration, and is not released yet
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="lanes-${GITHUB_SHA::8}"
+          tag="$GITHUB_REF_NAME"
+          if [[ "$tag" != "lanes-${GITHUB_SHA::8}" ]]; then
+            echo "::error::the tag $tag does not name its commit: lanes-${GITHUB_SHA::8}"
+            exit 1
+          fi
+          on=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...integration" --jq .status)
+          if [[ "$on" != "ahead" && "$on" != "identical" ]]; then
+            echo "::error::$GITHUB_SHA is not on integration ($on)"
+            exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::error::$tag is released already"
             exit 1
@@ -58,5 +69,5 @@ jobs:
             A test build of the integration branch at ${{ github.sha }}, Windows x64 alone: `lamina-<tag>-bin-win-cuda-<x.y>-x64`, the server with the CUDA runtime linked in (it needs the NVIDIA driver alone, one for CUDA 13 or newer). Extract it into a folder and run `lamina serve -m MODEL.gguf`. It is built for RTX 30, 40 and 50 GPUs. Not a version.
         run: |
           ls -l dist
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$TAG" --notes "$NOTES"
