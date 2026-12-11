@@ -240,8 +240,8 @@ struct Serve {
     /// The cells a request's prompt continues from and the session it runs in, the engine's state set there: the end
     /// of the conversation a session holds, a checkpoint of it, a parked conversation taken back, or a start borrowed
     /// from another conversation (a session's, also one that decodes: copied from its K / V; or a parked one's); 0: an
-    /// empty sequence.  A new conversation takes the session that holds nothing, else the one whose conversation is
-    /// the smallest, which is parked.  -1: every session decodes.  A conversation is continued by requests with its
+    /// empty sequence.  A new conversation takes the session that holds nothing, else the one used longest ago,
+    /// whose conversation is parked.  -1: every session decodes.  A conversation is continued by requests with its
     /// adapters' scales only.
     int64_t cache_begin(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<float>& lora, int& session) {

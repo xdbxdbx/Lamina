@@ -7,8 +7,8 @@
 //     fixed-size state at one position.  The K/V cells are indexed by position, so restoring a checkpoint at `pos`
 //     and overwriting the cells from `pos` on continues the sequence from there.  An engine that decodes several
 //     requests together has a session for each, and every session holds a live conversation: a request runs in the
-//     session that holds its conversation, a new conversation in the one whose conversation is the smallest (one
-//     that holds nothing first), and one that shares its start with a conversation another session holds copies
+//     session that holds its conversation, a new conversation in one that holds nothing, else the one used
+//     longest ago, and one that shares its start with a conversation another session holds copies
 //     that start from there;
 //   * PARKED conversations: a conversation the live one replaced, kept in host memory with its K/V cells and its own
 //     checkpoints, so a client that alternates between conversations (a chat and its title request, an agent and its
