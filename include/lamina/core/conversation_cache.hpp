@@ -228,23 +228,21 @@ constexpr int kMaxSessions = 64;
 /// decode, then the park, then a decoding session.
 ///   * A conversation's own next request (superseded: its end, few cells before it, the same request again, its last
 ///     answer in another rendering) continues it where it is: in its session, or back from the park.
-///   * Any other request is a new conversation, which takes the session whose conversation is the smallest (one that
-///     holds nothing first; of equal ones the one used longest ago) - a session's conversation that gives way is
-///     parked (SequenceCache::begin), which costs by its cells, as bringing it back does, and where the park cannot
-///     take it, reading it again does - and starts there from what it shares with another: cells copied from that
-///     one's session or from the park.  Where the session it takes is the lender's own, it continues in place, and
-///     the lender is parked first when a kParkShare-th of it or more is dropped.
-/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), the one whose
-/// conversation is the smallest, of equal ones the one used longest ago; -1: every one decodes.
+///   * Any other request is a new conversation, which takes the session that holds nothing, else the one used longest
+///     ago, whatever its size - a session's conversation that gives way is parked (SequenceCache::begin), and where
+///     the park cannot take it, it is read again when it comes back - and starts there from what it shares with
+///     another: cells copied from that one's session or from the park.  Where the session it takes is the lender's own,
+///     it continues in place, and the lender is parked first when a kParkShare-th of it or more is dropped.
+/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), one that holds
+/// nothing, else the one used longest ago (the smallest stamp); -1: every one decodes.
 inline int new_session(const std::vector<Seq>& lives, uint64_t busy) {
     int at = -1;
     for (int s = 0; s < (int) lives.size(); ++s) {
         if (((busy >> s) & 1) != 0) continue;
         const Seq& c = lives[(size_t) s];
         const Seq* const now = at < 0 ? nullptr : &lives[(size_t) at];
-        if (now == nullptr || c.tokens.size() < now->tokens.size() ||
-            (c.tokens.size() == now->tokens.size() && c.stamp < now->stamp))
-            at = s;
+        const bool empty = c.tokens.empty(), now_empty = now != nullptr && now->tokens.empty();
+        if (now == nullptr || (empty && !now_empty) || (empty == now_empty && c.stamp < now->stamp)) at = s;
     }
     return at;
 }

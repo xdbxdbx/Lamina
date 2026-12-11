@@ -224,20 +224,21 @@ the GGUF too), and runs the engine on a thread of its own process: the engine ta
 tokens as each pass accepts them, through in-process channels that carry the line protocol `lamina-engine --serve`
 speaks on stdin and stdout. The server turns the tokens back into text, reasoning and tool calls, streamed.
 Flash-Next runs one request at a time, the others wait, unless the config's `parallel` (2 to 8) gives it lanes:
-sessions beside its own, each holding a conversation, whose requests decode together, a verify window holding each
-lane's token and, with `--batch-mtp`, its drafts from a draft layer of its own (the weights shared). What is per token
-runs once for all of them; each lane's recurrent state, K/V and attention are its own. A request's prompt is read in
-the engine's own session, with the prompt cache, while the lanes decode between its chunks; after its first token
-its state moves into a free lane. A lane keeps its conversation after its request. The request that continues it
-takes it back from there with `--batch-mtp`, or when the engine runs without a draft layer; otherwise it is read again
-through the prompt cache, since the draft layer's K/V holds nothing of what the lane generated. Each session's K/V
-grows with its own conversation, all of them inside one pool: by default what one stream can reach (`--kv-pool-tokens`
-sets less), so any lane can reach the whole context and the lanes never take more of the expert cache than one stream
-would. Where the pool cannot hold a conversation twice, it moves between the engine's session and a lane with its
-K/V's memory, not a copy: a prompt into its lane, a lane's conversation back for its next turn. When the pool is full,
-idle sessions give way first: their cells past what they hold, then the lanes' conversations, the one used longest ago
-first, dropped; a new request the pool still cannot back is refused (503, `kv_pool_full`) and nothing else changes; a
-lane it cannot back ends alone, as `"length"` (`"truncated": true`), its K/V back to the others. When the engine
+N + 1 sessions, each a conversation of the prompt cache with a draft layer of its own (the weights shared), whose
+requests decode together, a verify window holding each lane's token and, with `--batch-mtp`, its drafts. What is per
+token runs once for all of them; each session's recurrent state, K/V and attention are its own. A request runs in the
+session that holds the longest start of its conversation, else one that holds nothing, else the idle one used longest
+ago, whose conversation is parked; a start that a decoding session holds is copied on the GPU. Its prompt is read in
+place there while the lanes decode between its runs for a share of the time (`parallel_read_share`, a third by
+default: after each run, half its time), and after its first token it decodes on there as a lane. A session keeps its
+conversation after its request, which the next one continues where it is, so no conversation is held twice and every
+session reaches the whole context. Without `--batch-mtp` a lane's draft layer reads none of what it generated, so
+when that conversation goes on alone its drafts are weak until the layer has caught up; the text stays the same.
+Each session's K/V grows with its own conversation, all of them inside one pool (`--kv-pool-tokens`, all lanes
+together; by default what one stream can reach), each up to `--max-context`, so one lane can reach the whole context
+in a pool smaller than all of them at once. When the pool is full, the idle conversations give way, the oldest first;
+a new request the pool still cannot back is refused (503, `kv_pool_full`, with Retry-After) and nothing else changes;
+a lane it cannot back ends alone, as `"length"` (`"truncated": true`), its K/V back to the others. When the engine
 stops, the server starts it again.
 
 ## Exactness
@@ -273,6 +274,6 @@ conversation its attention layers' K and V besides; a prompt's end is kept with 
 reads nothing. With the config's
 `parallel` it runs several requests at once on one GPU, each in a session of its own: a session holds a conversation
 with its checkpoints, a request runs in the session that holds its conversation (a new one in the session that
-holds nothing, else the one with the smallest conversation, which is parked), and a conversation that shares its
+holds nothing, else the one used longest ago, whose conversation is parked), and a conversation that shares its
 start with one in another session copies that start's K and V from there on the GPU
 ([SETUP.md](SETUP.md#qwen36-35b-a3b-and-qwen38-27b)).

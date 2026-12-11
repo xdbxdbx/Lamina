@@ -17,9 +17,9 @@
 //   6. choose_start(): where a request starts and in which session it runs - on one session (its conversation
 //      continued, parked first only for another conversation that drops a sixteenth of it or more, a parked one
 //      taken back or lending) and on several (the session that holds the conversation; a new one in the session
-//      that holds nothing, else the one with the smallest conversation, of equal ones the one used longest ago; a
-//      sibling's start copied from a session, also one that decodes; never a session that decodes; the same request
-//      again beside the first; the busy mask's last bit, and a cache of more sessions than its bits refused);
+//      that holds nothing, else the one used longest ago, whatever its size; a sibling's start copied from a session,
+//      also one that decodes; never a session that decodes; the same request again beside the first; the busy mask's
+//      last bit, and a cache of more sessions than its bits refused);
 //   7. the disk tier: files take neither RAM nor slots, the RAM's evictions and shed() take conversations in RAM
 //      only, one readmitted in a file keeps its use and is not counted gone, and make_disk_room() evicts the least
 //      recently used files within its limit, never a lender's, nothing for a file that would not fit even so;
@@ -350,11 +350,14 @@ int main() {
         std::vector<Seq> sizes = seqs(talk(1000, 1), conv(6000, {6000}), true);   // 20,000 cells used first, 6,000 last
         sizes[1].stamp = 2;
         st = choose_start(sizes, 0, none, stranger, {}, 0, false);
-        check(st.kind == Start::kFresh && st.session == 1,
-              "... and the one whose conversation is the smaller, whichever was used last");
+        check(st.kind == Start::kFresh && st.session == 0,
+              "... whatever its size: a big idle conversation used long ago gives way before a small recent one");
         std::vector<Seq> gap = seqs(talk(1000, 1), Seq{}, true);
+        gap[1].stamp = 5;
         st = choose_start(gap, 0, none, stranger, {}, 0, false);
-        check(st.kind == Start::kFresh && st.session == 1, "... or the one that holds nothing");
+        check(st.kind == Start::kFresh && st.session == 1,
+              "... but first the one that holds nothing, used last or not");
+        gap[1].stamp = 0;
         st = choose_start(gap, 0, none, sibling, {}, 0, false);
         check(st.kind == Start::kBorrowSession && st.from == 0 && st.session == 1 && st.cells == 16000,
               "a sibling takes a session of its own with the start copied: the lender stays");

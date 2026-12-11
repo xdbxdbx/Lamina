@@ -54,13 +54,14 @@ public:
             if (t.dev == dev) return true;
         return false;
     }
-    /// `host` into every GPU's table, landed when it returns: a pageable copy may return before its DMA lands, and
-    /// the rope kernels read the table from non-blocking streams.
-    bool upload(const std::vector<int32_t>& host) const {
+    /// `host` into every GPU's table (but `skip`'s), landed when it returns: a pageable copy may return before its
+    /// DMA lands, and the rope kernels read the table from non-blocking streams.
+    bool upload(const std::vector<int32_t>& host, int skip = -1) const {
         const size_t bytes = host.size() * sizeof(int32_t);
         bool ok = true;
         for (const Table& t : tables_) {
             if (!ok) break;
+            if (t.dev == skip) continue;
             const lamina::core::OnDevice scope(t.dev);
             ok = cudaMemcpy(t.table, host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
                  cudaDeviceSynchronize() == cudaSuccess;

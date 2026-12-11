@@ -2,8 +2,7 @@
 //
 //   1. lanes that fit the window: a row each, the rows left to their drafts in turn, a lane's no more than it has;
 //   2. more lanes than rows: the lanes take turns, a row each, every lane served over enough windows;
-//   3. the rows one after the other in ascending lanes, never past the window;
-//   4. the lane a BGEN takes: the longest held start, else the least recently used, never a decoding one.
+//   3. the rows one after the other in ascending lanes, never past the window.
 #include "lamina/program/lane_plan.hpp"
 
 #include <cstdio>
@@ -11,7 +10,6 @@
 
 using lamina::program::LaneShare;
 using lamina::program::LaneWant;
-using lamina::program::pick_lane;
 using lamina::program::plan_lanes;
 
 namespace {
@@ -77,13 +75,6 @@ int main() {
         check(plan_lanes({{3, 1}}, 0, 0).empty(), "no width: no rows");
         const auto p = plan_lanes({{7, 0}}, 8, -5);
         check(p.size() == 1 && p[0].rows == 1 && p[0].lane == 7, "a lane asking for none still verifies its token");
-    }
-    std::printf("4. the lane a BGEN takes\n");
-    {
-        check(pick_lane({false, false, false}, {0, 120, 40}, {5, 1, 2}) == 1, "the longest held start");
-        check(pick_lane({false, true, false}, {0, 120, 0}, {5, 1, 2}) == 2, "not a decoding lane: the least recent");
-        check(pick_lane({true, true}, {0, 0}, {0, 0}) == -1, "every lane decodes");
-        check(pick_lane({false, false}, {0, 0}, {0, 3}) == 0, "never used first");
     }
     if (g_fail != 0) std::printf("%d check(s) failed\n", g_fail);
     else std::printf("all checks passed\n");

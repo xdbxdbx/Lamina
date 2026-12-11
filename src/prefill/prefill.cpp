@@ -539,7 +539,7 @@ struct PleRead {
 // stream (pace()): a call moved from one step to another changes what the GPUs overlap.
 class Prefill::ChunkRun : Dims {
 public:
-    ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error);
+    ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, const Session& at, std::string& error);
     ~ChunkRun();
     ChunkRun(const ChunkRun&) = delete;
     ChunkRun& operator=(const ChunkRun&) = delete;
@@ -588,6 +588,7 @@ private:
     const Bufs& b;
     const core::ModelGeometry& g;
     core::SessionState& ss;
+    const int32_t* const table;   // the session's positions table (null: the process's)
     const lamina::kernels::QsaShapes& s;
     const int64_t* const tokens;   // positions [pos0, pos0 + n), and with a draft layer tokens[n]
     const int64_t n, pos0;
@@ -630,18 +631,27 @@ private:
     cudaError_t in_err = cudaSuccess;
 };
 
-bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, const Session& at, std::string& err) {
     if (impl_->T <= 0) {
         err = "prefill: no buffers bound";
         return false;
     }
-    return ChunkRun(*this, tokens, n, pos0, err).run();
+    if (at.ss == nullptr) {
+        err = "prefill: no session";
+        return false;
+    }
+    return ChunkRun(*this, tokens, n, pos0, at, err).run();
 }
 
-Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, std::string& error)
-    : Dims(*owner.impl_->g), pf(owner), m(*owner.impl_), b(m.b), g(*m.g), ss(*m.ss), s(m.s), tokens(ids), n(count),
-      pos0(start), err(error), t_start(Clock::now()), prev{ss.ple_prev[0], ss.ple_prev[1]}, L0(m.first),
-      L1(m.last < 0 ? g.n_layers : m.last), drafter(L1 == g.n_layers ? owner.draft : nullptr),
+bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    return run(tokens, n, pos0, Session{impl_->ss, nullptr, draft}, err);
+}
+
+Prefill::ChunkRun::ChunkRun(Prefill& owner, const int64_t* ids, int64_t count, int64_t start, const Session& at,
+                            std::string& error)
+    : Dims(*owner.impl_->g), pf(owner), m(*owner.impl_), b(m.b), g(*m.g), ss(*at.ss), table(at.positions), s(m.s),
+      tokens(ids), n(count), pos0(start), err(error), t_start(Clock::now()), prev{ss.ple_prev[0], ss.ple_prev[1]},
+      L0(m.first), L1(m.last < 0 ? g.n_layers : m.last), drafter(L1 == g.n_layers ? at.draft : nullptr),
       dk(drafter == nullptr ? core::MtpPromptKv{}
          : owner.draft_kv   ? *owner.draft_kv
                             : drafter->prompt_kv()),
@@ -1035,13 +1045,13 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
     if (!bf16_proj(m.gemm, wik, b.mixed_bf, b.idx_raw, P, L.name(L.idx_k), err)) return false;
     if (!bf16_proj(m.gemm, wiq, b.mixed_bf, b.q_idx, P, L.name(L.idx_q), err)) return false;
     rms_rows(b.Kc, (const float*) wkn->data, P * NKV, HD, HD, EPS, m.cs);
-    rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
+    rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs, table);
     append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
     split_q(b.Qf, b.q, P, m.cs, shape);
     rms_rows(b.q, (const float*) wqn->data, P * NH, HD, HD, EPS, m.cs);
-    rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs);
+    rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs, table);
     rms_rows(b.q_idx, (const float*) wiqn->data, P * IQ, ID, ID, EPS, m.cs);
-    rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs);
+    rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs, table);
     // the indexer appends of the sub-chunk (its cells consecutive: a run); then scores + selection for many queries at
     // once: a query reads completed blocks (final once completed) and `dead` for its own tail block
     const lamina::kernels::QsaIndexerBuffers ib = core::qsa_indexer_buffers(st);
@@ -1050,7 +1060,7 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
             lamina::kernels::native_qsa_indexer_append_run(b.idx_raw + a * ID, (int32_t) (pp + a), (int) (z - a),
                                                            (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                           lamina::kernels::rope_scaling(), m.cs);
+                                                           lamina::kernels::rope_scaling(), m.cs, table);
         });
     } catch (const std::exception& e) {
         err = std::string("prefill indexer: ") + e.what();
@@ -1407,7 +1417,7 @@ bool Prefill::ChunkRun::draft_pass() {
         m.gemm.f16(b.mixed_h, Wk, b.Kc, P, NKV * HD, N);
         m.gemm.f16(b.mixed_h, Wv, b.Vc, P, NKV * HD, N);
         rms_rows(b.Kc, dk.k_norm, P * NKV, HD, HD, EPS, m.cs);
-        rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs);
+        rope(b.Kc, P, NKV, HD, NKV * HD, pp, lamina::kernels::rope_scaling(), m.cs, table);
         append_kv(st, b.Kc, b.Vc, P, pp, s, m.cs);
     }
     return true;

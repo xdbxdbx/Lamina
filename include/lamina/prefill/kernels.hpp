@@ -94,9 +94,10 @@ void moe_gather_add(float* sum, const float* rows, int64_t r0, const float* w, c
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream);
-/// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t.
+/// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t (`mrope`: the session's
+/// positions table, mrope.hpp; null: the process's).
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-          const lamina::kernels::RopeScaling& scaling, void* stream);
+          const lamina::kernels::RopeScaling& scaling, void* stream, const int32_t* mrope = nullptr);
 /// q_full [T, 24 [16], 512] (q | gate per head) -> q [T, 24 [16], 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape = lamina::core::kShapeFlashNext);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits for a quantized o-projection, bf16 with

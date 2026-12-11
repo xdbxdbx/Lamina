@@ -466,9 +466,23 @@ SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int ses
     : SequenceCache(o.chain, ckpt_bytes, (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
                     (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens, sessions) {}
 
-PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                         const CacheOptions& o)
-    : SequenceCache(o, session_ckpt_bytes(g)), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
+PromptCache::PromptCache(const ModelGeometry& g, std::vector<Session> sessions, void* stream, const CacheOptions& o)
+    : SequenceCache(o, session_ckpt_bytes(g), (int) sessions.size()), g_(g), sessions_(std::move(sessions)),
+      ss_(sessions_.at(0).ss), kv_(sessions_[0].kv), stream_(stream) {}
+
+void PromptCache::session_select(int s) {
+    ss_ = sessions_[(size_t) s].ss;
+    kv_ = sessions_[(size_t) s].kv;
+}
+
+bool PromptCache::kv_from(int from, int64_t cells) {
+    // the lender's cells on the GPU, state by state (each session's states are carved alike)
+    const std::vector<QsaState*>& src = sessions_[(size_t) from].kv;
+    if (src.size() != kv_.size() || (ensure_kv && !ensure_kv(cells))) return false;
+    for (size_t i = 0; i < kv_.size(); ++i)
+        if (!qsa_state_copy_cells(*kv_[i], *src[i], g_, cells, stream_)) return false;
+    return cudaStreamSynchronize((cudaStream_t) stream_) == cudaSuccess;
+}
 
 SequenceCache::~SequenceCache() {
     // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies
@@ -570,18 +584,18 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
         session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1));
     } else {
         cudaDeviceSynchronize();
-        if (!(split ? session_ckpt_save_layers(ss_, g_, host, stream_, 0, split_from, 0)
-                    : session_ckpt_save(ss_, g_, host, stream_)))
+        if (!(split ? session_ckpt_save_layers(*ss_, g_, host, stream_, 0, split_from, 0)
+                    : session_ckpt_save(*ss_, g_, host, stream_)))
             return false;
     }
     if (split) split_save(pos, host);
     return true;
 }
 
-bool PromptCache::state_load(int64_t, const void* host) { return session_ckpt_load(ss_, g_, host, stream_); }
+bool PromptCache::state_load(int64_t, const void* host) { return session_ckpt_load(*ss_, g_, host, stream_); }
 
 void PromptCache::state_zero() {
-    session_zero(ss_, g_, stream_);
+    session_zero(*ss_, g_, stream_);
     cudaStreamSynchronize((cudaStream_t) stream_);
 }
 
@@ -868,18 +882,38 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
-    else st.session = cur_;
+    else st.session = new_session(lives_, busy);   // (one session: it, unless it decodes)
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
-    if (!enabled()) return restart(tag);
-    switch (st.kind) {
-        case Start::kFresh: return start_fresh(st, imgs, tag);
-        case Start::kContinue: return start_continue(st, (int64_t) ids.size(), imgs, tag);
-        case Start::kBorrowSession: return start_borrow_session(st, imgs, tag);
-        case Start::kBorrowParked: return start_borrow_parked(st, imgs, tag);
-        case Start::kTake: break;
+    if (!enabled()) {
+        use(st.session);
+        return restart(tag);
     }
-    return start_take(st, imgs, tag);
+    int64_t cells = 0;
+    std::string how;
+    switch (st.kind) {
+        case Start::kFresh:
+            cells = start_fresh(st, imgs, tag);
+            how = "read";
+            break;
+        case Start::kContinue:
+            cells = start_continue(st, (int64_t) ids.size(), imgs, tag);
+            how = "continued in place";
+            break;
+        case Start::kBorrowSession:
+            cells = start_borrow_session(st, imgs, tag);
+            how = "copied from session " + std::to_string(st.from);
+            break;
+        case Start::kBorrowParked:
+        case Start::kTake:
+            cells = st.kind == Start::kTake ? start_take(st, imgs, tag) : start_borrow_parked(st, imgs, tag);
+            how = "from the park";
+            break;
+    }
+    // (the start's kind, and the cells it gave: a copy that failed reads the prompt from fewer)
+    std::fprintf(stderr, "lamina serve: prompt cache: session %d: %s, %lld cells\n", st.session, how.c_str(),
+                 (long long) cells);
+    return cells;
 }
 
 int64_t SequenceCache::restart(uint64_t tag) {

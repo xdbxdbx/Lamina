@@ -60,7 +60,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells) {
     return count.used;
 }
 
-uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
+uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
+                      KvOwner owner) {
     s.max_cells = max_cells;
     s.k = k;
     Bump b;
@@ -76,7 +77,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose elastic range could not be had is half-built: the session fails here
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) i * per, s.qsa_states[i]) == 0) return 0;
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) i * per, s.qsa_states[i], qsa_kv_format(), owner) == 0)
+            return 0;
     // (the PLE history, row-fastest, is sequence state zeroed by `session_zero`: it survives every token, which is the
     // whole point of a conv history)
     return b.used;

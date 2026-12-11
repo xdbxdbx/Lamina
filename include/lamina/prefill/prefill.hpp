@@ -134,9 +134,18 @@ public:
     /// streams (0: none).
     void set_shift(double fraction);
 
-    /// Positions [pos0, pos0 + n) holding `tokens`, in chunks of the bound length; `ss.ple_prev` must be the two
-    /// tokens before pos0 (oldest first, -1 for none) and is advanced to the last two of these.  With a `draft`
-    /// layer tokens[n], the token after the last position, is read too.
+    /// Where a run reads its prompt: the session state, its positions table (mrope.hpp; null: the process's) and its
+    /// draft layer (or null).
+    struct Session {
+        core::SessionState* ss = nullptr;
+        const int32_t* positions = nullptr;
+        core::MtpDrafter* draft = nullptr;
+    };
+    /// Positions [pos0, pos0 + n) holding `tokens`, in chunks of the bound length, in session `at`; `ss.ple_prev`
+    /// must be the two tokens before pos0 (oldest first, -1 for none) and is advanced to the last two of these.  With
+    /// a draft layer tokens[n], the token after the last position, is read too.
+    bool run(const int64_t* tokens, int64_t n, int64_t pos0, const Session& at, std::string& err);
+    /// The same in init's session, its table the process's, with `draft`
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     /// Positions the last `run` completed: n, or fewer after `should_stop` (the session state holds them).
     int64_t processed() const { return processed_; }
@@ -183,8 +192,9 @@ public:
     /// overwrites them (--dump-draft-data).  Null: none.
     std::function<void(const float* R, int64_t T, int64_t pos0, void* stream)> on_final;
 
-    /// The MTP draft layer (or null): after every chunk, its K/V over the chunk's cells in the chunk's batched
-    /// arithmetic (cell t pairs the chunk's final residual at t with the token at t + 1).
+    /// The MTP draft layer of init's session (or null; Session::draft another's): after every chunk, its K/V over the
+    /// chunk's cells in the chunk's batched arithmetic (cell t pairs the chunk's final residual at t with the token at
+    /// t + 1).
     core::MtpDrafter* draft = nullptr;
 
     /// Checked before every chunk: true stops the prompt there (`run` returns false with err "cancelled", and the

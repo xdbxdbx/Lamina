@@ -120,8 +120,5 @@ bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the tables), and with `one` 1 column too;
 // rows other than 0 keep the tensor-core kernels out.
 void native_mmvq_il_tune(int rows, bool one);
-// Off: no native_mmvq_il call takes the tensor cores, whatever its `tensor_cores`: a column's values then do not
-// depend on the column count (Flash-Next's --window-exact; the process's, until set again).  On by default.
-void native_mmvq_il_tensor_cores(bool on);
 
 }   // namespace lamina::kernels
