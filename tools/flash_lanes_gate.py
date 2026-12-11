@@ -15,15 +15,17 @@ For each lane count N (a fresh engine each):
    proves the lane had its time between the read's runs (the share predicts 1.5), and the lane's rate beside it is at
    least 0.02 of its rate alone, which proves it was not stalled (a stall measured 0.006, the share 0.056-0.08);
 4. the protocol's edges: BGEN max_new 1 ends at its admission (BADM 0); a BGEN into a busy slot is refused with
-   "ERR BGEN"; BSTOP ends a lane with BDONE cancel; a prompt longer than the context is refused; the stopped
-   conversation sent again with its tokens continues in the session it decoded in, every cell it wrote reused (the
-   refusals before it changed nothing), and equals the same request alone;
+   "ERR BGEN"; BSTOP ends a lane with BDONE cancel; a prompt longer than the context is refused; an unrelated idle
+   conversation kept from before the refusals continues where it was (they moved nothing); the stopped conversation
+   sent again with its tokens continues in the session it decoded in, every cell it wrote reused, and equals the same
+   request alone;
 5. with --batch-mtp, where the lanes have rows for drafts: each lane's drafts accepted (its log line) at no less than
    3/4 of the share the same request's drafts have alone (a lane drafter's K/V copied wrong lowers it, which the tokens
    alone cannot show);
 6. sessions: a new conversation that starts like a decoding lane's copies that start from that lane's session (the
    engine's log says so, at least half of it) and equals the same request alone; a lane reads a prompt that fills the context but for its answer and
-   decodes to the context's end (no conversation is held twice: every session reaches the whole context).
+   decodes to the context's end, all its tokens or a stop after two (no conversation is held twice: every session
+   reaches the whole context); a reply ended by the pool, or at its admission, fails.
 By default a lane's text can part from its text alone at a near tie, as two solo runs whose windows differ do: the
 gate says where each lane first parts and does not fail on it.  --exact pins every source of that rounding and
 requires the tokens bit for bit, lane against alone, with and without --batch-mtp (each lane count twice):
@@ -133,6 +135,16 @@ def lane_rate(eng, slot, stop):
             n += 1
         if stop(l, time.time() - t0) or l.startswith("BDONE %d " % slot) or l.startswith("ERR"):
             return n / max(1e-9, time.time() - t0), l
+
+
+def decoded(lines, slot, max_new):
+    """Whether a slot's reply really decoded: (ok, why) from its token lines and its BDONE (or DONE, ended at its
+    admission): never the finish pool, "length" at all of max_new, "stop" after two tokens at least"""
+    n = sum(1 for l in lines if l.startswith("T ") or l.startswith("BT %d " % slot))
+    end = next((l for l in reversed(lines) if l.startswith("BDONE %d " % slot) or l.startswith("DONE")), "")
+    fin = end.split()[3] if end.startswith("BDONE") else end.split()[5] if end.startswith("DONE") else ""
+    ok = fin == "length" and n == max_new or fin == "stop" and n >= 2
+    return ok, "%d tokens, finish %s (%s)" % (n, fin or "none", end or "no end")
 
 
 def stop_slot(eng, slot, seen):
@@ -250,6 +262,9 @@ for N, mtp in runs:
         l = eng.line()
         if l.startswith("BT 0 "):
             bts.append(int(l.split()[2]))
+    # an unrelated idle conversation, before the refusals: it must survive them
+    idle_ids = prompts[3 % len(prompts)]
+    idle_out = eng.solo(idle_ids, 16, a.keys)[0]
     eng.send("BGEN 0 5 " + ",".join(map(str, prompts[2])))
     seen = until(eng, lambda l: l.startswith("ERR") or l.startswith("BADM"))
     bts += [int(l.split()[2]) for l in seen if l.startswith("BT 0 ")]
@@ -263,6 +278,10 @@ for N, mtp in runs:
     eng.send("GEN 8 " + ",".join(map(str, (prompts[0] * (context // max(1, len(prompts[0])) + 2))[:context + 16])))
     seen = until(eng, lambda l: l.startswith("ERR") or l.startswith("DONE"))
     check("lanes %d: a prompt longer than the context is refused" % N, seen[-1].startswith("ERR"), seen[-1])
+    back = idle_ids + idle_out
+    done = eng.solo(back, 8, a.keys)[1]
+    check("lanes %d: the refusals moved nothing: an unrelated idle conversation continues where it was" % N,
+          reused(done) == len(back) - 1, "%d of %d cells reused" % (reused(done), len(back)))
     # the stopped conversation again, with what it generated: it continues in the session it decoded in, every cell
     # it wrote reused (all but its last token, which no window read), whether or not the lanes draft; the refusals
     # above moved nothing; its tokens are the request's alone
@@ -296,7 +315,7 @@ for N, mtp in runs:
                            text) if lane_s else None
         check("lanes %d: a new conversation copies the start a decoding lane holds" % N,
               copied is not None and int(copied.group(1)) >= len(base) // 2 and done != "" and
-              reused(done) == int(copied.group(1)),
+              reused(done) == int(copied.group(1)) and seen[-1] == "BADM 1 1" and len(toks) >= 2,
               "%s cells copied from the lane's session, %s of %d reused" %
               (copied.group(1) if copied else "no", reused(done) if done else "none", len(sib)))
         stop_slot(eng, 0, lines)
@@ -309,8 +328,9 @@ for N, mtp in runs:
             lines = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
             eng.send("BGEN 1 %d " % (room - 8) + ",".join(map(str, full)))   # (8: the engine keeps them)
             seen = until(eng, lambda l: l.startswith("BDONE 1") or l.startswith("BADM 1 0") or l.startswith("ERR"))
+            good, why = decoded(seen, 1, room - 8)
             check("lanes %d: a lane reads a %d-token prompt and decodes to the context's end" % (N, len(full)),
-                  not seen[-1].startswith("ERR"), seen[-1])
+                  good and not seen[-1].startswith("ERR"), why)
             stop_slot(eng, 0, lines + seen)
     eng.close()
 

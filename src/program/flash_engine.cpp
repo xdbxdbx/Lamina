@@ -877,6 +877,13 @@ int FlashEngine::make_lanes() {
         std::fprintf(stderr, "lamina: --batch is not taken with --spec-split (a lane window has no token groups)\n");
         return 2;
     }
+    // a split prompt's stages work across its runs, on the GPU tiers the lanes' windows use: the lanes could have no
+    // share of the time beside its read
+    if (rv.prompt_split > 0) {
+        std::fprintf(stderr, "lamina: --batch is not taken with --prompt-split (the lanes decode between a prompt's "
+                             "runs, which a split prompt's stages work across)\n");
+        return 2;
+    }
     const int most = std::min(lamina::kernels::kVerifyMaxT, o.max_window());
     if (n > most) {
         std::fprintf(stderr, "lamina: --batch %d: %d lanes at most here (a verify window's rows), %d run\n", n, most,

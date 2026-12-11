@@ -754,9 +754,9 @@ int ServeLoop::prompt_part(Request& rq) {
         pp_from = rq.reuse;
         pp_total = rq.n - 1 - rq.reuse;
         pp_t0 = rq.r0;
-        // lanes decoding: a run a chunk, the lanes' windows for their share of the time between two (not between a
-        // split prompt's stages, which work across the runs)
-        const bool beside = n_lanes() > 1 && !split_on;
+        // lanes decoding: a run a chunk, the lanes' windows for their share of the time between two (no lanes with a
+        // split prompt: FlashEngine::make_lanes)
+        const bool beside = n_lanes() > 1;
         for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
             if (beside && a0 > rq.reuse && lanes_active())
                 if (const int rc = lanes_beside_read(); rc != 0) return rc;
