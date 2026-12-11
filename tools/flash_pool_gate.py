@@ -41,7 +41,7 @@ under Windows, 6 or more lanes of FP16 K/V at 524,288 left about 15.5 GiB less V
 INT8's half the addresses did not.
 """
 from pathlib import Path
-import argparse, re, shlex, sys
+import argparse, re, shlex, sys, time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "qwen35"))
 from q36_harness import Eng, load_prompts  # noqa: E402  (the engine protocol's driver, shared with the qwen35 path)
@@ -135,9 +135,30 @@ if a.wide:
     check("wide: READY at the context", eng.ready.split()[1] == str(a.ctx), eng.ready)
     check("wide: INFO batch_slots", eng.info.get("batch_slots") == str(a.wide), str(eng.info.get("batch_slots")))
     check("wide: the K/V pool said", "the K/V pool:" in log_text(a.log))
-    r = eng.batch([{"ids": prompts[i % len(prompts)], "n": 64, "slot": i} for i in range(a.wide)])
-    check("wide: %d lanes decode together" % a.wide, all(len(t) > 0 for t in r["tokens"]),
-          "%.1f tok/s aggregate" % r["tail_tok_s"])
+    # each lane is admitted with room to decode on while the others are; once the last is, every lane must decode
+    # (a BT line each) before any ends, then they are stopped
+    lines = []
+    for i in range(a.wide):
+        eng.send("BGEN %d 512 %s" % (i, ",".join(map(str, prompts[i % len(prompts)]))))
+        seen = until(eng, lambda x, i=i: x.startswith("BADM %d" % i) or x.startswith("ERR"))
+        lines += seen
+        check("wide: lane %d admitted beside the others" % i, seen[-1] == "BADM %d 1" % i, seen[-1])
+    live = set()
+
+    def every(x):
+        if x.startswith("BT "):
+            live.add(int(x.split()[1]))
+        return len(live) == a.wide or x.startswith("BDONE") or x.startswith("ERR")
+
+    t0 = time.time()
+    tail = until(eng, every)
+    lines += tail
+    ended = [x for x in lines if x.startswith("BDONE")]
+    check("wide: %d lanes decode together" % a.wide, len(live) == a.wide and not ended,
+          "%d decoded after the last admission, %d tokens in %.1f s; %s" %
+          (len(live), len(tail), time.time() - t0, ended[0] if ended else "none ended"))
+    for i in range(a.wide):
+        lines += stop_slot(eng, i, lines)
     eng.close()
     print("GATE", "PASS" if ok else "FAIL", flush=True)
     sys.exit(0 if ok else 1)
@@ -153,6 +174,9 @@ if a.pool:
     # and refused; it is stopped once the checks are made.
     room = 4096
     each = min(C - room - 512, P // 2 - room - 512)
+    if 2 * each <= C:
+        raise SystemExit("--pool %d: two lanes would hold %d tokens, not more than one context (%d): a larger --pool "
+                         "or --ctx" % (P, 2 * each, C))
     eng = Eng(a.exe, base_args() + ["--batch", "2", "--kv-pool-tokens", str(P)] + (["--batch-mtp"] if a.mtp else []),
               env=ENV, log=a.log)
     check("pool %d: said" % P, "--kv-pool-tokens" in log_text(a.log))
