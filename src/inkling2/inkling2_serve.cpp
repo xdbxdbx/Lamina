@@ -285,7 +285,7 @@ struct Serve {
         cache->keep_ends = true;      // (and a turn's end: it stays when the next prompt's comes)
         // (a conversation that comes back finds its memory in Engine::kv_copy: its own lot's, or the live lot's as it
         // is written - mapped here it would be the lot's the live sequence is in before the return)
-        cache->ensure_kv = [this](int64_t cells) { return cells <= E.ctx; };
+        cache->ensure_kv = [this](int, int64_t cells, int) { return cells <= E.ctx; };
         char per_token[64];
         std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
         cache->open(copt, "", per_token);

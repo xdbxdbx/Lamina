@@ -289,6 +289,17 @@ int64_t qsa_kv_elastic_chunks(int64_t cells, int owner) {
     }
     return n;
 }
+int64_t qsa_kv_elastic_chunks_for(int64_t cells, int owner) {
+    int64_t n = 0;
+    for (const auto& p : g_pools) {
+        if (!owned_by(*p, owner)) continue;
+        const int64_t pages = std::max<int64_t>((cells + p->page_size - 1) / p->page_size, 1);   // (no context's cap)
+        const uint64_t G = vmm_granularity();
+        for (size_t a = 0; a < p->off.size(); ++a)
+            n += (int64_t) (((uint64_t) pages * p->per_page[a] + p->extra[a] + G - 1) / G);
+    }
+    return n;
+}
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner) {
     for (auto& p : g_pools)
         if (owned_by(*p, owner) && !pool_grow(*p, cells, take)) return false;

@@ -207,7 +207,7 @@ bool SequenceCache::live_ahead(int at) {
     Seq& c = lives_[(size_t) at];
     const int64_t L = (int64_t) c.tokens.size(), from = file_from(c.file.get(), L);
     if (L < parked_.min_tokens() || from >= L || !ahead_fits(file_growth(c.file.get(), {}, from, L)) ||
-        (ensure_kv && !ensure_kv(L)))
+        (ensure_kv && !ensure_kv(at, L, -1)))
         return false;
     if (!c.file) {
         if (!(c.file = new_file())) return false;
@@ -478,7 +478,7 @@ void PromptCache::session_select(int s) {
 bool PromptCache::kv_from(int from, int64_t cells) {
     // the lender's cells on the GPU, state by state (each session's states are carved alike)
     const std::vector<QsaState*>& src = sessions_[(size_t) from].kv;
-    if (src.size() != kv_.size() || (ensure_kv && !ensure_kv(cells))) return false;
+    if (src.size() != kv_.size() || (ensure_kv && !ensure_kv(current(), cells, from))) return false;
     for (size_t i = 0; i < kv_.size(); ++i)
         if (!qsa_state_copy_cells(*kv_[i], *src[i], g_, cells, stream_)) return false;
     return cudaStreamSynchronize((cudaStream_t) stream_) == cudaSuccess;
@@ -761,7 +761,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     if (L == 0) return;
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return;
-    if (ensure_kv && !ensure_kv(L)) return;
+    if (ensure_kv && !ensure_kv(cur_, L, -1)) return;
     if (disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
         park_on_disk(keep_upto);
         return;
@@ -852,7 +852,7 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
     if (parked) {   // its cells: from its copy in RAM, or from its file
         const int64_t cells = prefix ? pos : seq.kv_cells;
         const bool copy = seq.kv != nullptr, file = !copy && seq.file != nullptr;
-        if ((copy || file) && ensure_kv && !ensure_kv(cells)) return false;
+        if ((copy || file) && ensure_kv && !ensure_kv(cur_, cells, -1)) return false;
         if (copy && !kv_copy(cells, seq.kv_cells, seq.kv.get(), false)) return false;
         if (file && !disk_get_kv(*seq.file, cells)) return false;
     }
@@ -1072,22 +1072,6 @@ void SequenceCache::drop(int s) {
 }
 
 void SequenceCache::touch(int s) { lives_[(size_t) s].stamp = parked_.tick(); }
-
-void SequenceCache::park_live() {
-    if (!enabled()) return;
-    vacate();
-    live().imgs.clear();
-}
-
-void SequenceCache::adopt_live(const std::vector<int64_t>& tokens) {
-    if (!enabled()) return;
-    Seq& c = live();
-    release(c, -1);
-    drop_file_of(c);
-    c.tokens = tokens;
-    c.imgs.clear();
-    c.tag = 0;
-}
 
 void SequenceCache::use(int s) {
     cur_ = s;

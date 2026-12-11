@@ -61,7 +61,7 @@ int ServeLoop::run() {
         if (lanes_active()) {
             if (!in->poll(line)) {
                 if (in->ended()) break;
-                if (const int rc = lane_window(); rc != 0) return rc;
+                if (const int rc = lane_window(0); rc != 0) return rc;
                 continue;
             }
         } else if (!next_line(line)) {
@@ -145,7 +145,7 @@ int ServeLoop::start() {
             return 1;
         rv.max_context = kvg.context();
         // the pool full: the conversations that may give way do (kv_pool.hpp's rule)
-        kvg.make_room = [this](int self, int64_t need) { return give_way(self + 1, need); };
+        kvg.make_room = [this](int self, int64_t need, uint64_t keep) { return give_way(self + 1, need, keep); };
     }
     if (!eng.make_verifier(ver, use_mtp)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
@@ -184,8 +184,9 @@ int ServeLoop::start() {
     // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
     // (the session the cache has selected: its owner is the session's index less one)
     if (kvg.on)
-        pcache->ensure_kv = [&](int64_t cells) {
-            return kvg.grow(pcache->current() - 1, cells + 256) == KvGrow::Grow::Grown;
+        pcache->ensure_kv = [&](int session, int64_t cells, int lender) {
+            // (the session the copy is for; its lender, if any, keeps its conversation)
+            return kvg.grow(session - 1, cells + 256, lender >= 0 ? (uint64_t) 1 << lender : 0) == KvGrow::Grow::Grown;
         };
     // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
     // A 16 GiB park beside a 101 GiB arena on a 125 GiB PC swapped the rest of the system to a halt for hours.
@@ -622,37 +623,49 @@ int ServeLoop::request(const std::string& line) {
     // request it takes moves conversations.  GENI requests are cacheable too, but only after the parser has supplied
     // embedding/grid identities.
     // The session is planned first, nothing moved: the elastic K/V makes room for the prompt there (KvGrow::fit),
-    // within the pool, where the idle conversations give way, the oldest first, never this session's nor the one it
-    // copies its start from; a prompt the pool still cannot back is refused (kv_pool_full), and nothing gave way.
-    const lamina::core::Start plan = pcache->plan(rq.ids, req_imgs, 0, busy());
-    if (plan.session < 0) {   // (the server's view of its slots and this one differ: it tries again)
-        serve_print("ERR every session decodes (--batch %d)\n", n_lanes());
-        return 0;
-    }
-    struct PoolHold {   // (the sessions that do not give way while this request runs)
-        ServeLoop& s;
-        ~PoolHold() { s.pool_self = s.pool_lender = -1; }
-    } hold{*this};
-    pool_self = plan.session;
-    pool_lender = plan.kind == lamina::core::Start::kBorrowSession ? plan.from : -1;
-    if (std::string why; kvg.on) {
-        const KvGrow::Grow room = kvg.fit(plan.session - 1, rq.n, pcache->cells_of(plan.session), why);
+    // within the pool, where the idle conversations give way, the oldest first, never this session's.  The one it
+    // copies its start from keeps its conversation, but an idle one only at first: where the pool cannot back the
+    // prompt beside it, it may give way too, and the request is planned again from the best start left.  A prompt
+    // the pool still cannot back is refused (kv_pool_full), and nothing gave way.
+    lamina::core::Start plan;
+    for (int tries = 0;; ++tries) {
+        plan = pcache->plan(rq.ids, req_imgs, 0, busy());
+        if (plan.session < 0) {   // (the server's view of its slots and this one differ: it tries again)
+            serve_print("ERR every session decodes (--batch %d)\n", n_lanes());
+            return 0;
+        }
+        if (!kvg.on) break;
+        const bool lends = plan.kind == lamina::core::Start::kBorrowSession;
+        const bool idle_lender = lends && !lanes[(size_t) plan.from].active;
+        const uint64_t keep = lends && (tries == 0 || !idle_lender) ? (uint64_t) 1 << plan.from : 0;
+        std::string why;
+        const KvGrow::Grow room = kvg.fit(plan.session - 1, rq.n, pcache->cells_of(plan.session), why, keep);
         if (room == KvGrow::Grow::Fault) {
             report(why);
             return 1;
         }
-        if (room == KvGrow::Grow::Short && n_lanes() == 0) {   // (one stream: upstream's failure, the engine ends)
+        if (room != KvGrow::Grow::Grown && n_lanes() == 0) {   // (one stream: upstream's failure, the engine ends)
             serve_print("ERR the K/V cannot grow to this prompt: no VRAM is left\n");
             return 1;
         }
-        if (room == KvGrow::Grow::Short) {
+        if (room == KvGrow::Grow::NoVram) {
+            serve_print("ERR %s: the GPU has no VRAM left for the K/V of a prompt of %lld tokens (another program "
+                        "holds it)\n",
+                        std::string(proto::kKvNoVram).c_str(), (long long) rq.n);
+            return 0;
+        }
+        if (room == KvGrow::Grow::Short && tries == 0 && idle_lender) continue;   // (the lender may give way now)
+        if (room == KvGrow::Grow::Short || tries > 3) {   // (a plan that kept changing: refused as full)
             pool_full(rq.n);
             return 0;
         }
+        if (tries == 0) break;
+        // a lender that gave way changed the plan: planned again, and room made there
+        const lamina::core::Start again = pcache->plan(rq.ids, req_imgs, 0, busy());
+        if (again.session == plan.session && again.kind == plan.kind && again.from == plan.from) break;
     }
     rq.track = pcache->enabled();
     rq.reuse = pcache->begin(rq.ids, req_imgs, 0, busy(), &rq.sess, &plan);
-    pool_lender = -1;
     std::string se;
     if (!ver.select(rq.sess, se)) {
         report(se);
@@ -698,6 +711,11 @@ int ServeLoop::request(const std::string& line) {
     if (const int rc = feed_prompt(rq); rc != 0) return rc;
     if (const int rc = decode(rq); rc != 0) return rc;
     answer(rq);
+    if (std::strcmp(rq.finish, proto::kFinishPool) == 0) {   // as a lane the pool cuts: its K/V back to the others
+        pcache->drop(rq.sess);
+        kvg.quiesce();
+        kvg.shrink(rq.sess - 1, 0);
+    }
     if (rq.admit) {   // BADM: whether its session decodes it on as a lane
         if (rq.go) to_lane(rq);
         serve_print("BADM %d %d\n", rq.slot, rq.go ? 1 : 0);
@@ -783,7 +801,7 @@ int ServeLoop::prompt_part(Request& rq) {
         const bool beside = n_lanes() > 1 && !split_on;
         for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
             if (beside && a0 > rq.reuse && lanes_active())
-                if (const int rc = lanes_beside_read(); rc != 0) return rc;
+                if (const int rc = lanes_beside_read((uint64_t) 1 << rq.sess); rc != 0) return rc;
             read_share.run_begins();
             int64_t b0 = rq.track ? std::min(rq.batched_end, a0 + step) : rq.batched_end;
             if (beside && lanes_active()) b0 = std::min(b0, a0 + chunk);
@@ -1036,10 +1054,11 @@ int ServeLoop::decode(Request& rq) {
         if (kvg.on) {
             const KvGrow::Grow room = kvg.grow(rq.sess - 1, dr.p + T + 64);
             if (room != KvGrow::Grow::Grown) {
-                // (one stream: upstream's failure, the engine ends; with lanes the pool's rule, the request ends)
-                rq.pool_dry = room == KvGrow::Grow::Short && n_lanes() > 0;
+                // (one stream: upstream's failure, the engine ends; with lanes the pool's rule, the request ends,
+                // the VRAM taken from under it too)
+                rq.pool_dry = room != KvGrow::Grow::Fault && n_lanes() > 0;
                 e = rq.pool_dry                   ? "the K/V pool is full"
-                    : room == KvGrow::Grow::Short ? "the K/V cannot grow: no VRAM is left"
+                    : room != KvGrow::Grow::Fault ? "the K/V cannot grow: no VRAM is left"
                                                   : "the K/V cannot grow: moving the experts for it failed";
                 return false;
             }
@@ -1101,8 +1120,8 @@ int ServeLoop::decode(Request& rq) {
                 rq.go = dr.produced < rq.max_new && !in->stop.load();
                 break;
             }
-            if (lanes_active())   // the lanes go on between this request's windows
-                if (const int rc = lane_window(); rc != 0) return rc;
+            if (lanes_active())   // the lanes go on between this request's windows (its session gives nothing)
+                if (const int rc = lane_window((uint64_t) 1 << rq.sess); rc != 0) return rc;
             continue;
         }
         if (s == DecodeRound::Step::Failed && rq.pool_dry) {   // it ends alone, its conversation kept
@@ -1207,11 +1226,11 @@ bool ServeLoop::lanes_active() const {
     return false;
 }
 
-int ServeLoop::lanes_beside_read() {
+int ServeLoop::lanes_beside_read(uint64_t keep) {
     const double budget = read_share.lanes_ms(o.batch_read_share);
     const Clock::time_point t0 = Clock::now();
     while (lanes_active() && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() < budget)
-        if (const int rc = lane_window(); rc != 0) return rc;
+        if (const int rc = lane_window(keep); rc != 0) return rc;
     return 0;
 }
 
@@ -1260,21 +1279,22 @@ void ServeLoop::lane_end(int lane, const char* finish) {
     if (!lanes_active()) clocks.release_after(o.clocks_hold);
 }
 
-bool ServeLoop::give_way(int self, int64_t need) {
+bool ServeLoop::give_way(int self, int64_t need, uint64_t keep) {
     const uint64_t G = lamina::core::vmm_granularity();
-    std::vector<lamina::program::KvHolder> h;
+    // a session that decodes, reads this request or lends it its start gives nothing (kv_pool_holders); an idle one
+    // its cells past its conversation, then its conversation
+    std::vector<lamina::program::KvSession> sessions;
     for (int s = 0; s < n_sessions(); ++s) {
         const int owner = s - 1;
         const int64_t held = pcache->cells_of(s);
-        const int64_t mapped = (int64_t) (lamina::core::qsa_kv_elastic_mapped_bytes(owner) / G);
         const int64_t least = lamina::core::qsa_kv_elastic_chunks(0, owner);
-        // a session that decodes, reads this request or lends it its start gives nothing; an idle one its cells past
-        // its conversation, then its conversation
-        h.push_back({s, mapped, least, held > 0 ? lamina::core::qsa_kv_elastic_chunks(held + 256, owner) : least,
-                     lanes[(size_t) s].active || s == pool_self || s == pool_lender, false, pcache->stamp_of(s)});
+        sessions.push_back({(int64_t) (lamina::core::qsa_kv_elastic_mapped_bytes(owner) / G), least,
+                            held > 0 ? lamina::core::qsa_kv_elastic_chunks(held + 256, owner) : least,
+                            lanes[(size_t) s].active, pcache->stamp_of(s)});
     }
     std::vector<lamina::program::KvGive> steps;
-    if (!lamina::program::kv_pool_give_way(h, need, self, steps)) return false;
+    if (!lamina::program::kv_pool_give_way(lamina::program::kv_pool_holders(sessions, keep), need, self, steps))
+        return false;
     for (const lamina::program::KvGive& st : steps) {
         const int64_t held = pcache->cells_of(st.id);
         if (st.whole) {
@@ -1343,7 +1363,7 @@ void ServeLoop::to_lane(Request& rq) {
                  (long long) ln.p);
 }
 
-int ServeLoop::lane_window() {
+int ServeLoop::lane_window(uint64_t hold) {
     poll_bstop();
     const auto is_eos = [&](int64_t id) {
         return std::find(rv.eos_ids.begin(), rv.eos_ids.end(), id) != rv.eos_ids.end();
@@ -1375,7 +1395,7 @@ int ServeLoop::lane_window() {
     // conversations give way first): a lane the pool cannot back ends alone, its K/V back to the others
     for (auto it = wants.begin(); kvg.on && it != wants.end();) {
         const LaneRun& ln = lanes[(size_t) it->lane];
-        const KvGrow::Grow room = kvg.grow(it->lane - 1, ln.p + it->rows + 64);
+        const KvGrow::Grow room = kvg.grow(it->lane - 1, ln.p + it->rows + 64, hold);
         if (room == KvGrow::Grow::Fault) {
             report("the K/V cannot grow: moving the experts for it failed");
             return 1;
@@ -1384,7 +1404,8 @@ int ServeLoop::lane_window() {
             ++it;
             continue;
         }
-        std::fprintf(stderr, "lamina batch: slot %d: the K/V pool is full: the request ends at %lld tokens\n", ln.slot,
+        std::fprintf(stderr, "lamina batch: slot %d: %s: the request ends at %lld tokens\n", ln.slot,
+                     room == KvGrow::Grow::NoVram ? "the GPU has no VRAM left for its K/V" : "the K/V pool is full",
                      (long long) ln.p);
         lane_end(it->lane, proto::kFinishPool);
         it = wants.erase(it);

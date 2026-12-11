@@ -44,8 +44,7 @@ bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t ma
         const int64_t spare = std::max<int64_t>((int64_t) free_b - ((int64_t) vram_reserve_mib << 20), 0);
         room_chunks = std::max<int64_t>(c1 - c0, 0) + spare / (int64_t) G;
         const int64_t room = room_chunks;
-        // (the engine's session's: a lane's states are at their least, and a conversation moves into a lane with its
-        // chunks)
+        // (one session's: one conversation reaches the whole context, every other session at its least)
         auto need = [](int64_t cells) { return lamina::core::qsa_kv_elastic_need(cells + 64, -1); };
         if (need(max_context) > room) {
             int64_t fit = 0;   // the longest context, in whole K/V steps, whose K/V fits
@@ -90,9 +89,16 @@ bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t ma
                 std::fprintf(stderr, "lamina serve: %s\n", no.c_str());
                 return false;
             }
+            // N cells' K/V wherever they are (not one session's, which stops at its context), beside the others' least
             const int64_t others = lamina::core::qsa_kv_elastic_chunks(0) - lamina::core::qsa_kv_elastic_chunks(0, -1);
-            bound =
-                kv_pool_bound(bound, kv_pool_cap(lamina::core::qsa_kv_elastic_chunks(pool_tokens + 64, -1), others));
+            const int64_t cap = kv_pool_cap(lamina::core::qsa_kv_elastic_chunks_for(pool_tokens + 64, -1), others);
+            if (cap > bound)
+                std::fprintf(stderr,
+                             "lamina serve: --kv-pool-tokens %lld: the VRAM holds %.2f of its %.2f GiB: the pool is "
+                             "that\n",
+                             (long long) pool_tokens, (double) bound * (double) lamina::core::vmm_granularity() / kGiB,
+                             (double) cap * (double) lamina::core::vmm_granularity() / kGiB);
+            bound = kv_pool_bound(bound, cap);
         }
         if (lamina::core::qsa_kv_elastic_chunks(0) > lamina::core::qsa_kv_elastic_chunks(0, -1) || pool_tokens > 0)
             std::fprintf(stderr, "lamina serve: the K/V pool: %.2f GiB for every session together (%lld chunks%s)\n",
@@ -154,7 +160,7 @@ int64_t KvGrow::held() const {
 
 int64_t KvGrow::cells_of(int owner) const { return owner == -1 ? cells : lamina::core::qsa_kv_elastic_cells(owner); }
 
-KvGrow::Grow KvGrow::grow(int owner, int64_t want, bool give_way) {
+KvGrow::Grow KvGrow::grow(int owner, int64_t want, uint64_t keep) {
     if (!on || want <= cells_of(owner)) return Grow::Grown;
     int64_t target = std::min<int64_t>(max_context_ + 64, (want + step - 1) / step * step);
     int64_t need = lamina::core::qsa_kv_elastic_need(target, owner);
@@ -163,20 +169,18 @@ KvGrow::Grow KvGrow::grow(int owner, int64_t want, bool give_way) {
         return Grow::Grown;
     }
     if (held() + need > bound) {
-        // the pool is full: the other holders give way (their cells past their conversations, then whole idle
-        // conversations), for the whole step, else for the cells asked for alone; nothing gives where they cannot
-        // cover it
-        if (give_way && make_room) home_.quiesce();
-        const auto room_for = [&](int64_t n) {
-            return held() + n <= bound || (give_way && make_room && make_room(owner, held() + n - bound));
-        };
-        if (!room_for(need)) {
-            target = std::min<int64_t>(max_context_ + 64, want);
-            need = lamina::core::qsa_kv_elastic_need(target, owner);
-            if (!room_for(need)) return Grow::Short;
+        // past the bound: the cells asked for alone first, then the other holders give way for what those lack
+        // alone (their cells past their conversations, then whole idle conversations, kv_pool.hpp); nothing gives
+        // where they cannot cover it
+        target = std::min<int64_t>(max_context_ + 64, want);
+        need = lamina::core::qsa_kv_elastic_need(target, owner);
+        if (held() + need > bound) {
+            if (!make_room) return Grow::Short;
+            home_.quiesce();
+            if (!make_room(owner, held() + need - bound, keep) || held() + need > bound) return Grow::Short;
         }
-        if (held() + need > bound) return Grow::Short;
     }
+    const int64_t before = cells_of(owner);
     home_.quiesce();
     // the start's parts, as its code names them
     lamina::core::ExpertCache& xcache = *home_.cache;
@@ -275,10 +279,13 @@ KvGrow::Grow KvGrow::grow(int owner, int64_t want, bool give_way) {
                  whose, (long long) cells_of(owner), (double) lamina::core::qsa_kv_elastic_mapped_bytes() / kGiB,
                  (long long) gave, (long long) moved, (long long) (lo + (xcache.slots() - top)),
                  (long long) xcache.slots(), fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
-    if (!ok)
-        std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s)\n", (long long) target,
-                     cudaGetErrorString(cudaGetLastError()));
-    return ok ? Grow::Grown : Grow::Short;
+    if (ok) return Grow::Grown;
+    // the driver is out of VRAM (another program took it): what this growth mapped goes back, and the request is
+    // told so, not that the pool is full
+    std::fprintf(stderr, "lamina serve: the K/V could not grow to %lld cells (%s): the VRAM is taken\n",
+                 (long long) target, cudaGetErrorString(cudaGetLastError()));
+    shrink(owner, before);
+    return Grow::NoVram;
 }
 
 void KvGrow::shrink(int owner, int64_t want) {
@@ -353,12 +360,12 @@ bool KvGrow::trim(int owner, int64_t want) {
     return true;
 }
 
-KvGrow::Grow KvGrow::fit(int owner, int64_t n, int64_t live, std::string& why) {
+KvGrow::Grow KvGrow::fit(int owner, int64_t n, int64_t live, std::string& why, uint64_t keep) {
     if (!on) return Grow::Grown;
     const int64_t cells = cells_of(owner);
     if (n + 256 > cells) {
         short_ = 0;
-        const Grow g = grow(owner, n + 256);
+        const Grow g = grow(owner, n + 256, keep);
         if (g == Grow::Fault) why = "the K/V cannot grow to this prompt: moving the experts for it failed";
         return g;
     }

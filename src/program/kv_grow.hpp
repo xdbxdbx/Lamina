@@ -47,9 +47,10 @@ public:
         std::function<void()> quiesce;
     };
 
-    /// What a growth came to: the room made; the pool too full for it (or the driver out of VRAM: what was mapped
-    /// stays, nothing else changed); a CUDA failure that left the expert tier half-changed (the engine stops)
-    enum class Grow { Grown, Short, Fault };
+    /// What a growth came to: the room made; the pool too full for it (nothing changed); the driver out of VRAM
+    /// (another program took it: what was mapped for it given back); a CUDA failure that left the expert tier
+    /// half-changed (the engine stops)
+    enum class Grow { Grown, Short, NoVram, Fault };
 
     bool on = false;
     int64_t top = 0, lo = 0;   // slots [lo, top) hold no expert; their whole chunks may be with the K/V
@@ -62,9 +63,9 @@ public:
     /// stream would; --kv-pool-tokens N makes it N tokens' K/V for all of them together.  A growth past it asks
     /// `make_room` first.
     int64_t bound = 0;
-    /// The pool's give-way (the serve loop's): `need` chunks more from the holders other than `owner`, after a
-    /// quiesce; false, with nothing given: they cannot cover it.
-    std::function<bool(int owner, int64_t need)> make_room;
+    /// The pool's give-way (the serve loop's): `need` chunks more from the holders other than `owner` and those in
+    /// `keep` (bit owner + 1 each), after a quiesce; false, with nothing given: they cannot cover it.
+    std::function<bool(int owner, int64_t need, uint64_t keep)> make_room;
 
     /// The start's sizing, once the prompt path is set up: the slots below `bound_slot` (below every loan the prompt
     /// path can take) may go to the K/V while the cache keeps `pins` slots at least (its experts only in VRAM); the
@@ -83,8 +84,9 @@ public:
     /// The cells `owner`'s pools hold now
     int64_t cells_of(int owner) const;
     /// Room for `cells` cells (rounded up to a step, else exactly where the step does not fit) in `owner`'s pools,
-    /// within the pool's bound: with `give_way`, holders give way first (make_room) where it is full.
-    Grow grow(int owner, int64_t cells, bool give_way = true);
+    /// within the pool's bound: where even the exact cells do not fit, the holders but `owner` and `keep`'s (bit
+    /// owner + 1 each) give way for what they lack (make_room).
+    Grow grow(int owner, int64_t cells, uint64_t keep = 0);
     /// The engine's session's room for `want` cells (grow(-1, ...)); false: none
     bool ensure(int64_t want) { return grow(-1, want) == Grow::Grown; }
     /// `owner`'s chunks past `cells` cells (a page of each array at least) back to the pool; nothing may be running
@@ -100,7 +102,7 @@ public:
     /// conversation would otherwise shrink it and grow it again every turn.  Short: the pool cannot back the prompt
     /// (the request is refused, the engine goes on); Fault, its words in `why`: the tier may be half-changed (the
     /// engine stops, as for a CUDA failure).
-    Grow fit(int owner, int64_t n, int64_t live, std::string& why);
+    Grow fit(int owner, int64_t n, int64_t live, std::string& why, uint64_t keep = 0);
     /// Whether the loan `l` of the main GPU's cache reaches the slots the K/V may take.
     bool reaches(const SlotLoan& l) const { return on && l.cache == home_.cache && l.first >= 0 && l.first < top; }
     /// The quiesce (Home's): nothing on the device, the tiers' moves landed
