@@ -10,6 +10,7 @@
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "vecdotq.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -35,23 +36,11 @@ template <int SH> struct Row {
     static_assert(K % 256 == 0 && W4 % SCORE_WARPS == 0, "whole Q6_K blocks, the row in four warps' quarters");
 };
 
-struct Q6KBlock {
-    uint8_t ql[128];
-    uint8_t qh[64];
-    int8_t scales[16];
-    half d;
-};
-struct Q80Block {
-    half d;
-    int8_t qs[32];
-};
-static_assert(sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
-
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
 
 template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
-    return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(Q6KBlock)
-                                  : (size_t) Row<SH>::G * sizeof(Q80Block);
+    return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(block_q6_K)
+                                  : (size_t) Row<SH>::G * sizeof(block_q8_0);
 }
 
 // ---- the copy: codes [tile][w4][lane] uint4 (two groups: 2 x 64 bits of 2-bit codes), then scales [tile][w4][lane]
@@ -59,7 +48,7 @@ template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
 
 // group g's 32 weights of a Q6_K row, in ggml's dequantize_row_q6_K order
 __device__ void group_q6k(const uint8_t* row, int g, float* w) {
-    const Q6KBlock* b = reinterpret_cast<const Q6KBlock*>(row) + g / 8;
+    const block_q6_K* b = reinterpret_cast<const block_q6_K*>(row) + g / 8;
     const int j = g % 8, h = j / 4, part = j % 4;
     const uint8_t* ql = b->ql + 64 * h;
     const uint8_t* qh = b->qh + 32 * h;
@@ -73,7 +62,7 @@ __device__ void group_q6k(const uint8_t* row, int g, float* w) {
 }
 
 __device__ void group_q80(const uint8_t* row, int g, float* w) {
-    const Q80Block* b = reinterpret_cast<const Q80Block*>(row) + g;
+    const block_q8_0* b = reinterpret_cast<const block_q8_0*>(row) + g;
     const float d = __half2float(b->d);
     for (int l = 0; l < 32; ++l) w[l] = d * (float) b->qs[l];
 }
@@ -208,35 +197,24 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
 // threads L, L + 32, L + 64, L + 96), each virtual thread's blocks in its order, the four added in the cross-warp
 // order before the same xor tree
 
-// native_mmvq's load_int_b2: the blocks are two-byte aligned
-__device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
-    const uint16_t* x16 = static_cast<const uint16_t*>(ptr);
-    return (int) x16[2 * i32] | ((int) x16[2 * i32 + 1] << 16);
-}
-
 // Q6_K (native_q6_k_mmvq_kernel, not small-K: thread t's blocks t / 32 + 4k, lane t % 32 of each); the activations
 // as {int, its block's scale} in shared memory
-__device__ __forceinline__ float q6_dot(const Q6KBlock* __restrict__ b, const int2* __restrict__ x, int kby, int iqs) {
+__device__ __forceinline__ float q6_dot(const block_q6_K* __restrict__ b, const int2* __restrict__ x, int kby,
+                                        int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
-    const int vl = load_int_b2(b->ql, iqs);
-    const int vh = load_int_b2(b->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-    const int8_t* scales = b->scales + scale_offset;
-    float sumf = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
+    const int vl = get_int_b2(b->ql, iqs);
+    const int vh = get_int_b2(b->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+    const float sumf = vec_dot_q6_K_sum(vl, vh, b->scales + scale_offset, [&](int i, int& u, float& d8) {
         const int2 e = x[(kby + bq8_offset + 2 * i) * 8 + iqs % 8];
-        const int sc = scales[4 * i];
-        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
-        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = lamina_q6_quants(vil, vih);
-        sumf += __int_as_float(e.y) * (__dp4a(vi, e.x, 0) * sc);
-    }
+        u = e.x;
+        d8 = __int_as_float(e.y);
+    });
     return __half2float(b->d) * sumf;
 }
 
-template <int K> __device__ float q6k_row(const Q6KBlock* __restrict__ w, const int2* __restrict__ x, int lane) {
+template <int K> __device__ float q6k_row(const block_q6_K* __restrict__ w, const int2* __restrict__ x, int lane) {
     float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int kbx = 0; kbx < K / 256; ++kbx) p[kbx % 4] += q6_dot(w + kbx, x, kbx * 8, lane);
@@ -247,26 +225,13 @@ template <int K> __device__ float q6k_row(const Q6KBlock* __restrict__ w, const 
 }
 
 // Q8_0 (native_small_mmvq_kernel, Qi 8, not small-K: thread t's blocks t / 4 + 32k, ints 2 (t % 4) and the next)
-__device__ __forceinline__ float q80_dot(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int iqs) {
-    int sumi = 0;
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const int v = load_int_b2(w->qs, iqs + i);
-        const int u = reinterpret_cast<const int*>(x->qs)[iqs + i];
-        sumi = __dp4a(v, u, sumi);
-    }
-    const float d0 = w->d;
-    const float d1 = __low2float(x->ds);
-    return d0 * d1 * float(sumi);
-}
-
-template <int G> __device__ float q80_row(const Q80Block* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
+template <int G> __device__ float q80_row(const block_q8_0* __restrict__ w, const BlockQ8_1* __restrict__ x, int lane) {
     const int kqs = 2 * (lane % 4);
     float p[4];
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
         float tmp = 0.0f;
-        for (int kbx = 8 * v + lane / 4; kbx < G; kbx += 32) tmp += q80_dot(w + kbx, x + kbx, kqs);
+        for (int kbx = 8 * v + lane / 4; kbx < G; kbx += 32) tmp += vec_dot_q8_0_q8_1(w + kbx, x + kbx, 0, kqs);
         p[v] = tmp;
     }
     float t = p[0];
@@ -317,8 +282,8 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
         const int row = __float_as_int(c.y);
         float y;
         if (TYPE == GgmlType::Q6_K)
-            y = q6k_row<K>(reinterpret_cast<const Q6KBlock*>(rows) + (size_t) row * (K / 256), xe, lane);
-        else y = q80_row<G>(reinterpret_cast<const Q80Block*>(rows) + (size_t) row * G, x, lane);
+            y = q6k_row<K>(reinterpret_cast<const block_q6_K*>(rows) + (size_t) row * (K / 256), xe, lane);
+        else y = q80_row<G>(reinterpret_cast<const block_q8_0*>(rows) + (size_t) row * G, x, lane);
         if (lane == 0) {
             sum += __expf(y - m) - __expf(c.x - m);
             if (y > bv || (y == bv && row < bi)) {
@@ -393,10 +358,13 @@ int w4_of(int shape) {
     return w4;
 }
 
+// the types whose rows the proxy packs and the exact rescoring reads
+bool proxy_type(int ggml_type) { return ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0; }
+
 }   // namespace
 
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept {
-    return lamina::core::shape_of_width(n_in) >= 0 && (ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0);
+    return lamina::core::shape_of_width(n_in) >= 0 && proxy_type(ggml_type);
 }
 
 size_t draft_proxy_bytes(int64_t n_rows, int shape) {
@@ -409,7 +377,7 @@ size_t draft_proxy_scratch_bytes(int64_t n_rows) {
 }
 
 void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream, int shape) {
-    if ((ggml_type != GgmlType::Q6_K && ggml_type != GgmlType::Q8_0) || n_rows <= 0)
+    if (!proxy_type(ggml_type) || n_rows <= 0)
         refuse("draft_proxy_pack: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
     const int64_t tiles = tiles_of(n_rows);
     cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows, shape), (cudaStream_t) stream);
@@ -431,8 +399,8 @@ void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* pro
 void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const void* x_q8_1, int64_t n_rows,
                       const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream, int shape) {
     const int64_t tiles = tiles_of(n_rows);
-    if (n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
-        refuse("draft_proxy_top1: %lld rows out of range", (long long) n_rows);
+    if (!proxy_type(ggml_type) || n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
+        refuse("draft_proxy_top1: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
     shape_or_throw(shape, "draft_proxy_top1");
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * w4_of(shape) * 32 * 16);

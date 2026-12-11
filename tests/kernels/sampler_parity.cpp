@@ -107,6 +107,16 @@ int reference_cut(const std::vector<float>& l, const lamina::kernels::SamplerPar
     return (int) ids.size();
 }
 
+// sample_tokens' scratch for any launch below (64 rows of 262,144 ids, the split's most): launches one at a time
+void* split_scratch() {
+    static void* s = [] {
+        void* p = nullptr;
+        check(cudaMalloc(&p, lamina::kernels::sample_tokens_scratch_bytes(64, 262144)), "malloc scratch");
+        return p;
+    }();
+    return s;
+}
+
 int run(const char* name, const std::vector<float>& logits, int n_tokens, const lamina::kernels::SamplerParams& p,
         const std::vector<int>& want, const std::vector<int>& hist = {}, int hist_len = 0) {
     float* d_l = nullptr;
@@ -122,7 +132,8 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
         check(cudaMalloc(&d_h, hist.size() * sizeof(int)), "malloc hist");
         check(cudaMemcpy(d_h, hist.data(), hist.size() * sizeof(int), cudaMemcpyHostToDevice), "copy hist");
     }
-    lamina::kernels::sample_tokens(d_l, n_tokens, (int) (logits.size() / n_tokens), d_h, hist_len, p, d_o, nullptr);
+    lamina::kernels::sample_tokens(d_l, n_tokens, (int) (logits.size() / n_tokens), d_h, hist_len, p, d_o, nullptr,
+                                   split_scratch());
     std::vector<int> got((size_t) n_tokens);
     check(cudaMemcpy(got.data(), d_o, got.size() * sizeof(int), cudaMemcpyDeviceToHost), "back");
     int bad = 0;
@@ -326,10 +337,12 @@ struct SelList {
 // The top_k list of `sampler_kernel` for one row: `window` is the counted history (the row's last penalty_last_n).
 SelList mirror_select(const float* l, int nv, const std::vector<int>& window, const lamina::kernels::SamplerParams& p,
                       int k) {
+    std::vector<int> count((size_t) nv, 0);   // (an id outside the vocabulary matches no candidate)
+    for (int h : window)
+        if (h >= 0 && h < nv) ++count[(size_t) h];
     std::vector<float> s((size_t) nv);
     for (int v = 0; v < nv; ++v) {
-        int c = 0;
-        for (int h : window) c += h == v;
+        const int c = count[(size_t) v];
         float x = l[v];
         if (c > 0) {
             if (x <= 0.0f) x *= p.penalty_repeat;
@@ -428,9 +441,10 @@ struct DeviceRows {
         cudaFree(o);
         if (h) cudaFree(h);
     }
-    std::vector<int> sample(const lamina::kernels::SamplerParams& p, cudaStream_t stream) {
+    std::vector<int> sample(const lamina::kernels::SamplerParams& p, cudaStream_t stream,
+                            void* scratch = split_scratch()) {
         check(cudaMemset(o, 0xFF, (size_t) n_tokens * sizeof(int)), "fill out");
-        lamina::kernels::sample_tokens(l, n_tokens, nv, h, hist_len, p, o, stream);
+        lamina::kernels::sample_tokens(l, n_tokens, nv, h, hist_len, p, o, stream, scratch);
         if (stream != nullptr) check(cudaStreamSynchronize(stream), "stream sync");
         std::vector<int> got((size_t) n_tokens);
         check(cudaMemcpy(got.data(), o, got.size() * sizeof(int), cudaMemcpyDeviceToHost), "back");
@@ -446,49 +460,80 @@ std::vector<int> window_of(const std::vector<int>& hist, int hist_len, int t, in
     return std::vector<int>(row + (hist_len - h), row + hist_len);
 }
 
-// `--bench`: the sampled path alone at the engine's vocabulary, per call, on the path the environment selects.
+// `--bench`: the sampled path at the engine's vocabulary, per call, on the path the environment selects; then the
+// penalized rows, greedy and sampled, over windows of 64 and 4,096 ids drawn from 1,500 (a text's ~1,450 distinct).
 void bench_sampled() {
-    const int NV = 248320;
+    const int NV = 248320, kHist = 4096;
     cudaStream_t s = nullptr;
     check(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(20);
     std::normal_distribution<float> g(0.0f, 3.0f);
+    auto per_call = [&](const char* what, lamina::kernels::SamplerParams p, const float* d_l, const int* d_h, int T,
+                        int* d_o) {
+        for (int w = 0; w < 3; ++w)
+            lamina::kernels::sample_tokens(d_l, T, NV, d_h, d_h ? kHist : 0, p, d_o, s, split_scratch());
+        check(cudaStreamSynchronize(s), "bench warmup");
+        cudaEvent_t e0, e1;
+        check(cudaEventCreate(&e0), "event");
+        check(cudaEventCreate(&e1), "event");
+        const int iters = 20;
+        check(cudaEventRecord(e0, s), "record");
+        for (int it = 0; it < iters; ++it) {
+            p.counter = (uint64_t) it;
+            lamina::kernels::sample_tokens(d_l, T, NV, d_h, d_h ? kHist : 0, p, d_o, s, split_scratch());
+        }
+        check(cudaEventRecord(e1, s), "record");
+        check(cudaEventSynchronize(e1), "bench sync");
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+        std::printf("  bench: n_vocab %d, rows %d, %s: %8.1f us per call\n", NV, T, what, 1000.0 * (double) ms / iters);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    };
+    std::vector<int> pool(1500);
+    for (auto& id : pool) id = (int) (rng() % NV);
     for (int T : {1, 4, 8}) {
         std::vector<float> l((size_t) NV * T);
         for (auto& v : l) v = g(rng);
+        std::vector<int> hist((size_t) kHist * T);
+        for (auto& h : hist) h = pool[rng() % pool.size()];
         float* d_l = nullptr;
-        int* d_o = nullptr;
+        int *d_o = nullptr, *d_h = nullptr;
         check(cudaMalloc(&d_l, l.size() * sizeof(float)), "bench logits");
         check(cudaMalloc(&d_o, (size_t) T * sizeof(int)), "bench out");
+        check(cudaMalloc(&d_h, hist.size() * sizeof(int)), "bench history");
         check(cudaMemcpy(d_l, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "bench copy");
+        check(cudaMemcpy(d_h, hist.data(), hist.size() * sizeof(int), cudaMemcpyHostToDevice), "bench copy");
         for (int k : {20, 64}) {
             lamina::kernels::SamplerParams p;
             p.top_k = k;
             p.top_p = 0.95f;
             p.temperature = 0.7f;
             p.seed = 1;
-            for (int w = 0; w < 3; ++w) lamina::kernels::sample_tokens(d_l, T, NV, nullptr, 0, p, d_o, s);
-            check(cudaStreamSynchronize(s), "bench warmup");
-            cudaEvent_t e0, e1;
-            check(cudaEventCreate(&e0), "event");
-            check(cudaEventCreate(&e1), "event");
-            const int iters = 50;
-            check(cudaEventRecord(e0, s), "record");
-            for (int it = 0; it < iters; ++it) {
-                p.counter = (uint64_t) it;
-                lamina::kernels::sample_tokens(d_l, T, NV, nullptr, 0, p, d_o, s);
-            }
-            check(cudaEventRecord(e1, s), "record");
-            check(cudaEventSynchronize(e1), "bench sync");
-            float ms = 0.0f;
-            check(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-            std::printf("  bench: n_vocab %d, rows %d, top_k %2d, top_p 0.95: %8.1f us per call\n", NV, T, k,
-                        1000.0 * (double) ms / iters);
-            cudaEventDestroy(e0);
-            cudaEventDestroy(e1);
+            const std::string what = "top_k " + std::to_string(k) + ", top_p 0.95";
+            per_call(what.c_str(), p, d_l, nullptr, T, d_o);
         }
+        lamina::kernels::SamplerParams plain;
+        plain.greedy = true;
+        per_call("greedy", plain, d_l, nullptr, T, d_o);
+        for (int window : {64, 128, 256, 1024, kHist})
+            for (bool greedy : {true, false}) {
+                lamina::kernels::SamplerParams p;
+                p.greedy = greedy;
+                p.top_k = 20;
+                p.top_p = 0.95f;
+                p.temperature = 0.7f;
+                p.seed = 1;
+                p.penalty_last_n = window;
+                p.penalty_repeat = 1.1f;
+                p.penalty_freq = 0.1f;
+                const std::string what =
+                    std::string(greedy ? "greedy" : "top_k 20") + ", penalty window " + std::to_string(window);
+                per_call(what.c_str(), p, d_l, d_h, T, d_o);
+            }
         cudaFree(d_l);
         cudaFree(d_o);
+        cudaFree(d_h);
     }
     cudaStreamDestroy(s);
 }
@@ -677,8 +722,8 @@ int main(int argc, char** argv) {
         check(cudaMalloc(&d_a, (size_t) NT * sizeof(int)), "m2");
         check(cudaMalloc(&d_b, (size_t) NT * sizeof(int)), "m3");
         check(cudaMemcpy(d_l, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "c1");
-        lamina::kernels::sample_tokens(d_l, NT, NV, nullptr, 0, a, d_a, nullptr);
-        lamina::kernels::sample_tokens(d_l, NT, NV, nullptr, 0, b, d_b, nullptr);
+        lamina::kernels::sample_tokens(d_l, NT, NV, nullptr, 0, a, d_a, nullptr, split_scratch());
+        lamina::kernels::sample_tokens(d_l, NT, NV, nullptr, 0, b, d_b, nullptr, split_scratch());
         std::vector<int> ga((size_t) NT), gb((size_t) NT);
         check(cudaMemcpy(ga.data(), d_a, ga.size() * sizeof(int), cudaMemcpyDeviceToHost), "g1");
         check(cudaMemcpy(gb.data(), d_b, gb.size() * sizeof(int), cudaMemcpyDeviceToHost), "g2");
@@ -1298,16 +1343,16 @@ int main(int argc, char** argv) {
         p.top_p = 1.0f;
         p.seed = 123;
         p.counter = (uint64_t(1) << 32) + 7;
-        lamina::kernels::sample_tokens(input, count, vocab, nullptr, 0, p, output, nullptr);
+        lamina::kernels::sample_tokens(input, count, vocab, nullptr, 0, p, output, nullptr, split_scratch());
         std::vector<int> batch(count), singles(count), repeated(count);
         check(cudaMemcpy(batch.data(), output, count * sizeof(int), cudaMemcpyDeviceToHost), "counter batch");
         for (int i = 0; i < count; ++i) {
             auto one = p;
             one.counter += i;
-            lamina::kernels::sample_tokens(input, 1, vocab, nullptr, 0, one, output + i, nullptr);
+            lamina::kernels::sample_tokens(input, 1, vocab, nullptr, 0, one, output + i, nullptr, split_scratch());
         }
         check(cudaMemcpy(singles.data(), output, count * sizeof(int), cudaMemcpyDeviceToHost), "counter singles");
-        lamina::kernels::sample_tokens(input, count, vocab, nullptr, 0, p, output, nullptr);
+        lamina::kernels::sample_tokens(input, count, vocab, nullptr, 0, p, output, nullptr, split_scratch());
         check(cudaMemcpy(repeated.data(), output, count * sizeof(int), cudaMemcpyDeviceToHost), "counter repeated");
         bool varies = false;
         for (int i = 1; i < count; ++i) varies |= batch[i] != batch[0];
@@ -1502,11 +1547,11 @@ int main(int argc, char** argv) {
         bad += wrong + (tied == 0);
     }
 
-    // ---- fixture 18: THE DEFAULT PATH'S AUTOMATIC FALLBACKS.  (a) A stream under graph capture
-    // (ThreadLocal mode) gets the one-block kernel, penalty bitmap in dynamic shared memory, inside the graph: the
-    // capture must succeed and the replayed graph (twice) must pick the mirror's tokens; the same stream uncaptured
-    // then takes the split path (its scratch is first allocated after the capture) and picks the same.  (b) More
-    // rows than a split launch takes (64) fall back to one block; exactly 64 stay split.
+    // ---- fixture 18: GRAPHS AND THE DEFAULT PATH'S FALLBACKS.  (a) A stream under graph capture (ThreadLocal mode)
+    // takes the split path on the caller's scratch inside the graph: the capture must succeed and the replayed graph
+    // (twice) must pick the mirror's tokens; the same stream uncaptured picks the same, and so does a launch given no
+    // scratch (the one-block kernel).  (b) More rows than a split launch takes (64) fall back to one block; exactly
+    // 64 stay split.
     {
         int wrong = 0, draws = 0;
         const int H = 64;
@@ -1555,7 +1600,7 @@ int main(int argc, char** argv) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             check(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "begin capture");
-            lamina::kernels::sample_tokens(rows.l, T, nv, rows.h, H, p, rows.o, cs);
+            lamina::kernels::sample_tokens(rows.l, T, nv, rows.h, H, p, rows.o, cs, split_scratch());
             check(cudaStreamEndCapture(cs, &graph), "end capture");
             check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
             for (int replay = 0; replay < 2; ++replay) {
@@ -1569,6 +1614,7 @@ int main(int argc, char** argv) {
             cudaGraphExecDestroy(exec);
             cudaGraphDestroy(graph);
             compare("same stream, uncaptured", rows.sample(p, cs), lists, k, p);
+            compare("no scratch (one block)", rows.sample(p, cs, nullptr), lists, k, p);
             cudaStreamDestroy(cs);
         }
         for (int T : {64, 70}) {
@@ -1588,9 +1634,68 @@ int main(int argc, char** argv) {
             DeviceRows rows(l, T, hist, 0);
             compare(T > 64 ? "70 rows (one block)" : "64 rows (split)", rows.sample(p, nullptr), lists, k, p);
         }
-        std::printf("  %-34s %s (%d of %d draws differ)\n", "fallbacks: graph capture, row cap",
+        std::printf("  %-34s %s (%d of %d draws differ)\n", "graph capture, no scratch, row cap",
                     wrong ? "*** WRONG ***" : "matches", wrong, draws);
         bad += wrong;
+    }
+
+    // ---- fixture 19: THE COUNTS OVER LONG WINDOWS.  The frequency penalty takes an id's count in the window: windows
+    // of 3 to 4,096 entries (none a power of two but the last) drawn from 300 ids, ~14 occurrences each at 4,096, at
+    // the engine's vocabulary, a small one and one whose bitmap and window pass the 48 KB a launch takes by default,
+    // greedy and sampled on the path the environment selects, against the mirror; the fixture first asserts the counts
+    // decide picks (with every count taken as 1 some row differs).
+    {
+        int wrong = 0, picks = 0, observable = 0;
+        const int T = 3, H = 4096;
+        for (int nv : {248320, 1000, 500000}) {
+            std::mt19937 rng((unsigned) (1900 + nv));
+            std::normal_distribution<float> g(0.0f, 1.0f);
+            std::vector<int> pool(300);
+            for (auto& id : pool) id = (int) (rng() % (unsigned) nv);
+            std::vector<float> l((size_t) nv * T);
+            for (auto& v : l) v = g(rng);
+            for (int t = 0; t < T; ++t)
+                for (int id : pool) l[(size_t) t * nv + id] = 4.0f + 0.5f * g(rng);   // favourites the counts sort
+            std::vector<int> hist((size_t) T * H);
+            for (auto& h : hist) h = pool[rng() % pool.size()];
+            DeviceRows rows(l, T, hist, H);
+            for (int window : {3, 1000, 3000, H})
+                for (bool greedy : {true, false}) {
+                    lamina::kernels::SamplerParams p;
+                    p.greedy = greedy;
+                    p.top_k = greedy ? 0 : 20;
+                    p.top_p = 0.95f;
+                    p.temperature = greedy ? 0.0f : 0.7f;
+                    p.seed = 19;
+                    p.counter = (uint64_t) window;
+                    p.penalty_last_n = window;
+                    p.penalty_freq = 0.25f;
+                    p.penalty_repeat = 1.05f;
+                    const int k = greedy ? 1 : sampled_k(p.top_k, nv);
+                    const std::vector<int> got = rows.sample(p, nullptr);
+                    for (int t = 0; t < T; ++t) {
+                        const std::vector<int> w = window_of(hist, H, t, window);
+                        const SelList sel = mirror_select(l.data() + (size_t) t * nv, nv, w, p, k);
+                        const int want = greedy ? sel.ids[0] : mirror_pick(sel, k, p, t);
+                        if (greedy) {   // the same window with each id once: counts of 1
+                            std::vector<int> once(w);
+                            std::sort(once.begin(), once.end());
+                            once.erase(std::unique(once.begin(), once.end()), once.end());
+                            observable += mirror_select(l.data() + (size_t) t * nv, nv, once, p, 1).ids[0] != want;
+                        }
+                        ++picks;
+                        if (got[(size_t) t] != want) {
+                            if (wrong < 8)
+                                std::printf("    nv %d window %d %s row %d: want %d got %d\n", nv, window,
+                                            greedy ? "greedy" : "sampled", t, want, got[(size_t) t]);
+                            ++wrong;
+                        }
+                    }
+                }
+        }
+        std::printf("  %-34s %s (%d of %d picks differ; counts decide %d greedy picks)\n", "counts over long windows",
+                    wrong || observable == 0 ? "*** WRONG ***" : "matches", wrong, picks, observable);
+        bad += wrong + (observable == 0);
     }
 
     std::printf("\nsampler: %d failures\n", bad);

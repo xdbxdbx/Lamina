@@ -65,9 +65,9 @@ struct ActQ {
     int bp_pairs = 0;
 };
 
-/// `x` -> `a`, per chunk: s = max|x| / 127, q = x * (1 / s) rounded half away from zero (lround's rule, not
-/// _mm*_round_ps's half to even) and clamped to +-127, their sum and hx.  `n` must be a multiple of QKA and at most H;
-/// nothing is allocated.
+/// `x` -> `a`, per chunk: s = max|x| / 127, q = x * (1 / s) + copysign(0.5) in float, truncated (half away from zero,
+/// and +-(0.5 - 2^-25) away too; not _mm*_round_ps's half to even), clamped to +-127, their sum and hx.  `n` must be a
+/// multiple of QKA and at most H; nothing is allocated.
 void act_quant(const float* x, int n, ActQ& a);
 
 /// The most tokens a multi-token row kernel and a pool job take.

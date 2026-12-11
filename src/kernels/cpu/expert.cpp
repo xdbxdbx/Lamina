@@ -12,9 +12,10 @@ namespace lamina::kernels::cpu {
 // finds out whether the CPU has AVX-512 must not be in it (#795).
 void act_quant(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
-    // Per element the operations of the AVX2 and AVX quantizers (max of |x|, one multiply, +-0.5 away from zero,
-    // truncation, clamp), so the three give the same bytes.  The +-0.5 and the truncation are lround's rounding (half
-    // away from zero) without lround, which MSVC compiles to a call per element.
+    // Per element the operations of the AVX2 quantizer (max of |x|, one multiply, +-0.5 away from zero, truncation,
+    // clamp), so the two give the same bytes.  The +-0.5 added in float and the truncation round half away from zero,
+    // and +-(0.5 - 2^-25) away too (the add rounds it to +-1), where lround, which MSVC compiles to a call per element,
+    // gives 0.
     const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
     const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
     const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
@@ -52,9 +53,8 @@ void act_quant(const float* x, int n, ActQ& a) {
 namespace {
 /// 64 2-bit codes (16 bytes) unpacked via VPMULTISHIFTQB.
 ///
-/// ARGUMENT ORDER IS (control, data) AND WAS DETERMINED EMPIRICALLY.  The Intel guide states (a=data,
-/// b=control); using that produced 43 of 64 wrong codes.  The shift pattern goes first - so a "fix" that
-/// swaps it to match the guide is the bug, not the fix.  Within each 64-bit lane, output byte i is
+/// ARGUMENT ORDER IS (control, data), the order Intel's guide gives for _mm512_multishift_epi64_epi8(a, b): `a` the
+/// shift controls, `b` the data (swapped, 43 of 64 codes are wrong).  Within each 64-bit lane, output byte i is
 /// `(u16 >> 2i) & 0xFF`, so AND 3 yields the eight 2-bit codes in order.
 inline __m512i unpack64_q2_0(const uint8_t* codes) {
     const __m128i packed = _mm_loadu_si128((const __m128i*) codes);   // 8 u16 = 64 codes

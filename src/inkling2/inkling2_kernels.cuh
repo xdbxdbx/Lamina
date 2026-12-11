@@ -1656,7 +1656,7 @@ template <int NW, bool Q8, int NP = 0> __global__ void __launch_bounds__((NW + N
     };
     if constexpr (NP > 0) {
         if (tid >= NT) {   // a producer: tile it0 before the products start, then each step the next one
-            auto bar = [] { asm volatile("bar.sync 1, %0;" ::"n"(32 * NP)); };
+            auto bar = [] { lamina::kernels::bar_sync(1, 32 * NP); };
             if (it0 < n_tiles) {
                 fetch(0, it0 * kTcCells);
                 cp_wait<0>();

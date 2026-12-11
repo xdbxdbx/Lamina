@@ -14,6 +14,8 @@
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/mrope.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
 #include "lamina/kernels/warp.cuh"
@@ -27,6 +29,7 @@
 namespace hy4k {
 using lamina::kernels::BlockQ8_1;
 using lamina::kernels::gated;
+using lamina::kernels::order_key;
 
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
@@ -219,13 +222,11 @@ __global__ void k_rms_inplace(float* y, const float* w, int n, float eps) {
 }
 
 /// M-RoPE, the checkpoint's mrope_section: a rope pair's position from the cell's (t, h, w) in `tab` ([cell][3]: a
-/// picture's or a video frame's cell (p, p + row, p + column), a text cell's (p, p, p)), the pairs interleaved (h at
-/// i % 3 == 1 below 3 s1, w at i % 3 == 2 below 3 s2, t the rest), as transformers' and vLLM's HY4 rotate them.  `tab`
-/// null: the cell's index, a request without pictures.
+/// picture's or a video frame's cell (p, p + row, p + column), a text cell's (p, p, p)), the pairs interleaved
+/// (mrope_sector).  `tab` null: the cell's index, a request without pictures.
 __device__ __forceinline__ float rope_pos(const MRope& m, int cell, int i) {
     if (m.tab == nullptr) return (float) cell;
-    const int sec = (i % 3 == 1 && i < 3 * m.s1) ? 1 : (i % 3 == 2 && i < 3 * m.s2) ? 2 : 0;
-    return (float) m.tab[3 * (size_t) cell + sec];
+    return (float) m.tab[3 * (size_t) cell + lamina::kernels::mrope_sector(i, m.s1, m.s2)];
 }
 
 /// RoPE in consecutive pairs (ggml's ROPE_TYPE_NORM, rope.cu's rope_norm without YaRN): `n_rot` values from `off` in
@@ -1034,11 +1035,6 @@ __global__ void __launch_bounds__(kThreads) k_index_scores_pos(const float* q, c
     }
 }
 
-__device__ __forceinline__ uint32_t f2key(float f) {   // larger float, larger key
-    const uint32_t u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-
 /// A sparse layer's cells for row t (a block of 1024 per row): every position 0 .. p while its visible groups (pos /
 /// pool) are at most `reach`, else the cells of the `reach` top-scoring groups (a radix select over the scores' keys,
 /// ties by ascending group) in ascending group order, then its own group's cells up to itself.  cells [T][ld].
@@ -1069,7 +1065,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* sc
         __syncthreads();
         const uint32_t prefix = s_prefix, mask = s_mask;
         for (int i = tid; i < vis; i += nt) {
-            const uint32_t k = f2key(sc[i]);
+            const uint32_t k = order_key(sc[i]);
             if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 0xFFu], 1u);
         }
         __syncthreads();
@@ -1091,7 +1087,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* sc
     const uint32_t thr = s_prefix, need_eq = s_need;
     const int per = (vis + nt - 1) / nt, a = min(vis, tid * per), b = min(vis, a + per);
     int eq_n = 0;
-    for (int i = a; i < b; ++i) eq_n += f2key(sc[i]) == thr;
+    for (int i = a; i < b; ++i) eq_n += order_key(sc[i]) == thr;
     // the equal keys before each thread's range (an exclusive scan): the first need_eq of them in group order are taken
     s_counts[tid] = eq_n;
     __syncthreads();
@@ -1112,7 +1108,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* sc
     int my_eq_base = s_counts[tid];
     int mine = 0;
     for (int i = a; i < b; ++i) {
-        const uint32_t k = f2key(sc[i]);
+        const uint32_t k = order_key(sc[i]);
         if (k > thr || (k == thr && (uint32_t) (my_eq_base++) < need_eq)) ++mine;
     }
     s_picked[tid] = mine;
@@ -1129,7 +1125,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_select_cells(const float* sc
     int slot = s_picked[tid];
     my_eq_base = s_counts[tid];
     for (int i = a; i < b; ++i) {
-        const uint32_t k = f2key(sc[i]);
+        const uint32_t k = order_key(sc[i]);
         if (k > thr || (k == thr && (uint32_t) (my_eq_base++) < need_eq)) {
             for (int c = 0; c < pool; ++c) row[slot * pool + c] = i * pool + c;
             ++slot;

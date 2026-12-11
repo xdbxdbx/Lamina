@@ -10,15 +10,11 @@
 // device form over every float.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-
-#if defined(__CUDACC__)
-#define LAMINA_EXPF_HD __host__ __device__ __forceinline__
-#else
-#define LAMINA_EXPF_HD inline
-#endif
 
 namespace lamina::kernels {
 namespace expf_detail {
@@ -44,7 +40,7 @@ constexpr double kInvLn2N = 0x1.71547652b82fep+5;   // 32 / ln 2
 constexpr double kShift = 0x1.8p+52;                // rounds to an integer, ties to even
 constexpr double kC0 = 0x1.c6af84b912394p-20, kC1 = 0x1.ebfce50fac4f3p-13, kC2 = 0x1.62e42ff0c52d6p-6;
 
-LAMINA_EXPF_HD uint32_t float_bits(float x) {
+LAMINA_HD_INLINE uint32_t float_bits(float x) {
 #if defined(__CUDA_ARCH__)
     return __float_as_uint(x);
 #else
@@ -54,7 +50,7 @@ LAMINA_EXPF_HD uint32_t float_bits(float x) {
 #endif
 }
 
-LAMINA_EXPF_HD float bits_float(uint32_t u) {
+LAMINA_HD_INLINE float bits_float(uint32_t u) {
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(u);
 #else
@@ -66,7 +62,7 @@ LAMINA_EXPF_HD float bits_float(uint32_t u) {
 
 }   // namespace expf_detail
 
-LAMINA_EXPF_HD float expf_contract(float x) {
+LAMINA_HD_INLINE float expf_contract(float x) {
     namespace D = expf_detail;
     const uint32_t ux = D::float_bits(x);
     const uint32_t abstop = (ux >> 20) & 0x7ffu;

@@ -1,6 +1,5 @@
-// src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU through ggml-cpu.
-// See the header.  Nothing here is Lamina arithmetic: the activation quantizers and the row dot products are
-// ggml-cpu's, so an IQ expert computes what llama.cpp's CPU backend computes for it.
+// src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU: ggml-cpu's dots, or from a layer's
+// thresholds its own kernels (the header).
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"

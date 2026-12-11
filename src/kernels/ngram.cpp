@@ -31,9 +31,9 @@
 namespace lamina::kernels {
 
 PleConsts ple_artifact_consts() {
-    // docs/gguf-dump-shard1.txt, verbatim.  Written once here rather than derived, because `head_offsets` is
+    // Flash-Next's qwen4exp.ple.* keys, verbatim.  Written once here rather than derived, because `head_offsets` is
     // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
-    // them instead of surfacing it.  The parity test checks the two agree.
+    // them instead of surfacing it.  ngram_rows_test checks the two agree.
     PleConsts c{};
     c.mult[0] = 23703573157769ull;
     c.mult[1] = 20109073645365ull;
@@ -415,10 +415,10 @@ PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->head_dim; }
 
-void PleTable::read_row(uint32_t row, float* out160) const {
+void PleTable::read_row(uint32_t row, float* out) const {
     if (impl_->from_ram()) {
-        if (row >= impl_->n_rows) std::memset(out160, 0, (size_t) impl_->head_dim * sizeof(float));
-        else ple_dequant_row(impl_->type, impl_->ram + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
+        if (row >= impl_->n_rows) std::memset(out, 0, (size_t) impl_->head_dim * sizeof(float));
+        else ple_dequant_row(impl_->type, impl_->ram + (size_t) row * impl_->row_bytes, out, impl_->head_dim);
         return;
     }
     if (impl_->direct() && impl_->reader.is_open()) {
@@ -426,17 +426,17 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::string err;
         const auto t = impl_->reader.issue(&row, 1, raw);
         if (!impl_->reader.collect(t, err)) {
-            std::memset(out160, 0, (size_t) impl_->head_dim * sizeof(float));
+            std::memset(out, 0, (size_t) impl_->head_dim * sizeof(float));
             return;
         }
-        ple_dequant_row(impl_->type, raw, out160, impl_->head_dim);
+        ple_dequant_row(impl_->type, raw, out, impl_->head_dim);
         return;
     }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
-        std::memset(out160, 0, (size_t) impl_->head_dim * sizeof(float));
+        std::memset(out, 0, (size_t) impl_->head_dim * sizeof(float));
         return;
     }
-    ple_dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
+    ple_dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out, impl_->head_dim);
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
@@ -482,7 +482,7 @@ bool PleTable::ahead_holds(int slot, const uint32_t* rows16) const {
     return a.pending && std::memcmp(a.rows, rows16, sizeof a.rows) == 0;
 }
 
-bool PleTable::ahead_collect(int slot, float* out2560, std::string& err) {
+bool PleTable::ahead_collect(int slot, float* out, std::string& err) {
     if (slot < 0 || slot >= kAheadSlots || !impl_->aheads[slot].pending) {
         err = "PleTable::ahead_collect: slot " + std::to_string(slot) + " holds no rows";
         return false;
@@ -490,12 +490,12 @@ bool PleTable::ahead_collect(int slot, float* out2560, std::string& err) {
     Impl::Ahead& a = impl_->aheads[slot];
     a.pending = false;
     if (!a.via_reader) {
-        for (int h = 0; h < PLE_N_HEADS; ++h) read_row(a.rows[h], out2560 + (size_t) h * impl_->head_dim);
+        for (int h = 0; h < PLE_N_HEADS; ++h) read_row(a.rows[h], out + (size_t) h * impl_->head_dim);
         return true;
     }
     if (!impl_->reader.collect(a.ticket, err)) return false;
     for (int h = 0; h < PLE_N_HEADS; ++h)
-        ple_dequant_row(impl_->type, a.raw + (size_t) h * impl_->row_bytes, out2560 + (size_t) h * impl_->head_dim,
+        ple_dequant_row(impl_->type, a.raw + (size_t) h * impl_->row_bytes, out + (size_t) h * impl_->head_dim,
                         impl_->head_dim);
     return true;
 }

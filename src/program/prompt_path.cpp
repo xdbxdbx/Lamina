@@ -2,6 +2,8 @@
 // slots given back (prompt_path.hpp).
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/kernels/qsa.hpp"
+#include "lamina/kernels/qsa_select.hpp"
 #include "lamina/platform/units.hpp"
 
 #include "prompt_path.hpp"
@@ -138,6 +140,19 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         for (const int dev : stage_devs) {
             if (mrope.empty() || mrope.on(dev) || !se.empty()) continue;
             if (!mrope.add(dev, mrope_host)) se = "no VRAM for the image position table on a stage's GPU";
+        }
+        // a stage's QSA layers select their cells on its GPU, whose shared memory may hold fewer than the main GPU's
+        for (const int dev : stage_devs) {
+            if (!se.empty()) break;
+            const lamina::core::OnDevice on(dev);
+            if (!on.ok) {
+                se = lamina::core::device_refused(dev);
+                break;
+            }
+            const int64_t cells = lamina::kernels::qsa_select_max_cells(lamina::kernels::qsa_shapes(g));
+            if (cells < rv.max_context)
+                se = "GPU " + std::to_string(dev) + "'s QSA selection takes " + std::to_string(cells) +
+                     " cells, fewer than --max-context's " + std::to_string(rv.max_context);
         }
         std::vector<lamina::prefill::PromptSplit::Stage> stages;
         const int32_t* const res2 = host_res2.empty() ? nullptr : host_res2.data();

@@ -27,13 +27,9 @@
 // Another draft layer wants its own: the functions take a table of them, on the host and in a kernel alike.
 #pragma once
 
-#include <cmath>
+#include "lamina/kernels/hd.hpp"
 
-#if defined(__CUDACC__)
-#define LAMINA_DRAFT_PASS_HD __host__ __device__
-#else
-#define LAMINA_DRAFT_PASS_HD
-#endif
+#include <cmath>
 
 namespace lamina::core {
 
@@ -55,16 +51,16 @@ inline constexpr DraftPassStep kDraftPass[kDraftPassSteps] = {
 };
 
 namespace draft_pass_detail {
-LAMINA_DRAFT_PASS_HD inline float clamp(float x, float lo, float hi) { return x < lo ? lo : hi < x ? hi : x; }
-LAMINA_DRAFT_PASS_HD inline float logit(float x) {
+LAMINA_HD inline float clamp(float x, float lo, float hi) { return x < lo ? lo : hi < x ? hi : x; }
+LAMINA_HD inline float logit(float x) {
     x = clamp(x, 1e-6f, 1.0f - 1e-6f);
     return logf(x) - log1pf(-x);
 }
-LAMINA_DRAFT_PASS_HD inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+LAMINA_HD inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 /// The chance's two factors at probability q under `table`'s constants: the same token, and the interval's edge and
 /// spread.
-LAMINA_DRAFT_PASS_HD inline void terms(const DraftPassStep* table, int step, float q, float temperature, float& same,
-                                       float& edge, float& spread) {
+LAMINA_HD inline void terms(const DraftPassStep* table, int step, float q, float temperature, float& same, float& edge,
+                            float& spread) {
     const DraftPassStep& k = table[step < 0 ? 0 : step >= kDraftPassSteps ? kDraftPassSteps - 1 : step];
     // (below the fitted temperatures the interval's edge runs away from every number, as it should: toward 0 the
     // chance is the same token's alone)
@@ -79,8 +75,7 @@ LAMINA_DRAFT_PASS_HD inline void terms(const DraftPassStep* table, int step, flo
 /// The chance that chain step `step`'s draft (0-based), of probability `q` under a draft layer whose constants are
 /// `table` (a step's each, the third's for later steps), is the token a request sampling at `temperature` draws with
 /// the number `u` in [0, 1).
-LAMINA_DRAFT_PASS_HD inline float draft_pass_chance(const DraftPassStep* table, int step, float q, float u,
-                                                    float temperature) {
+LAMINA_HD inline float draft_pass_chance(const DraftPassStep* table, int step, float q, float u, float temperature) {
     float same, edge, spread;
     draft_pass_detail::terms(table, step, q, temperature, same, edge, spread);
     return same * draft_pass_detail::sigmoid((edge - draft_pass_detail::logit(u)) / spread);

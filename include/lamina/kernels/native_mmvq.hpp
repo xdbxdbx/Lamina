@@ -13,7 +13,7 @@ namespace lamina::kernels {
 // GGUF weight rows against q8_1 activations: Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS
 // by llama.cpp's generic MMVQ (adapted from 3cf03257f), IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S by iq_mmvq
 // (iq_kernels.hpp). The activations are quantized as ggml's quantize_q8_1 (the build's ggml) writes them.
-// All pointers are device pointers, at least 4-byte aligned, with no overlap.
+// All pointers are device pointers, at least 4-byte aligned (an interleaved copy x_il kQ81IlAlign), with no overlap.
 // All calls enqueue on the explicit non-null CUDA stream; no allocation or wait.
 // The translation unit must use --use_fast_math, as ggml-cuda's build does.
 //
@@ -69,7 +69,7 @@ struct MmvqJob {
 bool native_mmvq_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 // native_mmvq_jobs for 2..8 columns read from each job's interleaved copy (x_il below; x_q8_1 is not read): the same
 // values bitwise, through native_mmvq_il's kernel with a warp two rows.  False, and nothing launched, for a format
-// without it (Q8_0 has it).
+// without it (Q8_0 has it) or a job without its copy (or one not kQ81IlAlign-aligned).  Both refuse a null stream.
 bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_in, int ncols, void* stream);
 
 // 2..8 columns also INTERLEAVED, so one 16-byte load reads a position of every column: CP = 2 (2
@@ -77,6 +77,8 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
 // nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
 // pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
+/// The copy's alignment: its readers load 8 and 16 bytes at a time
+inline constexpr std::size_t kQ81IlAlign = 16;
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
 // native_quantize_q8_1 that also writes the interleaved copy to x_il (native_q8_1_il_bytes); 2 <= ncols <= 8.
 void native_quantize_q8_1_il(const float* x, void* x_q8_1, void* x_il, int n_in, int ncols, void* stream);
@@ -108,7 +110,8 @@ Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns
 // from the interleaved copy, where they are the faster on the RTX 3090 (a table by format, columns and rows: IQ4_XS,
-// Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, IQ3_S ones), and native_mmvq otherwise.
+// Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones; an
+// RTX 50 its own rows a warp for IQ4_XS's 8192-12287), and native_mmvq otherwise.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
 // Whether native_mmvq_il without the tensor cores runs a kernel of its own for that format, row count and column
@@ -117,8 +120,5 @@ bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the tables), and with `one` 1 column too;
 // rows other than 0 keep the tensor-core kernels out.
 void native_mmvq_il_tune(int rows, bool one);
-// Off: no native_mmvq_il call takes the tensor cores, whatever its `tensor_cores`: a column's values then do not
-// depend on the column count (Flash-Next's --window-exact; the process's, until set again).  On by default.
-void native_mmvq_il_tensor_cores(bool on);
 
 }   // namespace lamina::kernels

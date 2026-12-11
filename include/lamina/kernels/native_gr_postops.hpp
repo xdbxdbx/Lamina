@@ -2,7 +2,7 @@
 
 namespace lamina::kernels {
 
-// Pinned llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d contiguous F32
+// llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d's contiguous F32
 // GR post-operation of n_tok tokens, each the single-token operation. Explicit
 // stream, no allocation or wait; null selects the default stream. Positive
 // dimensions with n*hc <= INT_MAX, finite values/intermediates, and four-byte

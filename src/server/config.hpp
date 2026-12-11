@@ -124,7 +124,8 @@ double engine_silence_s(const json& cfg);
 /// "parallel", the command line's or the config's: the requests that decode together in the engine's batch slots, a
 /// whole number in 1..kParallelFlagMax (params.hpp); nullopt when unset or false, ConfigError for another value
 std::optional<int64_t> parallel_of(const json& cfg);
-/// the engine's arguments: the config's, with what "vision", "parallel" and "expert_profile_save" ask for
+/// the engine's arguments: the config's, with what "vision", "parallel", "parallel_read_share" and
+/// "expert_profile_save" ask for (ConfigError for a "parallel_read_share" outside 0..0.9)
 std::vector<std::string> engine_args(const json& cfg);
 /// a config's own engine args as words (its "args": a list, or the object form), as the engine is given them
 std::vector<std::string> config_args(const json& cfg);

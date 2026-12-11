@@ -179,7 +179,8 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         for (int c = 0; c < 3; ++c) R.xq[c][lay] = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) N));
         R.aq[lay] = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) Q));
     }
-    R.tq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) N));
+    // (and on the NVFP4 tile path the down product's input, h's n_ent x F halves: a wider n_ff passes the image)
+    R.tq = dzero<uint8_t>(std::max(MMQ::q8_bytes((int64_t) n_ent, (int64_t) N), n_ent * F * sizeof(uint16_t)));
     R.tqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
     R.hqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
     R.hq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) F));

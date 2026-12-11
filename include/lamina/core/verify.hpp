@@ -193,8 +193,8 @@ public:
     }
     void print_profile() const;
     /// Every row of a window as alone (--window-exact, tests): each query's attention a launch of its own, so its
-    /// split of the cells does not depend on how many queries the window holds (the projections' part is
-    /// native_mmvq_il_tensor_cores').  Set before capture_all.
+    /// split of the cells does not depend on how many queries the window holds, and the projections, the shared
+    /// expert's and the head's on the dp4a kernels (native_mmvq_il's `tensor_cores` off).  Set before capture_all.
     void set_exact_rows(bool on) {
         before_capture("set_exact_rows");
         exact_rows_ = on;
@@ -258,6 +258,8 @@ public:
 
     // ================================ LANES: SEVERAL SESSIONS IN ONE WINDOW ================================
     //
+    // The verifier runs in one of its sessions at a time (select): init's, or one init_sessions adds.  A session's
+    // single-session window and commit graphs are captured at its first window of each size (init's by capture_all).
     // A lane window holds the rows of several sessions (--batch): each lane's rows are its token and its drafts at
     // consecutive positions of its own session, its groups' rows one after the other.  What is per row runs once over
     // every row (embeddings, hyper-connections, projections, router, experts, combine, head); what reads or writes a
@@ -266,11 +268,25 @@ public:
     // groups (--spec-split).  A row layout's window and commit graphs are captured at their first use and kept (the
     // most recently used kLaneGraphs).  The single-session windows above are untouched by any of it.
 
-    /// The lanes' sessions, carved as the verifier's own (same geometry, same cells), and with the vision path each
-    /// lane's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after capture_all.
-    bool init_lanes(const std::vector<SessionState*>& lanes, const std::vector<const int32_t*>& positions,
-                    std::string& err);
-    int lanes() const { return (int) lane_ss_.size(); }
+    /// Every session, init's first, the others carved as it is (same geometry, same cells), and with the vision path
+    /// each one's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after
+    /// capture_all.  A lane is a session: LaneRows::lane its index here.
+    bool init_sessions(const std::vector<SessionState*>& sessions, const std::vector<const int32_t*>& positions,
+                       std::string& err);
+    int sessions() const { return (int) sess_.size(); }
+    /// The session the single-session windows and commits run in from here (`ple_ahead`, `run`, `commit`); its
+    /// commit waited for first.
+    bool select(int session, std::string& err) {
+        if (session < 0 || session >= (int) sess_.size()) {
+            err = "verify: no such session";
+            return false;
+        }
+        if (!wait_commit(err)) return false;
+        cur_ = session;
+        ss_ = sess_[(size_t) session];
+        return true;
+    }
+    int selected() const { return cur_; }
     /// Lane `lane`'s sampling (as set_sampling's; no logit_bias), and its penalty history's length (0: none): its rows
     /// of a window are `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride, written by the
     /// caller before each window.
@@ -290,6 +306,8 @@ public:
     /// The first non-finite row of group `g` of the last lane window, or -1 (nonfinite()'s rule)
     int lane_nonfinite(int g);
     static constexpr int kLaneGraphs = 24;
+    /// The lane windows' graphs captured since the start (each row layout at its first use, and again once given up)
+    int64_t lane_captures = 0;
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
     int64_t predict_late = 0;
@@ -312,9 +330,17 @@ private:
     };
     LaneGraphs* lane_graphs(const LaneRows* groups, int G, std::string& err);
     bool capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err);
-    std::vector<SessionState*> lane_ss_;
-    std::vector<const int32_t*> lane_mrope_;   // each lane's positions table, or null
-    struct LaneTable;                          // a lane's table set while its rope kernels are recorded
+    std::vector<SessionState*> sess_;     // every session, init's first
+    std::vector<const int32_t*> mrope_;   // each session's positions table, or null (the process's)
+    int cur_ = 0;                         // the session `ss_` is (select)
+    /// a session's single-session graphs past init's (exec_, commit_exec_), captured at their first use
+    struct SoloGraphs {
+        GraphExec window[lamina::kernels::kVerifyMaxT + 1];
+        GraphExec commit;
+    };
+    std::vector<SoloGraphs> more_;
+    GraphExec& window_exec(int T) { return cur_ == 0 ? exec_[T] : more_[(size_t) cur_ - 1].window[T]; }
+    GraphExec& commit_exec() { return cur_ == 0 ? commit_exec_ : more_[(size_t) cur_ - 1].commit; }
     std::map<std::vector<int>, LaneGraphs> lane_graphs_;
     uint64_t lane_clock_ = 0;
     DeviceBuffer lane_buf_;   // per (lane, QSA layer) the indexer tail snapshot; per lane the commit's words
@@ -553,8 +579,9 @@ private:
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_logits_ = nullptr;
-    uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
-    int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
+    uint8_t* arg_scratch_ = nullptr;      ///< argmax_rows' partials and counters
+    uint8_t* sample_scratch_ = nullptr;   ///< sample_tokens' split lists (null: a vocabulary it does not split)
+    int32_t* one_ = nullptr;              ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;   // T * NG_HIST * NG_HC_DIM
     // the PLE block's projections (keys T * NG_HC_DIM, values T * n_embd) and the rest of the block's rows

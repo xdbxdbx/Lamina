@@ -7,8 +7,8 @@
 //     fixed-size state at one position.  The K/V cells are indexed by position, so restoring a checkpoint at `pos`
 //     and overwriting the cells from `pos` on continues the sequence from there.  An engine that decodes several
 //     requests together has a session for each, and every session holds a live conversation: a request runs in the
-//     session that holds its conversation, a new conversation in the one whose conversation is the smallest (one
-//     that holds nothing first), and one that shares its start with a conversation another session holds copies
+//     session that holds its conversation, a new conversation in one that holds nothing, else the one used
+//     longest ago, and one that shares its start with a conversation another session holds copies
 //     that start from there;
 //   * PARKED conversations: a conversation the live one replaced, kept in host memory with its K/V cells and its own
 //     checkpoints, so a client that alternates between conversations (a chat and its title request, an agent and its
@@ -103,6 +103,8 @@ public:
     int64_t free_rewind = 0;
     /// Cells the live sequence holds (a later park reads all of them): the session's the last begin() chose.
     int64_t live_cells() const { return (int64_t) live().tokens.size(); }
+    /// Cells session `s`'s conversation holds
+    int64_t cells_of(int s) const { return (int64_t) lives_[(size_t) s].tokens.size(); }
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
     /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
     bool has_checkpoint(int64_t pos) const { return live().find(pos) != nullptr; }
@@ -116,8 +118,17 @@ public:
     /// With several sessions (choose_start, conversation_cache.hpp): bit s of `busy` says session s decodes, so its
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
+    /// With `plan` (plan()'s, nothing begun since), that start.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr);
+                  int* session = nullptr, const Start* plan = nullptr);
+    /// The start begin() would take, nothing moved: its session (-1: every session decodes), its kind and its lender
+    /// (an engine makes room for the request there first).  A cache whose conversations were poisoned forgets them
+    /// here, as begin() would.
+    Start plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy);
+    /// The session the last begin() selected
+    int current() const { return cur_; }
+    /// When session `s` was last used (touch: larger is later)
+    uint64_t stamp_of(int s) const { return lives_[(size_t) s].stamp; }
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);
@@ -336,7 +347,7 @@ private:
 
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
-                       int* session);
+                       int* session, const Start* plan);
     /// Its starts, by kind (conversation_cache.hpp's Start): each returns the cells the session continues from, the
     /// request's pictures and tag the session's
     int64_t start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
@@ -450,10 +461,15 @@ private:
 /// Qwen3.8-Flash-Next's: the session state and the cells of `kv`.
 class PromptCache : public SequenceCache {
 public:
-    /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer).  The rest:
-    /// SequenceCache's.
-    PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                const CacheOptions& o);
+    /// An engine session: its state, and every state whose cells a parked conversation keeps (its QSA layers and its
+    /// draft layer's).
+    struct Session {
+        SessionState* ss = nullptr;
+        std::vector<QsaState*> kv;
+    };
+    /// `sessions`: the engine's, one or as many as requests decode together (SequenceCache's), the first selected.
+    /// The rest: SequenceCache's.
+    PromptCache(const ModelGeometry& g, std::vector<Session> sessions, void* stream, const CacheOptions& o);
 
     /// While a split prompt path runs (prefill/split.hpp): a checkpoint saves the layers below `split_from`
     /// itself and hands its buffer to `split_save`, whose stage writes the rest once that chunk is through it (the
@@ -472,6 +488,8 @@ protected:
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override;
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override;
     int64_t kv_unit() const override;
+    void session_select(int s) override;
+    bool kv_from(int from, int64_t cells) override;
 
 private:
     /// One device region of the K/V cells.
@@ -485,8 +503,9 @@ private:
     std::vector<Part> kv_parts(int64_t lo, int64_t hi) const;
 
     const ModelGeometry& g_;
-    SessionState& ss_;
-    std::vector<QsaState*> kv_;
+    std::vector<Session> sessions_;
+    SessionState* ss_;            // the selected session's
+    std::vector<QsaState*> kv_;   // ... and its K/V states
     void* stream_;
 };
 

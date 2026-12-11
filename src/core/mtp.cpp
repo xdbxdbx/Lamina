@@ -23,6 +23,7 @@
 #include "lamina/kernels/gr.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_qsa.hpp"
@@ -80,32 +81,6 @@ const char* dense_kind_of(uint32_t type) {
     return type == GgmlType::F32 ? kF32 : type == GgmlType::BF16 ? kBf16 : type == GgmlType::Q8_0 ? kQ8_0 : nullptr;
 }
 using Clock = std::chrono::steady_clock;
-
-/// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64
-/// blocks, the gate's rows then the up's; `dn`: H rows of FF/64 blocks; a block is its fp16 scale and 16 bytes of
-/// codes.  The blob interleaves the gate/up rows (2r = gate r, 2r + 1 = up r) and keeps every row's codes in one plane,
-/// its scales in another: [gate/up codes | down codes | gate/up scales | down scales].
-void q2_blob(const uint8_t* gu, const uint8_t* dn, uint8_t* blob) {
-    namespace X = lamina::kernels::cpu;
-    uint8_t* codes = blob + X::O_GU_CODES;
-    uint8_t* scales = blob + X::O_GU_SCALES;
-    for (int r = 0; r < 2 * X::FF; ++r) {
-        const uint8_t* row = gu + (size_t) ((r & 1) ? X::FF + r / 2 : r / 2) * X::SC_GU * X::BB;
-        for (int b = 0; b < X::SC_GU; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-    codes = blob + X::O_D_CODES;
-    scales = blob + X::O_D_SCALES;
-    for (int r = 0; r < X::H; ++r) {
-        const uint8_t* row = dn + (size_t) r * X::SC_D * X::BB;
-        for (int b = 0; b < X::SC_D; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-}
 
 /// Whether `path` is a model's GGUF (a qwen4exp file: its MTP block is the draft layer, load_nextn), not the draft
 /// layer's own file
@@ -297,7 +272,7 @@ bool MtpDrafter::load_weights(const std::string& path, uint64_t& dense_bytes, st
 }
 
 // The layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format), zeroed
-bool MtpDrafter::make_state(std::string& err) {
+bool MtpDrafter::make_state(std::string& err, KvOwner owner) {
     const ModelGeometry& g = *g_;
     const int64_t max_cells = ss_->qsa_states[0].max_cells;
     const uint64_t sb = qsa_state_bytes(g, max_cells, qsa_draft_kv_format());
@@ -305,7 +280,7 @@ bool MtpDrafter::make_state(std::string& err) {
         err = "mtp: the K/V state does not fit";
         return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format()) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format(), owner) == 0) {
         err = "mtp: state init failed";
         return false;
     }
@@ -327,8 +302,9 @@ bool MtpDrafter::make_buffers(int64_t window, std::string& err) {
     attn_scratch_floats_ =
         (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, lamina::kernels::qsa_shapes(*g_));
     const uint64_t T = (uint64_t) max_t_, R2 = (uint64_t) step_rows(), NH = (uint64_t) g_->n_head;
-    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * 4 * 4 + 64) || !io_.pos.alloc(R2 * NH * 4 + 64) ||
-        !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) || !io_.prob.alloc(T * 4 + 64)) {
+    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * lamina::kernels::kStepCount * 4 + 64) ||
+        !io_.pos.alloc(R2 * NH * 4 + 64) || !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) ||
+        !io_.prob.alloc(T * 4 + 64)) {
         err = "mtp: mapped staging failed";
         return false;
     }
@@ -362,7 +338,7 @@ void MtpDrafter::carve(Bump& b) {
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = (uint64_t) step_rows(), R1 = kRestRows;
     tok_ = b.take<int32_t>(T);
-    step_ = b.take<int32_t>(R2 * 4);
+    step_ = b.take<int32_t>(R2 * lamina::kernels::kStepCount);
     pos_ = b.take<int32_t>(R2 * NH);
     row_ = b.take<int32_t>(4);
     ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
@@ -386,7 +362,7 @@ void MtpDrafter::carve(Bump& b) {
     kcur_ = b.take<float>(T * NKV * HD);
     vcur_ = b.take<float>(T * NKV * HD);
     attn32_ = b.take<float>(R1 * NH * HD);
-    attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+    attn_scratch_ = b.take<float>(R1 * (uint64_t) attn_scratch_floats_);   // a query's each (qsa_decode_attn_batch)
     logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
     w_ = b.take<float>(R1 * K);
     ids_ = b.take<int32_t>(R1 * K);
@@ -489,7 +465,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                 uint8_t* at = q2 ? src.data() : blob;
                 if (!file.read(g_at + e * gu_e, at, gu_e, why) || !file.read(d_at + e * dn_e, at + gu_e, dn_e, why))
                     return false;
-                if (q2) q2_blob(at, at + gu_e, blob);
+                if (q2) lamina::kernels::q2_blob(at, at + gu_e, blob);
                 return true;
             },
             err);
@@ -843,7 +819,8 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     return true;
 }
 
-bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string& err) {
+bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, KvOwner owner, const int32_t* positions,
+                           std::string& err) {
     if (from.g_ == nullptr || from.dense_ == nullptr || from.experts_ == nullptr || from.wsrc_ != &from) {
         err = "mtp: a lane's drafter needs the loaded draft layer";
         return false;
@@ -855,7 +832,8 @@ bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string
     tensors_ = from.tensors_;
     blob_ = from.blob_;
     nat_ = from.nat_;
-    if (!make_state(err) || !make_buffers(from.window_, err)) return false;
+    positions_ = positions;
+    if (!make_state(err, owner) || !make_buffers(from.window_, err)) return false;
     if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
         !sh_fork_.create(cudaEventDisableTiming) || !sh_join_.create(cudaEventDisableTiming)) {
         err = "mtp: streams";
@@ -864,7 +842,7 @@ bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, std::string
     return true;
 }
 
-bool MtpDrafter::bind_lane(const float* window_R, std::string& err) {
+bool MtpDrafter::bind_lane(float* rows, std::string& err) {
     const MtpDrafter& w = *wsrc_;
     if (&w == this || w.head_ == nullptr) {
         err = "mtp: a lane's drafter binds after the draft layer's own bind";
@@ -874,7 +852,7 @@ bool MtpDrafter::bind_lane(const float* window_R, std::string& err) {
     head_ = w.head_;
     n_vocab_ = w.n_vocab_;
     n_dvocab_ = w.n_dvocab_;
-    window_R_ = window_R;
+    own_rows(rows);
     if (w.proxy_ != nullptr && proxy_scratch_ == nullptr) {   // the 2-bit copy's scratch is a round's own
         const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
         if (!proxy_scratch_.alloc(sb) || cudaMemset(proxy_scratch_, 0, sb) != cudaSuccess) {
@@ -1003,14 +981,14 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const int32_t* step = step_ + row0 * 4;
+    const int32_t* step = step_ + row0 * kStepCount;
     const int32_t* pos = pos_ + row0 * NH;
     // ---- the two input branches
     if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
-    native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+    native_gr_rms_norm_weighted_repeat(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, 1, EPS, cs);
     native_quantize_q8_1(en_, xq_, (int) N, T, cs);
     native_mmvq(GgmlType::Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
-    native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+    native_gr_rms_norm_weighted_repeat(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, 1, EPS, cs);
     for (int c0 = 0; c0 < T * HC; c0 += 8) {
         const int nc = (int) std::min<int64_t>(8, T * HC - c0);
         native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
@@ -1030,7 +1008,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
     // the keys' norm and rope, the T tokens' heads in one launch (token t's positions at pos + t * NH)
     native_qsa_norm_rope_tokens(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS,
-                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs);
+                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs, positions_);
     qsa_kv_append_steps(st_, g, step, kStepCount, kcur_, vcur_, T, cs);
     return true;
 }
@@ -1043,14 +1021,14 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const GrShapes gs{g.n_embd, g.hc};
-    const int32_t* step = step_ + step_row * 4;
+    const int32_t* step = step_ + step_row * kStepCount;
     const int32_t* pos = pos_ + step_row * NH;
     // ---- dense attention over every cell
     native_mmvq(GgmlType::Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
     // the queries out of the projection's rows (a head's queries, then its gate logits), normed and rotated in one
     // launch
     native_qsa_norm_rope_tokens(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH),
-                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs);
+                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs, positions_);
     const QsaAttnPools pools = qsa_attn_pools(st_);
     if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
     qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);
@@ -1161,11 +1139,11 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const auto record = [&] {
         const MappedCopy in[7] = {{tok_, io_.tok.d, T},
-                                  {step_, io_.step.d, (int64_t) 2 * T * 4},
+                                  {step_, io_.step.d, (int64_t) 2 * T * kStepCount},
                                   {pos_, io_.pos.d, 2 * T * NH},
                                   {row_, io_.row.d, 2},
                                   {Rin_, window_R_, T * HCN},
-                                  {step_ + ra * 4, io_.step.d + ra * 4, 4},
+                                  {step_ + ra * kStepCount, io_.step.d + ra * kStepCount, kStepCount},
                                   {pos_ + ra * NH, io_.pos.d + ra * NH, NH}};
         copy_from_mapped_multi(in, 7, cs_);
         if (!record_front(T, 0, cs_, err)) return false;
@@ -1204,7 +1182,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = chain_row(j);
     const auto record = [&] {
-        const MappedCopy in[2] = {{step_ + row * 4, io_.step.d + row * 4, 4},
+        const MappedCopy in[2] = {{step_ + row * kStepCount, io_.step.d + row * kStepCount, kStepCount},
                                   {pos_ + row * g_->n_head, io_.pos.d + row * g_->n_head, g_->n_head}};
         copy_from_mapped_multi(in, 2, cs_);
         if (!record_front(1, row, cs_, err) || !record_rest(row, cs_, err)) return false;
@@ -1273,12 +1251,26 @@ void MtpDrafter::stage_cell(int row, int64_t cell) {
     for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
 }
 
-bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) {
+bool MtpDrafter::take_rows(const float* rows, int T, std::string& err) {
+    if (rows == nullptr || rows == window_R_) return true;
+    if (own_rows_ == nullptr) {
+        err = "mtp: rows other than the bound ones need own_rows";
+        return false;
+    }
+    const size_t bytes = (size_t) T * (size_t) g_->hc * (size_t) g_->n_embd * sizeof(float);
+    if (cudaMemcpyAsync(own_rows_, rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = std::string("mtp: a window's rows: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, const float* rows, std::string& err) {
     if (T < 1 || T > max_t_) {
         err = "mtp: a catch-up's rows are out of range";
         return false;
     }
-    if (!capture_front(T, err)) return false;
+    if (!capture_front(T, err) || !take_rows(rows, T, err)) return false;
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = tokens[t];
         stage_cell(t, p + t);
@@ -1301,7 +1293,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     // the accepted rows' K/V and row a's layer: no read reaches a cell past the one being drafted, and the chain or the
     // next round writes the rejected rows' cells first
     const int T = a + 1;
-    if (!capture_round(T, err)) return -1;
+    if (!capture_round(T, err) || !take_rows(r.rows, T, err)) return -1;
     const Clock::time_point t0 = Clock::now();
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = r.tokens[t];

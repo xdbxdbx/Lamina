@@ -597,6 +597,9 @@ private:
 
     void beat();
     void emit(int32_t t);
+    /// A full K/V pool's refusal (kv_pool_full) of a request that has answered already: true, it ends there with the
+    /// finish "pool"; false, the refusal is the request's
+    bool pool_ends(const GpuBusy& b);
     void mark_sent();
     void check_deadline();
     void cleanup();
@@ -730,7 +733,12 @@ bool LaminaEngine::BatchRequest::solo_leg() {
         std::lock_guard<std::mutex> lk(eng.slot_mu_);
         return eng.ctl_.depth() + eng.slots_.depth() > 0;
     };
-    eng.control(cancel, [this](int32_t t) { emit(t); }, others, nullptr, [this] { beat(); });
+    try {
+        eng.control(cancel, [this](int32_t t) { emit(t); }, others, nullptr, [this] { beat(); });
+    } catch (const GpuBusy& b) {
+        if (!pool_ends(b)) throw;
+        return false;
+    }
     phase = Phase::kNone;   // its DONE is read
     if (eng.done_finish() == proto::kFinishNonfinite) throw EngineNonFinite();
     const std::string finish = tl_last.finish;
@@ -764,6 +772,18 @@ bool LaminaEngine::BatchRequest::claim_slot() {
         if (slot_run == eng.gen_) return true;
         slot.reset();   // the engine restarted meanwhile: the slot ended with its run (#1012)
     }
+}
+
+bool LaminaEngine::BatchRequest::pool_ends(const GpuBusy& b) {
+    // a request that has answered already (a promoted leg: back to the solo path, or into a slot) is not refused: it
+    // ends there, as a lane the pool cannot back does (finish "pool": "length", truncated)
+    if (b.code != proto::kKvPoolFull || out.empty()) return false;
+    phase = Phase::kNone;
+    eng.ctl_erred_ = false;
+    tl_last.finish = std::string(proto::kFinishPool);
+    log_line("parallel: the K/V pool cannot back the rest of a request that has answered: it ends at " +
+             std::to_string(out.size()) + " tokens, truncated");
+    return true;
 }
 
 bool LaminaEngine::BatchRequest::admit() {
@@ -803,6 +823,17 @@ bool LaminaEngine::BatchRequest::admit() {
                 note_progress();
                 beat();
             });
+    } catch (const GpuBusy& b) {
+        if (!pool_ends(b)) throw;
+        {
+            std::lock_guard<std::mutex> lk(eng.slot_mu_);
+            eng.slot_live_[(size_t) *slot] = nullptr;
+        }
+        live = nullptr;
+        eng.free_slot(*slot);
+        slot.reset();
+        cont = false;
+        return true;
     } catch (const EngineError& e) {
         // #1994: the engine says the slot is not free (its view and ours differ for a moment): nothing was read, so
         // the slot is parked and another one tried - never a 400 for the conversation

@@ -42,17 +42,20 @@ namespace lamina::program {
 /// prefix the prompt cache holds, or from an empty sequence: the rest of its prompt goes through the batched prompt
 /// path, its last tokens through verify windows.  Decoding is greedy unless the request's keys sample.
 ///
-/// LANES (--batch N): `INFO batch_slots=N slot_cache=1` before READY, and `BGEN <slot> ...` / `BGENI <slot> ...`
-/// admit a request into a lane (serve_protocol.hpp): its prompt is read as a GEN's, in this session, through its first
-/// window (`T`, then DONE), then the session's state moves into a lane, `BADM <slot> 1` (0: it ended there), and the
-/// lane decodes beside the others, one verify window for all of them (Verifier::run_lanes): `BT <slot> <id>` lines to
-/// its `BDONE <slot> <produced> <finish> <ms>`; `BSTOP <slot>` ends it at its next window.  The lanes decode between a
-/// prompt's chunks and between a GEN's windows; a lane is an engine session, the server's slot its name for it.
+/// SESSIONS (--batch N): the engine holds 1 + N sessions, each a conversation of the prompt cache, which picks the
+/// session a request runs in (SequenceCache::begin, the sessions that decode only lending their start): the one that
+/// holds the longest start of its conversation, else one that holds nothing, else the idle one used longest ago, whose
+/// conversation gives way.  `INFO batch_slots=N slot_cache=1` before READY, and `BGEN <slot> ...` / `BGENI <slot> ...`
+/// admit a request into a lane (serve_protocol.hpp): its prompt is read as a GEN's, in its session, through its first
+/// window (`T`, then DONE), then `BADM <slot> 1` (0: it ended there), and the session decodes on as a lane beside the
+/// others, one verify window for all of them (Verifier::run_lanes): `BT <slot> <id>` lines to its
+/// `BDONE <slot> <produced> <finish> <ms>`; `BSTOP <slot>` ends it at its next window.  The lanes decode between a
+/// prompt's runs and between a GEN's windows; the server's slot is its name for the lane.
 ///
-/// THE K/V POOL (the elastic K/V with lanes): each session's K/V grows with its own conversation, all of them inside
-/// one bound (KvGrow).  Where it is full, idle conversations give way first (kv_pool.hpp); a prompt it still cannot
-/// back is refused, `ERR kv_pool_full: ...` and nothing else; a window it cannot back ends that request alone, with the
-/// finish `pool` (DONE's, or the lane's BDONE), its K/V back to the others.
+/// THE K/V POOL (the elastic K/V with lanes): each session's K/V grows with its own conversation, up to the context,
+/// all of them inside one bound (KvGrow).  Where it is full, idle conversations give way, the oldest first
+/// (kv_pool.hpp); a prompt it still cannot back is refused, `ERR kv_pool_full: ...` and nothing else; a window it
+/// cannot back ends that request alone, with the finish `pool` (DONE's, or the lane's BDONE).
 ///
 /// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
 /// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
@@ -95,14 +98,14 @@ private:
         int64_t draft_offered = 0, draft_accepted = 0;
         // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
         int64_t hits0 = 0, look0 = 0, pcie0 = 0;
-        // a BGEN's: the slot, the lane it takes, the sampler it decodes with there; `go`: its first window left it
-        // going
+        // a BGEN's: the slot, the sampler it decodes with as a lane; `go`: its first window left it going
         bool admit = false, go = false;
-        int slot = -1, lane = -1;
+        int slot = -1;
+        int sess = 0;            // the session it runs in (the prompt cache's pick)
         bool pool_dry = false;   // the K/V pool could not back its next window: it ends with the finish "pool"
         lamina::kernels::SamplerParams sp{};
     };
-    /// A lane (--batch): the session it decodes in is the engine's (FlashEngine::Lane); this is its request's state
+    /// A session decoding as a lane (--batch): its request's state; the conversation's tokens are the prompt cache's
     struct LaneRun {
         bool active = false, stop = false;
         int slot = -1;   // the server's name for it while it decodes
@@ -115,9 +118,6 @@ private:
         int hist_n = 0;
         float min_p = 0;
         std::vector<int32_t> consumed;   // what its state has read (the penalties' history)
-        std::vector<int64_t> held;       // the tokens whose cells its session holds (cell i: held[i])
-        bool pictures = false;           // ... among them a picture's (its next request reads them again)
-        unsigned long long used = 0;     // when it last decoded (the LRU pick)
         Clock::time_point t0{};
     };
     /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
@@ -156,63 +156,63 @@ private:
     TierCounters tier_counters();
     bool enc_unlend(std::string& why);
     // ---- lanes
-    int n_lanes() const { return (int) eng.lanes.size(); }
+    int n_lanes() const { return (int) eng.lanes.size(); }   ///< the server's slots
+    int n_sessions() const { return 1 + n_lanes(); }
+    /// Session `s`: the engine's own (0) or lane s - 1's (FlashEngine::Lane), its draft layer, its positions table
+    /// (null: the process's), the prompt path's view of them
+    lamina::core::SessionState& session(int s) { return s == 0 ? ss : eng.lanes[(size_t) s - 1]->ss; }
+    lamina::core::MtpDrafter& drafter(int s) { return s == 0 ? mtp : *eng.lanes[(size_t) s - 1]->mtp; }
+    const int32_t* positions(int s) const {
+        return s == 0 ? nullptr : eng.lanes[(size_t) s - 1]->positions.as<int32_t>();
+    }
+    lamina::prefill::Prefill::Session prompt_session(int s) {
+        return {&session(s), positions(s), use_mtp ? &drafter(s) : nullptr};
+    }
+    /// The sessions that decode as lanes, a bit each (the prompt cache's busy mask)
+    uint64_t busy() const;
+    /// `mrope_host` into session `s`'s table, and the prompt path's later stages' (which read prompts alone); false:
+    /// a copy failed
+    bool upload_positions(int s);
     bool lanes_active() const;
     /// One window over the lanes that decode (lane_plan.hpp's rows): their tokens out, their ends said.  0, or the
     /// run's exit code (its words said: the verifier failed)
     int lane_window();
+    /// A prompt read beside decoding lanes (--batch-read-share, Strata's rule): after each run of the read, the lanes'
+    /// windows go on until their time is share / (1 - share) of the run's, so they keep that share of the time
+    struct ReadShare {
+        Clock::time_point run_t0{};
+        void run_begins() { run_t0 = Clock::now(); }
+        /// the lanes' time after the run that began last
+        double lanes_ms(double share) const {
+            return share * std::chrono::duration<double, std::milli>(Clock::now() - run_t0).count() / (1.0 - share);
+        }
+    } read_share;
+    /// The lanes' windows after a run of a prompt read, for their share of the time (ReadShare); at once when the last
+    /// lane ends.  0, or lane_window's exit code
+    int lanes_beside_read();
     /// BSTOP lines queued (applied: the lanes end at their next window)
     void poll_bstop();
     void lane_stop(int slot);
     /// A lane's end: BDONE, the lane free (its session keeps the conversation for a later request)
     void lane_end(int lane, const char* finish);
-    // ---- the K/V pool (KvGrow's bound): who holds it, who gives way
-    /// KvGrow's make_room: `need` chunks given by the holders other than `self` that may give (kv_pool.hpp's rule);
-    /// false, nothing given: they cannot cover it
+    // ---- the K/V pool (KvGrow's bound): who gives way
+    /// KvGrow's make_room: `need` chunks given by the sessions other than `self` that may give (kv_pool.hpp's rule,
+    /// the oldest idle conversation first); false, nothing given: they cannot cover it
     bool give_way(int self, int64_t need);
-    /// An idle lane's conversation gives way: dropped (Strata's rule), the lane left at its least
-    void lane_gives_way(int lane);
-    /// The elastic states of sessions `a` and `b` (-1: this session), one by one: each QSA layer with the other's same
-    /// layer, and the drafters' states where both draft
-    using StatePairs = std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>;
-    StatePairs state_pairs(int a, int b);
-    /// A conversation from session `from` into session `to` (-1: this session) with its K/V's chunks, nothing copied
-    /// but the state that is not cells (session_copy_state, the drafters' indexer); `to`'s chunks go to `from`.
-    /// false: a trade or a copy failed (the sessions' K/V no longer what they say)
-    bool move_in(int from, int to);
-    /// move_in's copy of the state that is not cells.  false: a copy failed
-    bool move_state(int from, int to);
-    /// Whether this request may continue a lane's conversation in this session: lanes, a text request, and drafters
-    /// in the lanes wherever this session drafts (their K/V comes along)
-    bool hands_back() const { return n_lanes() > 1 && req_imgs.empty() && (!use_mtp || eng.lanes[0]->mtp != nullptr); }
-    /// Before a request's room: an idle lane's conversation it continues comes back into this session with its K/V
-    /// where the pool cannot hold it twice (Strata's), the cache told this session holds it.  0, or the run's exit code
-    /// (said)
-    int lane_back(Request& rq);
     /// `ERR kv_pool_full: ...` for a prompt of `n` tokens the pool cannot back
     void pool_full(int64_t n);
-    /// What this session is doing, for the pool: a request's admission or its reading and decoding (it gives nothing),
-    /// between requests (its cells past its conversation give way too)
-    enum class Session { Busy, Admitting, Idle };
-    Session ss_now = Session::Idle;
-    unsigned long long ss_used = 0;   // when its last request ended (the pool's LRU, beside the lanes')
-    std::vector<bool> lane_kept;      // a request's admission: the lanes it may continue from (they do not give way)
-    /// A lane's held tokens that start `ids` (fewer than its count), else 0
-    int64_t lane_match(int lane, const std::vector<int64_t>& ids) const;
-    /// The lane a request's conversation continues from, copied into this session (begin()'s `reuse` raised to
-    /// what it holds); false: a copy failed (said)
-    bool take_lane(int lane, Request& rq);
-    /// After a BGEN's first window: this session's state into its lane, which decodes from there: 1; 0, the request
-    /// ends there (said; the pool too full: its finish "pool"); -1, the engine stops (said: its K/V may be lost)
-    int give_lane(Request& rq);
+    /// The sessions that do not give way: the running request's, and at its admission the one it copies its start
+    /// from (-1: none)
+    int pool_self = -1, pool_lender = -1;
+    /// After a BGEN's first window: its session decodes on as a lane, where it is
+    void to_lane(Request& rq);
     /// Whether the prompt path holds its loans, or the image encoder one: the lanes' windows then leave the adaptive
     /// tiers alone (no move may land in a lent slot)
     bool loans_out() const { return prompt_loan || enc_loan.cache != nullptr; }
     bool prompt_loan = false;
-    std::vector<LaneRun> lanes;
-    std::vector<int> slot_lane;   // the server's slot -> the lane decoding it, -1
+    std::vector<LaneRun> lanes;   // per session
+    std::vector<int> slot_lane;   // the server's slot -> the session decoding it, -1
     long long lane_turn = 0;
-    unsigned long long lane_clock = 0;
     std::vector<int32_t> lane_tok, lane_out;   // a lane window's rows and picks
 
     FlashEngine& eng;
@@ -302,16 +302,18 @@ private:
     /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
     std::optional<lamina::spec::SuffixDrafter> lookup;
     std::vector<int32_t> ids32;
-    /// The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
+    /// Each session's previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
     /// (prompt_plan.hpp's `fork`).
-    std::vector<int64_t> prev_prompt;
-    std::vector<lamina::core::ImgKey> prev_imgs;
+    std::vector<std::vector<int64_t>> prev_prompt;
+    std::vector<std::vector<lamina::core::ImgKey>> prev_imgs;
     /// The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
     /// or more of the image encoder's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
     /// order, or a list of such files (read_vision_records); each image's rows go to its run of <|image_pad|> tokens
     /// (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
     /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).
-    bool mrope_identity = true;
+    /// per session whether its positions table holds the identity, and whether the prompt path's later stages' do
+    std::vector<char> pos_identity;
+    bool stage_identity = true;
     std::vector<float> img_rows;
     std::vector<const float*> row_ptr;
     std::vector<lamina::core::ImgKey> req_imgs;

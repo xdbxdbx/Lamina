@@ -106,14 +106,6 @@ __global__ void gather_combine(const float* __restrict__ gpu_rows, const float* 
     }
     output[int64_t(t) * n_embd + col] = sum;
 }
-bool valid_span(const void* p, size_t bytes) {
-    const auto address = reinterpret_cast<uintptr_t>(p);
-    return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
-}
-bool overlap(const void* a, size_t an, const void* b, size_t bn) {
-    const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
-    return ap < bp + bn && bp < ap + an;
-}
 }   // namespace
 void native_moe_combine(const float* parts, const float* weights, const float* shared, float* output, int64_t n_embd,
                         int64_t k, void* stream) {
@@ -121,9 +113,9 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
         throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
-    if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes) ||
-        (shared && !valid_span(shared, row_bytes)) || overlap(output, row_bytes, parts, part_bytes) ||
-        overlap(output, row_bytes, weights, weight_bytes) || (shared && overlap(output, row_bytes, shared, row_bytes)))
+    const Span out{output, row_bytes}, in{parts, part_bytes}, w{weights, weight_bytes}, sh{shared, row_bytes};
+    if (!span_ok(in) || !span_ok(w) || !span_ok(out) || (shared && !span_ok(sh)) || spans_overlap(out, in) ||
+        spans_overlap(out, w) || (shared && spans_overlap(out, sh)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared,
                                                                                            output, n_embd, int(k));

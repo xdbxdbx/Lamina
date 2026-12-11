@@ -44,7 +44,9 @@ void native_router_route_multi(const float* logits, int32_t* ids, float* weights
                                void* stream);
 // The same contract for (n_expert, k) = (512, 10), through the two above, and Qwen3.6-35B-A3B's (256, 8): logits
 // (n_tok, n_expert) -> ids, weights (n_tok, k).
-bool native_router_topk_supported(int n_expert, int k);
+constexpr bool native_router_topk_supported(int64_t n_expert, int64_t k) {
+    return (n_expert == kRouteExperts && k == kRoutePicks) || (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
+}
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream);
 
@@ -60,7 +62,7 @@ struct VerifyRouterArgs {
     float* logits = nullptr;         // (n_tok, n_expert) scratch
     int32_t* ids = nullptr;          // (n_tok, k)
     float* weights = nullptr;        // (n_tok, k)
-    float* x_out = nullptr;          // mapped copy of x, or null
+    float* x_out = nullptr;          // mapped copy of x, or null (not with x_rows)
     uint8_t* xq1 = nullptr;          // x as q8_1 rows (n_embd / 32 blocks each), or null
     const float* x_rows = nullptr;   // what the rows quantize when not x (a rotated copy), or null
     uint8_t* xq1_out = nullptr;      // mapped copy of them, or null (needs xq1)
@@ -75,8 +77,8 @@ struct VerifyRouterArgs {
     int32_t* plan = nullptr;
     int cap = 0;                               // the plan block's entries (PlanLayout)
     unsigned* counter = nullptr;               // device, zero before the first launch (each launch leaves it so)
-    int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..8 tokens, a routing's experts, n_embd a multiple of 512
-    int k = 10;                                // a token's picks
+    int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..kMmvqMaxCols tokens, a routing's experts, n_embd a multiple of 512
+    int k = kRoutePicks;                       // a token's picks
     const float* bias = nullptr;               // (n_expert) added to the logits, or null
 };
 void verify_router(const VerifyRouterArgs& a, void* stream);
@@ -84,5 +86,5 @@ void verify_router(const VerifyRouterArgs& a, void* stream);
 // bias[e]), where predicted holds the logits a verify_router with this bias computed for the same tokens (512 or 256
 // experts).
 void verify_router_bias_update(const float* logits, const float* predicted, int n_tok, float* bias, void* stream,
-                               int n_expert = 512);
+                               int n_expert = kRouteExperts);
 }   // namespace lamina::kernels

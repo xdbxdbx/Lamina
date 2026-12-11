@@ -14,7 +14,7 @@ namespace lamina::kernels {
 /// unrounded at `*scale`, which the experts multiply by instead of the block's fp16 d (2^-11 apart, relatively).  The
 /// arithmetic is cpu/expert.cpp's act_quant's, so the scale is bit for bit the CPU Q2_0 kernels' and so are the codes:
 /// the block's |max| (a max over the same values in any order), s = amax / 127 with its `amax > 0` guard, the codes by
-/// the reciprocal, rounded half away from zero (`t + copysign(0.5, t)` truncated: lround's rule) - not ggml's Q8_0
+/// the reciprocal, rounded half away from zero (`t + copysign(0.5, t)` in float, truncated) - not ggml's Q8_0
 /// quantizer's (a division, `rint`).  The division, reciprocal and product are rounded as written in a file of either
 /// compile mode.  Every lane of the warp calls it.
 __device__ __forceinline__ void q8_0_scaled_warp_block(const float x, uint8_t* out, float* scale, const int lane) {

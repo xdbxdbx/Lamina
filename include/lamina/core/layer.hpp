@@ -52,7 +52,7 @@ struct QsaState {
     int32_t kv_elastic = -1;
 
     float* idx_tail = nullptr;     ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
-    float* idx_dead = nullptr;     ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
+    float* idx_dead = nullptr;     ///< (idx_dim,): the open block's key (cell 0's), CONSTANT for the sequence
     float* idx_pooled = nullptr;   ///< (max_cells/idx_block + 2, idx_dim); elastic: in the K/V's range
 };
 
@@ -62,10 +62,16 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
+/// Whose an elastic state is (the elastic K/V, below): the session it is made for (-1: the engine's own; an engine
+/// with several sessions, its index), and the cells it maps at first (0: qsa_kv_elastic_init()).
+struct KvOwner {
+    int session = -1;
+    int64_t init_cells = 0;
+};
 /// A QSA state's bytes in its arena for `max_cells` cells, and the state carved from `base`.  `kv`: the K/V format.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        KvFormat kv = qsa_kv_format());
+                        KvFormat kv = qsa_kv_format(), KvOwner owner = {});
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
@@ -74,17 +80,13 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 /// state must have those pages mapped.  false: the states differ, or a copy could not be queued.
 bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
                           void* stream);
-/// Copies what of `src` is not its cells into `dst` (states of one format and size): the indexer's tail and spare key;
-/// queued on `stream`.  The cells and the pooled keys of an elastic state move with its chunks instead
-/// (qsa_kv_elastic_swap).  false: the states differ, or a copy could not be queued.
-bool qsa_state_copy_fixed(const QsaState& dst, const QsaState& src, const ModelGeometry& g, void* stream);
 /// Zeroes the cells [lo, hi) of the state's K/V pools (not the indexer's pooled keys; cells an elastic state has
 /// mapped), as a fresh sequence's.
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
 /// A state for the batched prompt path on another GPU (prefill/split.hpp), carved from `base`: the K/V pools
 /// for cells [first_page * page_size, max_cells) (the page table maps logical page p >= first_page to p - first_page,
-/// the pages before it to the first), with `indexer` the indexer's tail, spare key, pooled keys (for all max_cells)
-/// and block position.  Never elastic; the pools and the indexer zeroed, and the page table written, on `stream`.
+/// the pages before it to the first), with `indexer` the indexer's tail, open block's key and pooled keys (for all
+/// max_cells).  Never elastic; the pools and the indexer zeroed, and the page table written, on `stream`.
 uint64_t qsa_state_prompt_bytes(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer,
                                 KvFormat kv);
 uint64_t qsa_state_prompt_init(const ModelGeometry& g, int64_t max_cells, int64_t first_page, bool indexer, KvFormat kv,
@@ -114,12 +116,10 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
-/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`).
+/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`; a state's KvOwner can say fewer).
 int64_t qsa_kv_elastic_init();
-/// The session the elastic states made from here on belong to (-1: the engine's own; a lane's index): set before a
-/// lane's session and drafter state are made.  The calls below act on one owner's states, or on every state
+/// The calls below act on one owner's states (KvOwner::session: -1 the engine's own, a lane's index), or on every state
 /// (kKvEveryOwner, their default: one session's engine has no other).
-void qsa_set_kv_elastic_owner(int session);
 inline constexpr int kKvEveryOwner = -1000;
 /// Cells every elastic state of `owner` can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells(int owner = kKvEveryOwner);
@@ -135,12 +135,6 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools of `owner` hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes(int owner = kKvEveryOwner);
 uint64_t qsa_kv_elastic_full_bytes();
-/// Each pair of elastic states trades its physical chunks (the states of one size and format, named one by one: a
-/// session's QSA layer with the other session's same layer, a drafter's state with the other drafter's): each then
-/// holds what the other's cells held, at the same addresses, nothing copied.  Synchronous; nothing may be running on
-/// the device.  false: a state is not elastic or its pair differs (nothing traded), or a chunk could not be mapped
-/// again.
-bool qsa_kv_elastic_swap(const std::vector<std::pair<const QsaState*, const QsaState*>>& pairs);
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).
 void qsa_kv_elastic_release();

@@ -38,7 +38,8 @@ bool iq_mmvq_il_supported(int ggml_type) noexcept;
 void iq_mmvq_il(int ggml_type, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out,
                 int ncols, void* stream, int rows);
 
-/// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
+/// Dequantize `n` contiguous values (n a multiple of 256) to fp16; to fp32, the tests' reference (the values the fp16
+/// form rounds).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table of `n_rows` rows (`row_bytes` each; the table may
@@ -91,8 +92,8 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
                                         int d_act = -1);
 
 /// Whether --expert-math exact (cpu::NativeFmt::exact: the CPU pool's ggml arithmetic on the GPU) has bit-exact GPU
-/// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1, Q8_0 + Q8_0 or
-/// Q4_K/Q5_K + Q8_K down).  Other formats only have the fast kernels.
+/// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1 or Q8_0 + Q8_0
+/// down).  Other formats only have the fast kernels; native_expert_grouped refuses any other pair but q8_1's.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
 /// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - the Inkling 2 path's, which
@@ -107,8 +108,8 @@ void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_r
 /// Exact's Q8_0 quantizer of the hidden rows, for its test: n floats (device) -> n / 32 blocks of Q8_0 (device).
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
 
-/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.  The largest supported hidden
-/// activation format is selected automatically (Q8_K, Q8_0 or Q8_1).
+/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries: the hidden activations in the larger of
+/// its formats (Q8_0 or Q8_1).
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
 /// y = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of
 /// `rows` rows of `width` floats, bitwise hadamard_rotate; x and y

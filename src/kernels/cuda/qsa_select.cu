@@ -1,5 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/lamina/kernels/qsa_select.hpp.
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/qsa_select.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -7,8 +8,6 @@
 
 #include <algorithm>
 #include <cfloat>
-#include <cstdio>
-#include <cstdlib>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
@@ -32,13 +31,6 @@ constexpr float kTailBonus = 1e9f;   // the incomplete tail block's score: selec
 constexpr int TOPK_T = 1024, TOPK_W = TOPK_T / 32;
 constexpr int TOPK_ROWS = 32;       // rows of TOPK_T blocks held in registers
 constexpr int TOPK_TAB_ROWS = 64;   // the (row, warp) tables' least rows: in the histograms' room
-
-__device__ __forceinline__ uint32_t order_key(float s) {
-    const float v = s + 0.0f;
-    if (!(v == v)) return 0u;
-    const uint32_t b = __float_as_uint(v);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
 
 // One leaf of a score (dims 4l..4l+3 of a head): k.x*q.x + k.y*q.y + k.z*q.z + k.w*q.w as the original warp-per-pair
 // kernel compiled it (qsa_select_parity keeps it)
@@ -471,6 +463,55 @@ __device__ __forceinline__ void select_digit(const int* hist, int above, int64_t
 // the cells of a block of w that `left` places take
 __device__ __forceinline__ int fit(int left, int w) { return left < 0 ? 0 : (left > w ? w : left); }
 
+// One radix pass's count: the digit at `shift` of each of a thread's blocks whose key's higher digits are the prefix's,
+// R cells a block, into its warp's histogram `whist` - block b0 + i * T + t of row i, those below e1, the first ROWS
+// rows' keys from registers, the others' from their scores; a run of one digit is added at once - and thread 0 adds
+// the tail block's tail_w cells (key tkey).
+template <int ROWS, int T>
+__device__ __forceinline__ void count_digits(const uint32_t (&key)[ROWS], const float* __restrict__ sc, int64_t b0,
+                                             int64_t e1, int nrows, int t, uint32_t tkey, int tail_w, uint32_t prefix,
+                                             int shift, int* whist) {
+    const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+    int cd = -1, cc = 0;
+    auto count = [&](uint32_t k) {
+        if ((k & hi_mask) != (prefix & hi_mask)) return;
+        const int d = (int) ((k >> shift) & 255);
+        if (d != cd) {
+            if (cc != 0) atomicAdd(&whist[cd], cc);
+            cd = d;
+            cc = 0;
+        }
+        cc += R;
+    };
+#pragma unroll
+    for (int i = 0; i < ROWS; ++i)
+        if (b0 + (int64_t) i * T + t < e1) count(key[i]);
+    for (int i = ROWS; i < nrows; ++i) {
+        const int64_t b = b0 + (int64_t) i * T + t;
+        if (b < e1) count(canonical_order_key(sc[b]));
+    }
+    if (cc != 0) atomicAdd(&whist[cd], cc);
+    if (t == 0 && tail_w > 0 && (tkey & hi_mask) == (prefix & hi_mask))
+        atomicAdd(&whist[(tkey >> shift) & 255], tail_w);
+}
+
+// The pass's digit, warp 0's from the summed histogram (select_digit) through shared memory, into every thread's
+// prefix and its count of cells above it
+__device__ __forceinline__ void take_digit(const int* hist, int64_t width, int warp, int lane, int shift, int& s_digit,
+                                           int& s_above, uint32_t& prefix, int& above) {
+    if (warp == 0) {
+        int digit, gt;
+        select_digit(hist, above, width, lane, digit, gt);
+        if (lane == 0) {
+            s_digit = digit;
+            s_above = above + gt;
+        }
+    }
+    __syncthreads();
+    prefix |= (uint32_t) s_digit << shift;
+    above = s_above;
+}
+
 // The selection: the `width` cells of the largest block scores (a block's score counts for each of its cells), ties to
 // the lowest cell, emitted ascending.  A radix select, 8 bits at a time, over the order keys, with a histogram per
 // warp.  The complete blocks go in rows of TOPK_T: thread t has block
@@ -502,8 +543,9 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 #pragma unroll
     for (int i = 0; i < TOPK_ROWS; ++i) {
         const int64_t b = (int64_t) i * TOPK_T + t;
-        key[i] = b < n_bid ? order_key(sc[b]) : 0u;
+        key[i] = b < n_bid ? canonical_order_key(sc[b]) : 0u;
     }
+    const uint32_t tkey = t == 0 && tail_w > 0 ? canonical_order_key(sc[n_bid]) : 0u;   // the tail block's: thread 0's
     // ---- radix select: the largest key thr with (cells with key >= thr) >= width
     uint32_t prefix = 0;
     int above = 0;   // cells strictly above the digits fixed so far
@@ -511,30 +553,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int i = lane; i < 256; i += 32) whist[i] = 0;
         __syncwarp();
-        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        int cd = -1, cc = 0;   // a run of one digit is added at once
-        auto count = [&](uint32_t k) {
-            if ((k & hi_mask) != (prefix & hi_mask)) return;
-            const int d = (int) ((k >> shift) & 255);
-            if (d != cd) {
-                if (cc != 0) atomicAdd(&whist[cd], cc);
-                cd = d;
-                cc = 0;
-            }
-            cc += R;
-        };
-#pragma unroll
-        for (int i = 0; i < TOPK_ROWS; ++i)
-            if ((int64_t) i * TOPK_T + t < n_bid) count(key[i]);
-        for (int i = TOPK_ROWS; i < nrows; ++i) {
-            const int64_t b = (int64_t) i * TOPK_T + t;
-            if (b < n_bid) count(order_key(sc[b]));
-        }
-        if (cc != 0) atomicAdd(&whist[cd], cc);
-        if (t == 0 && tail_w > 0) {
-            const uint32_t k = order_key(sc[n_bid]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&whist[(k >> shift) & 255], tail_w);
-        }
+        count_digits<TOPK_ROWS, TOPK_T>(key, sc, 0, n_bid, nrows, t, tkey, tail_w, prefix, shift, whist);
         __syncthreads();
         if (t < 256) {
             int s = 0;
@@ -543,17 +562,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
             hist[t] = s;
         }
         __syncthreads();
-        if (warp == 0) {
-            int digit, gt;
-            select_digit(hist, above, width, lane, digit, gt);
-            if (lane == 0) {
-                s_digit = digit;
-                s_above = above + gt;
-            }
-        }
-        __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
-        above = s_above;
+        take_digit(hist, width, warp, lane, shift, s_digit, s_above, prefix, above);
     }
     const uint32_t thr = prefix;
     const int budget = (int) (width - above);   // cells equal to thr that fit, lowest index first
@@ -562,7 +571,7 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     int* tab_eq = sm + tab_rows * 32;
     int* obuf = sm + 2 * tab_rows * 32;   // the selection, copied out coalesced
     __syncthreads();                      // the histograms are no longer read
-    auto row_key = [&](int i) { return i < TOPK_ROWS ? 0u : order_key(sc[(int64_t) i * TOPK_T + t]); };
+    auto row_key = [&](int i) { return i < TOPK_ROWS ? 0u : canonical_order_key(sc[(int64_t) i * TOPK_T + t]); };
 #pragma unroll
     for (int i = 0; i < TOPK_ROWS; ++i) {
         if (i >= nrows) break;
@@ -628,9 +637,8 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         emit(i, in ? row_key(i) : 0u, in);
     }
     if (t == 0 && tail_w > 0) {   // the tail block comes last
-        const uint32_t k = order_key(sc[n_bid]);
         const int pos = gt_all + (eq_all < budget ? eq_all : budget);
-        const int take = k > thr ? tail_w : (k == thr ? fit(budget - eq_all, tail_w) : 0);
+        const int take = tkey > thr ? tail_w : (tkey == thr ? fit(budget - eq_all, tail_w) : 0);
         for (int c = 0; c < take; ++c) obuf[pos + c] = (int32_t) (n_bid * R + c);
     }
     __syncthreads();
@@ -644,9 +652,10 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
 // every one takes from the whole histogram with block_topk_kernel's rule: the same threshold, `above` and cells.  Each
 // chunk's cells above / at the threshold, one more barrier, and a chunk emits its cells at the counts of the chunks
 // before it.  The grid covers the capacity (a captured graph's), its blocks past a query's A return at once; at most
-// as many as can be resident at once take part (the barriers wait for all of a query's).  The window graphs run one
-// selection at a time on a GPU: a query's barrier state lives in device memory, which its last thread block out
-// clears.  (Upstream's #2072 split top-k took six launches.)
+// as many as can be resident at once take part (the barriers wait for all of a query's), launched cooperatively: a
+// GPU that cannot hold them all at once (an MPS client's share of the SMs) refuses the launch rather than hang at a
+// barrier.  The window graphs run one selection at a time on a GPU: a query's barrier state lives in device memory,
+// which its last thread block out clears.  (Upstream's #2072 split top-k took six launches.)
 constexpr int MT_T = 256, MT_W = MT_T / 32;
 constexpr int MT_ROWS = 8;                  // rows of MT_T blocks a thread holds in registers
 constexpr int MT_CHUNK = MT_ROWS * MT_T;    // blocks a thread block takes at least
@@ -702,38 +711,17 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 #pragma unroll
     for (int i = 0; i < MT_ROWS; ++i) {
         const int64_t b = b0 + (int64_t) i * MT_T + t;
-        key[i] = b < e1 ? order_key(sc[b]) : 0u;
+        key[i] = b < e1 ? canonical_order_key(sc[b]) : 0u;
     }
-    const uint32_t tkey = tail_w > 0 ? order_key(sc[n_bid]) : 0u;
+    const uint32_t tkey = tail_w > 0 ? canonical_order_key(sc[n_bid]) : 0u;
     // ---- radix select: the largest key thr with (cells with key >= thr) >= width
     uint32_t prefix = 0;
     int above = 0;
     for (int p = 0; p < 4; ++p) {
         const int shift = 24 - 8 * p;
-        const uint32_t hi_mask = p == 0 ? 0u : (0xffffffffu << (shift + 8));
         for (int i = lane; i < 256; i += 32) whist[warp][i] = 0;
         __syncwarp();
-        int cd = -1, cc = 0;   // a run of one digit is added at once
-        auto count = [&](uint32_t k) {
-            if ((k & hi_mask) != (prefix & hi_mask)) return;
-            const int d = (int) ((k >> shift) & 255);
-            if (d != cd) {
-                if (cc != 0) atomicAdd(&whist[warp][cd], cc);
-                cd = d;
-                cc = 0;
-            }
-            cc += R;
-        };
-#pragma unroll
-        for (int i = 0; i < MT_ROWS; ++i)
-            if (b0 + (int64_t) i * MT_T + t < e1) count(key[i]);
-        for (int i = MT_ROWS; i < nrows; ++i) {
-            const int64_t b = b0 + (int64_t) i * MT_T + t;
-            if (b < e1) count(order_key(sc[b]));
-        }
-        if (cc != 0) atomicAdd(&whist[warp][cd], cc);
-        if (t == 0 && tail_w > 0 && (tkey & hi_mask) == (prefix & hi_mask))
-            atomicAdd(&whist[0][(tkey >> shift) & 255], tail_w);
+        count_digits<MT_ROWS, MT_T>(key, sc, b0, e1, nrows, t, tkey, tail_w, prefix, shift, whist[warp]);
         __syncthreads();
         int s = 0;
 #pragma unroll
@@ -745,17 +733,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
         }
         hist[t] = s;
         __syncthreads();
-        if (warp == 0) {
-            int digit, gt;
-            select_digit(hist, above, width, lane, digit, gt);
-            if (lane == 0) {
-                s_digit = digit;
-                s_above = above + gt;
-            }
-        }
-        __syncthreads();
-        prefix |= (uint32_t) s_digit << shift;
-        above = s_above;
+        take_digit(hist, width, warp, lane, shift, s_digit, s_above, prefix, above);
     }
     const uint32_t thr = prefix;
     const int budget = (int) (width - above);   // cells equal to thr that fit, lowest index first
@@ -770,7 +748,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
     for (int i = MT_ROWS; i < nrows; ++i) {
         const int64_t b = b0 + (int64_t) i * MT_T + t;
         if (b < e1) {
-            const uint32_t k = order_key(sc[b]);
+            const uint32_t k = canonical_order_key(sc[b]);
             gt += k > thr ? R : 0;
             eq += k == thr ? R : 0;
         }
@@ -830,7 +808,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_kernel(const float* __r
 #pragma unroll
         for (int r = 0; r < MT_ROWS; ++r)
             if (r == i) k = key[r];
-        if (i >= MT_ROWS && in) k = order_key(sc[b]);
+        if (i >= MT_ROWS && in) k = canonical_order_key(sc[b]);
         const bool g = in && k > thr, e = in && k == thr;
         const unsigned mg = __ballot_sync(kFullMask, g), me = __ballot_sync(kFullMask, e);
         if (lane == 0) {
@@ -887,8 +865,12 @@ int64_t qsa_score_grid_blocks() {
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t grid_blocks) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > kMaxGridYZ || grid_blocks < 1) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         refuse("qsa_block_scores: unsupported indexer geometry");
+    }
+    if (nq > kMaxGridYZ || grid_blocks < 1) {
+        refuse("qsa_block_scores: %lld queries (at most %d) over %lld grid blocks (at least 1)", (long long) nq,
+               kMaxGridYZ, (long long) grid_blocks);
     }
     const int64_t covered = grid_blocks < max_blocks ? grid_blocks : max_blocks;
     if (nq >= kBatchMinQueries) {
@@ -989,11 +971,21 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         }
         const int64_t want = (max_blocks - 1 + MT_CHUNK - 1) / MT_CHUNK;
         const int64_t nch = std::max<int64_t>(1, std::min<int64_t>({want, (int64_t) MT_MAXCH, resident / nq}));
-        block_topk_multi_kernel<<<dim3((unsigned) nch, (unsigned) nq), MT_T, 0, (cudaStream_t) stream>>>(
-            scores, steps, max_blocks, cap, ids);
-        const cudaError_t e = cudaGetLastError();
-        if (e != cudaSuccess) {
-            cuda_failed("qsa_block_topk: %s", cudaGetErrorString(e));
+        cudaLaunchAttribute coop{};
+        coop.id = cudaLaunchAttributeCooperative;
+        coop.val.cooperative = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim = dim3((unsigned) nch, (unsigned) nq);
+        cfg.blockDim = dim3(MT_T);
+        cfg.stream = (cudaStream_t) stream;
+        cfg.attrs = &coop;
+        cfg.numAttrs = 1;
+        if (const cudaError_t e =
+                cudaLaunchKernelEx(&cfg, block_topk_multi_kernel, scores, steps, max_blocks, cap, ids);
+            e != cudaSuccess) {
+            (void) cudaGetLastError();
+            cuda_failed("qsa_block_topk: %lld thread blocks at once: %s", (long long) (nch * nq),
+                        cudaGetErrorString(e));
         }
         return;
     }

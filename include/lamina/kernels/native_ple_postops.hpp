@@ -17,7 +17,7 @@ struct NativePlePostopsBuffers {
     float* result;       // 10240, may equal hidden exactly
 };
 
-// Matches pinned llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d CUDA
+// Matches llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d's CUDA
 // build_ple AFTER the two projections. Only norm_key/query/conv and conv1d_f16
 // fields of weights are used. Gamma is full [2560,4]; history is row-fastest
 // [9,10240], and F16 taps are [4,10240]. Inputs must be finite.

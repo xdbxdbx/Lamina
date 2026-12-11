@@ -23,11 +23,11 @@
 // SOFTWARE.
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_qsa.hpp"
 #include "lamina/kernels/warp.cuh"
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -37,33 +37,8 @@
 
 namespace lamina::kernels {
 namespace {
-template <int BlockSize>
-__global__ void norm(const float* input, const float* __restrict__ gamma, float* output, int n_cols, float epsilon) {
-    const int tid = threadIdx.x;
-    const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
-    input += row_offset;
-    output += row_offset;
-    float partial = 0.0f;
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
-        const float x = input[col];
-        partial += x * x;
-    }
-    __shared__ float sums[32];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    // All reads of input for the reduction precede this barrier. Afterwards,
-    // each thread reads/writes only its own elements, allowing exact in-place use.
-    __syncthreads();
-    partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
-    partial = warp_sum(partial);
-    const float mean = partial / n_cols;
-    const float scale = rsqrtf(mean + epsilon);
-    for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
-        output[col] = scale * input[col] * gamma[col];
-}
-// `norm<256>`, then native_rope.cu's `apply` on its output, one block a row of at most 256 columns: the normalized
-// row waits in shared memory.  Row r is read at input + r * in_stride.
+// native_gr_norm.cu's weighted_rms_norm<256>, then native_rope.cu's `apply` on its output, one block a row of at most
+// 256 columns: the normalized row waits in shared memory.  Row r is read at input + r * in_stride.
 constexpr int kNormRopeThreads = 256;   // norm_rope's block
 template <bool SCALED>
 __global__ void norm_rope(const float* input, int in_stride, const float* __restrict__ gamma, float* output, int n_cols,
@@ -116,19 +91,11 @@ std::size_t elements(int cols, int rows) {
         throw std::invalid_argument("native QSA requires positive bounded dimensions");
     return std::size_t(cols) * rows;
 }
-bool valid(const void* ptr, std::size_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(ptr);
-    return ptr && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
-}
-bool overlap(const void* a, std::size_t an, const void* b, std::size_t bn) {
-    const auto ap = reinterpret_cast<std::uintptr_t>(a), bp = reinterpret_cast<std::uintptr_t>(b);
-    return ap < bp + bn && bp < ap + an;
-}
 void buffers(const float* input, std::size_t in_bytes, const float* weight, std::size_t weight_bytes, float* output,
              void* stream) {
-    if (!stream || !valid(input, in_bytes) || !valid(weight, weight_bytes) || !valid(output, in_bytes) ||
-        overlap(input, in_bytes, weight, weight_bytes) || overlap(output, in_bytes, weight, weight_bytes) ||
-        (input != output && overlap(input, in_bytes, output, in_bytes)))
+    const Span in{input, in_bytes}, w{weight, weight_bytes}, out{output, in_bytes};
+    if (!stream || !span_ok(in) || !span_ok(w) || !span_ok(out) || spans_overlap(in, w) || spans_overlap(out, w) ||
+        (input != output && spans_overlap(in, out)))
         throw std::invalid_argument(
             "native QSA requires a stream, aligned spans, and disjoint buffers or exact input/output alias");
 }
@@ -139,46 +106,33 @@ void check_launch() {
 }
 }   // namespace
 
-void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output, int n_cols, int n_rows,
-                                  float epsilon, void* stream) {
-    const auto count = elements(n_cols, n_rows);
-    if (!std::isfinite(epsilon) || epsilon < 0.0f)
-        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
-    buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
-    if (n_cols < 1024)
-        norm<256>
-            <<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    else
-        norm<1024>
-            <<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
-    check_launch();
-}
 void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float* gamma, float* output, int n_cols,
                                  int n_rows, float epsilon, int n_rot, const RopeScaling& scaling, const int* positions,
-                                 int heads, int pos_stride, void* stream) {
+                                 int heads, int pos_stride, void* stream, const int32_t* mrope) {
     const auto count = elements(n_cols, n_rows);
     if ((n_cols != 128 && n_cols != 256) || n_rot != 64 || in_stride < n_cols || heads < 1 || pos_stride < heads ||
         !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr || !positions)
         throw std::invalid_argument("native QSA norm-rope requires 128 or 256 columns, 64 rotated, valid strides, "
                                     "epsilon and base");
     const std::size_t in_bytes = (std::size_t(n_rows - 1) * in_stride + n_cols) * 4;
-    if (!stream || !valid(input, in_bytes) || !valid(gamma, std::size_t(n_cols) * 4) || !valid(output, count * 4) ||
-        (input != output && overlap(input, in_bytes, output, count * 4)) || (input == output && in_stride != n_cols) ||
-        overlap(output, count * 4, gamma, std::size_t(n_cols) * 4))
+    const Span in{input, in_bytes}, gm{gamma, std::size_t(n_cols) * 4}, out{output, count * 4};
+    if (!stream || !span_ok(in) || !span_ok(gm) || !span_ok(out) || (input != output && spans_overlap(in, out)) ||
+        (input == output && in_stride != n_cols) || spans_overlap(out, gm))
         throw std::invalid_argument("native QSA norm-rope requires a stream, aligned spans, and disjoint buffers or an "
                                     "exact input/output alias");
     // pinned host-side float powf, as native_rope_apply_tokens
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     if (rope_scaled(scaling))
         norm_rope<true><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon,
-                                                                       n_rot, theta_scale, positions, mrope_table(),
-                                                                       heads, pos_stride, k);
+                                                                       n_rot, theta_scale, positions, table, heads,
+                                                                       pos_stride, k);
     else
         norm_rope<false><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols,
-                                                                        epsilon, n_rot, theta_scale, positions,
-                                                                        mrope_table(), heads, pos_stride, k);
+                                                                        epsilon, n_rot, theta_scale, positions, table,
+                                                                        heads, pos_stride, k);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output, int n_head, int head_dim,

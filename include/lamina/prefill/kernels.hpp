@@ -94,22 +94,16 @@ void moe_gather_add(float* sum, const float* rows, int64_t r0, const float* w, c
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream);
-/// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t.
+/// NEOX rotary on the first 64 dims of each head: x [T, heads, dim] at positions pos0 + t (`mrope`: the session's
+/// positions table, mrope.hpp; null: the process's).
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-          const lamina::kernels::RopeScaling& scaling, void* stream);
+          const lamina::kernels::RopeScaling& scaling, void* stream, const int32_t* mrope = nullptr);
 /// q_full [T, 24 [16], 512] (q | gate per head) -> q [T, 24 [16], 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape = lamina::core::kShapeFlashNext);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits for a quantized o-projection, bf16 with
 /// `bf16` for a BF16 one)
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream,
                int shape = lamina::core::kShapeFlashNext, bool bf16 = false);
-
-/// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
-/// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
-/// K, V: [T, 2, 256].  `sides`: 3 K and V, 1 K alone (k8v4's INT8 half), 2 V alone.
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
-               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, int sides = 3);
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);

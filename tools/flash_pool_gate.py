@@ -12,21 +12,24 @@ left whole: give it an --expert-cache that leaves VRAM, such as 9000 slots on a 
 IQ4_XS); each request checked for its tokens is run again alone on an engine without lanes.  A lane's window rows
 round by the rows beside them (flash_lanes_gate.py), so by default the gate says where a request's tokens first part
 from alone and does not fail on it; --exact adds --window-exact (each row computed as alone) and requires them bit for
-bit.  With a pool of one context (--ctx), it requires:
-1. an idle lane's conversation gives way: a lane's conversation of a quarter of the context kept after its request, a
-   request of 7/8 of it is read (the engine's log: "is dropped") and its tokens are the same request's alone;
+bit.  With a pool of one context (--ctx: --kv-pool-tokens is the whole pool, all sessions together, and --max-context
+each one's own limit), it requires:
+1. an idle conversation gives way before a refusal: a lane's conversation of a quarter of the context kept after its
+   request, a request of 7/8 of it is read (the engine's log: "gives way") and its tokens are the same request's alone;
 2. a lane's next turn past half the pool is not refused: a lane's conversation of 0.6 of the context, then its next
-   turn is admitted and comes back with its K/V (the log: "continues here with its K/V") where the lanes draft or the
-   engine has no draft layer, else is read again through the prompt cache; both turns' tokens are theirs alone; with
-   --mtp (--batch-mtp) the next turn's drafts accepted, of those offered, are at least 3/4 of the same request's alone
-   (flash_lanes_gate.py's bar: a drafter's K/V moved wrong lowers it, which the tokens alone cannot show);
-3. a full pool refuses a new request: a lane decodes a prompt of 0.6 of the context, a second prompt that long is
-   answered `ERR kv_pool_full: ...`, and the first lane goes on decoding (BT lines after the ERR);
+   turn is admitted and continues in its session, every cell of its first turn reused; both turns' tokens are theirs
+   alone; with --mtp (--batch-mtp) the next turn's drafts accepted, of those offered, are at least 3/4 of the same
+   request's alone (flash_lanes_gate.py's bar: a drafter's K/V wrong lowers it, which the tokens alone cannot show);
+3. a full pool refuses a new request and changes nothing: a lane decodes a prompt of 0.6 of the context, a second
+   prompt that long is answered `ERR kv_pool_full: ...`, nothing gives way for it (the log), the first lane goes on
+   decoding (BT lines after the ERR), and its next turn continues every cell it wrote;
 4. a lane the pool cannot back ends alone: a lane of 0.45 of the context decodes, a second takes the longest prompt
    the pool admits beside it (from 0.6 of the context down, 0.02 a refusal, each refusal changing nothing), the two
    decode on (one that ends at its answer's end sends its next turn, up to 6), one ends with BDONE ... pool and the
    other goes on past it;
-5. the engine still serves: a short request alone answers.
+5. the engine still serves: a short request alone answers;
+6. one lane reaches the whole --max-context inside a pool smaller than the lanes' contexts together: a prompt of the
+   context less 48 tokens is read in a lane and decodes to the context's end (BDONE, never ERR nor pool).
 With --wide N (no --kv-pool-tokens; --unpinned: without the pins and the K/V floor, whose room is the VRAM free beside
 the expert cache): N lanes at --ctx must start (READY at that context, INFO batch_slots=N, the log's
 "the K/V pool") and decode N short prompts together.  Each session reserves addresses for the whole context: on a 4090
@@ -78,6 +81,11 @@ def long_prompt(n, salt):
     return filler[salt:salt + n - 8] + prompts[1][-8:]
 
 
+def reused(done):
+    """A DONE line's prompt cells continued from the cache (DoneField 8)"""
+    return int(done.split()[8])
+
+
 def until(eng, pred):
     out = []
     while True:
@@ -122,7 +130,7 @@ check("1: a lane's request ends, its conversation kept", len(r["tokens"][0]) > 0
 big = long_prompt(C * 7 // 8, 977)
 toks, done, _, _ = eng.solo(big, 16)
 check("1: a request of 7/8 of the context answers", len(toks) > 0, done)
-check("1: the idle lane's conversation gave way", "is dropped" in log_text(a.log))
+check("1: the idle conversation gave way", "gives way" in log_text(a.log))
 same.append(("1: the request read after a give-way", big, 16, toks))
 
 # 2. a lane's next turn past half the pool comes back with its K/V
@@ -135,32 +143,36 @@ eng.send("BGEN 0 32 " + ",".join(map(str, turn2)))
 seen = until(eng, lambda x: x.startswith("BADM") or x.startswith("ERR"))
 check("2: its next turn is admitted, not refused", seen[-1] == "BADM 0 1", seen[-1])
 out2 = [int(x.split()[1]) for x in seen if x.startswith("T ")]
+done2 = next((x for x in seen if x.startswith("DONE")), "")
+check("2: it continues in its session", done2 != "" and reused(done2) >= len(turn1) + len(out1) - 1,
+      "%s of %d cells reused" % (reused(done2) if done2 else "none", len(turn1) + len(out1)))
 if seen[-1] == "BADM 0 1":
     rest = until(eng, lambda x: x.startswith("BDONE 0"))
     out2 += [int(x.split()[2]) for x in rest if x.startswith("BT 0 ")]
-# it comes back with its K/V where the lanes draft or the engine has no draft layer, else it is read again through the
-# prompt cache (the draft layer's K/V holds nothing of a lane's own cells), as HOW_IT_WORKS.md says
-text = log_text(a.log)
-if a.mtp or "draft layer loaded" not in text:
-    check("2: it came back with its K/V", "continues here with its K/V" in text)
-else:
-    check("2: it is read again (the lanes do not draft, the engine does)",
-          "continues here with its K/V" not in text and re.search(r"%d prompt tokens \(" % len(turn2), text) is not None)
 same.append(("2: the lane's next turn", turn2, 32, out2))
-lane_rates = re.findall(r"slot 0 \(lane \d+\): .*drafts accepted (\d+) of (\d+)", log_text(a.log))
+lane_rates = re.findall(r"slot 0 \(session \d+\): .*drafts accepted (\d+) of (\d+)", log_text(a.log))
 
 # 3. a full pool refuses a new request; the decoding lane goes on
 lane0 = long_prompt(C * 6 // 10, 2203)
 eng.send("BGEN 0 %d %s" % (C // 4, ",".join(map(str, lane0))))
 seen = until(eng, lambda x: x.startswith("BADM") or x.startswith("ERR"))
 check("3: a prompt of 0.6 of the context decodes in lane 0", seen[-1] == "BADM 0 1", seen[-1])
+lane0_out = [int(x.split()[1]) for x in seen if x.startswith("T ")]
+at = len(log_text(a.log))
 eng.send("BGEN 1 64 " + ",".join(map(str, long_prompt(C * 6 // 10, 4091))))
 seen = until(eng, lambda x: x.startswith("BADM") or x.startswith("ERR"))
+lane0_out += [int(x.split()[2]) for x in seen if x.startswith("BT 0 ")]
 check("3: a second one is refused kv_pool_full", seen[-1].startswith("ERR kv_pool_full"), seen[-1])
+check("3: nothing gave way for the refused request", "gives way" not in log_text(a.log)[at:])
 after = until(eng, lambda x: x.startswith("BT 0 ") or x.startswith("BDONE 0"))
+lane0_out += [int(x.split()[2]) for x in after if x.startswith("BT 0 ")]
 check("3: lane 0 decodes on after the refusal", after[-1].startswith("BT 0 "), after[-1])
 eng.send("BSTOP 0")
-until(eng, lambda x: x.startswith("BDONE 0"))
+lane0_out += [int(x.split()[2]) for x in until(eng, lambda x: x.startswith("BDONE 0")) if x.startswith("BT 0 ")]
+turn = lane0 + lane0_out
+toks, done, _, _ = eng.solo(turn, 8)
+check("3: lane 0's next turn continues every cell it wrote", reused(done) == len(turn) - 1,
+      "%d of %d cells reused" % (reused(done), len(turn)))
 
 # 4. a lane the pool cannot back ends alone; the other goes on.  A lane that ends at its answer's end first sends its
 # next turn (up to 6), so the two keep growing until the pool is full
@@ -232,6 +244,13 @@ check("4: one lane ends with finish pool, the other goes on past it", outcome ==
 # 5. still serving
 toks, done, _, _ = eng.solo(prompts[0], 16)
 check("5: a request alone answers", len(toks) > 0, done)
+
+# 6. one lane reaches the whole context in a pool of one context (the idle sessions' conversations give way)
+full = long_prompt(C - 48, 5003)
+eng.send("BGEN 1 40 " + ",".join(map(str, full)))   # (8: the engine keeps them)
+seen = until(eng, lambda x: x.startswith("BDONE 1") or x.startswith("BADM 1 0") or x.startswith("ERR"))
+check("6: a lane reads %d tokens and decodes to the context's end in the pool" % len(full),
+      not seen[-1].startswith("ERR") and "pool" not in seen[-1], seen[-1])
 eng.close()
 
 # the same requests alone, on an engine without lanes under the same pins

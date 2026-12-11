@@ -32,6 +32,7 @@
 
 #include "../../src/qwen35/q36_kernels.cuh"   // first, as q36_engine.cu includes it
 #include "../../src/qwen35/q36_types.hpp"
+#include "lamina/kernels/mrope.hpp"   // mrope_pos, which k_attn_prep reads
 
 namespace {
 using lamina::kernels::block128_sum;

@@ -56,10 +56,11 @@ public:
     int64_t floor = 128;       // the cache keeps at least these slots
     int64_t step = 8192;       // the K/V grows in whole steps of cells
     int64_t cells = 0;         // what the engine's session's K/V pools hold now (owner -1: every pool without lanes)
-    /// THE POOL (--batch's lanes): the chunks every K/V pool holds together at most - the engine's
-    /// session (owner -1, where every request reads its prompt) and each lane's (owner k).  By default what they held
-    /// at the start and the room init found (one stream at its deepest), so the lanes never take more of the expert
-    /// cache than one stream would; --kv-pool-tokens lowers it.  A growth past it asks `make_room` first.
+    /// THE POOL (--batch's sessions): the chunks every K/V pool holds together at most - the engine's own session
+    /// (owner -1) and each lane's (owner k), each up to the context.  By default what they held at the start and the
+    /// room init found (one stream at its deepest), so the sessions never take more of the expert cache than one
+    /// stream would; --kv-pool-tokens N makes it N tokens' K/V for all of them together.  A growth past it asks
+    /// `make_room` first.
     int64_t bound = 0;
     /// The pool's give-way (the serve loop's): `need` chunks more from the holders other than `owner`, after a
     /// quiesce; false, with nothing given: they cannot cover it.
@@ -89,20 +90,17 @@ public:
     /// `owner`'s chunks past `cells` cells (a page of each array at least) back to the pool; nothing may be running
     /// on the device
     void shrink(int owner, int64_t cells);
-    /// Each pair of states trades its chunks, nothing copied (qsa_kv_elastic_swap); nothing may be running on the
-    /// device.  false: they could not (said by the caller)
-    bool swap(const std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>& pairs);
-    /// A request that needs far fewer cells than the engine's session holds gives the rest back: the slots refill
-    /// with the profile's hottest experts the GPU does not hold.  False: a CUDA failure left the tier half-changed.
-    bool trim(int64_t cells);
-    /// Before a request of `n` prompt tokens, `live` the cells of the live sequence (the prompt cache may stash all of
-    /// them next): room for its prompt in the engine's session before the prompt cache restores or the prompt path
+    /// A request that needs far fewer cells than `owner`'s session holds gives the rest back: the slots refill with the
+    /// profile's hottest experts the GPU does not hold.  False: a CUDA failure left the tier half-changed.
+    bool trim(int owner, int64_t cells);
+    /// Before a request of `n` prompt tokens in `owner`'s session, `live` the cells of its conversation (the prompt
+    /// cache may stash all of them next): room for its prompt there before the prompt cache restores or the prompt path
     /// writes a cell (the decode grows it further).  A K/V far longer than the request is given back only after two
     /// such requests in a row: an agent's short side requests (a title, a summary) between the turns of a long
     /// conversation would otherwise shrink it and grow it again every turn.  Short: the pool cannot back the prompt
     /// (the request is refused, the engine goes on); Fault, its words in `why`: the tier may be half-changed (the
     /// engine stops, as for a CUDA failure).
-    Grow fit(int64_t n, int64_t live, std::string& why);
+    Grow fit(int owner, int64_t n, int64_t live, std::string& why);
     /// Whether the loan `l` of the main GPU's cache reaches the slots the K/V may take.
     bool reaches(const SlotLoan& l) const { return on && l.cache == home_.cache && l.first >= 0 && l.first < top; }
     /// The quiesce (Home's): nothing on the device, the tiers' moves landed

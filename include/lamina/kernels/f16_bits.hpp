@@ -17,9 +17,10 @@
 //   * subnormal    - the implicit 1 is restored and the result is shifted right, so the rounding point MOVES
 //   * overflow     - exp >= 31 saturates to inf (0x7C00) and keeps the sign; a NaN input stays a NaN
 //
-// `f32_from_f16` deliberately does NOT round: it is used to compare against a reference that holds the same
-// bits, so it only has to be exact.
+// `f32_from_f16` does NOT round: every fp16 value is exact in f32.
 #pragma once
+
+#include "lamina/kernels/hd.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -27,15 +28,14 @@
 namespace lamina::kernels {
 constexpr float kHalfMax = 65504.0f;        ///< the largest finite half
 constexpr float kF16MinNormal = 0x1p-14f;   ///< the smallest normal half (6.103515625e-5)
-}   // namespace lamina::kernels
 
 #if defined(__CUDACC__)
-#define LAMINA_HD __host__ __device__
-#else
-#define LAMINA_HD
+/// f within the half's finite range, for a conversion that must not round a large value to inf; a NaN kept for the
+/// non-finite checks after it (fmaxf and fminf alone return their other operand for a NaN: -kHalfMax)
+__device__ __forceinline__ float half_range(const float f) {
+    return isnan(f) ? f : fminf(fmaxf(f, -kHalfMax), kHalfMax);
+}
 #endif
-
-namespace lamina::kernels {
 
 /// Round-to-nearest-even f32 -> fp16, returned as raw bits.
 LAMINA_HD inline uint16_t f16_from_f32(float f) {
@@ -46,11 +46,8 @@ LAMINA_HD inline uint16_t f16_from_f32(float f) {
     int exp = (int) rawexp - 127 + 15;
     uint32_t man = x & 0x7FFFFFu;
     // TWO different things reach here and they must not be conflated: an f32 inf/NaN (raw exponent 255) stays
-    // an inf/NaN, and a FINITE value too large for fp16 (1e30) SATURATES TO INF.  The private copies
-    // this one replaced (quantize_act.cu's, shared_expert.cu's) tested `if (exp >= 31) return sign | 0x7C00 | (man ?
-    // 0x200 : 0)` and therefore returned a NaN for every overflowing finite value - which their own fixtures could
-    // not see, because all of their values were O(1).  A numpy oracle caught it here on the first run (1e30,
-    // 65536, 1e45: numpy says inf, the conflated test said NaN).
+    // an inf/NaN, and a FINITE value too large for fp16 (1e30) SATURATES TO INF.  `exp >= 31` alone with
+    // `man ? NaN : inf` would make a NaN of every overflowing finite value (numpy: 1e30, 65536 and 1e45 are inf).
     if (rawexp == 0xFFu) return (uint16_t) (sign | 0x7C00u | (man ? 0x200u : 0u));   // inf, or a quiet/NaN
     if (exp >= 31) return (uint16_t) (sign | 0x7C00u);                               // finite overflow -> inf
     if (exp <= 0) {
@@ -78,7 +75,7 @@ LAMINA_HD inline float f32_from_f16(uint16_t h) {
         // Subnormal or zero.  The value is `man * 2^-24`, so after `s` left shifts the leading 1 reaches bit
         // 10 and the value is `(1 + frac) * 2^(-14-s)`: the f32 exponent field is 113 - s and `frac` is the low
         // ten bits.  Flushing these to zero would map 0x0001 to 0.0 instead of 2^-24, a 100% relative error on any
-        // KL-quant scale that lands here.
+        // K-quant scale that lands here.
         if (man == 0) {
             out = sign;
         } else {

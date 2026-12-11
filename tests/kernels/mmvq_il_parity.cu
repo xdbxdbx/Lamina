@@ -2,9 +2,10 @@
 // against native_mmvq, bitwise, on synthetic matrices of the model files' dense formats and shapes, with every rows a
 // warp; the interleaving quantizer's q8_1 blocks against native_quantize_q8_1's, and native_q8_1_il_from's copy against
 // its interleaved one. Where the tensor-core kernels take a shape (native_mma), native_mmvq_il's table path is theirs:
-// within kMmaTol of native_mmvq (float rounding), and each column bitwise the same at every column count they take.
-// --bench times both inside CUDA graphs (weights cycled past the L2); --bench27 Qwen3.8-27B's dense shapes at 1-8
-// columns: native_mmvq, native_mmvq_il without the tensor cores and with them.
+// within kMmaTol of native_mmvq (float rounding), and each column bitwise the same at every column count they take;
+// native_mma_q8_0's jobs (Q8_0, which native_mma leaves to the dp4a kernels) the same, each alone as in a launch of
+// several.  --bench times both inside CUDA graphs (weights cycled past the L2); --bench27 Qwen3.8-27B's dense shapes at
+// 1-8 columns: native_mmvq, native_mmvq_il without the tensor cores and with them.
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
@@ -196,6 +197,80 @@ int check_shape(const Fmt& f, const Act& a, int n_out) {
     return bad;
 }
 
+// native_mma_q8_0's jobs, the matrices of one n_in a launch (Inkling 2's window products): at 2..8 columns each within
+// kMmaTol of native_mmvq, its first columns bitwise the same at every column count, and each job alone bitwise as in
+// the launch of all.  The jobs' activations alternate between two (a job reading another's shows), their rows ragged.
+int check_q8_0_jobs(const Act& a, const Act& b, const std::vector<int>& n_outs) {
+    const Fmt& f = *std::find_if(std::begin(kFmts), std::end(kFmts), [](const Fmt& x) { return x.type == 8; });
+    const int n_in = a.n_in, n = (int) n_outs.size();
+    std::vector<void*> w;
+    std::vector<float*> y_ref, y_all, y_one;
+    for (const int n_out : n_outs) {
+        w.push_back(dev_weights(f, n_in, n_out));
+        for (auto* v : {&y_ref, &y_all, &y_one}) {
+            float* p;
+            CK(cudaMalloc(&p, (size_t) 8 * n_out * 4));
+            v->push_back(p);
+        }
+    }
+    int bad = 0;
+    double err = 0;
+    std::vector<std::vector<uint32_t>> first(n);   // each job's columns at 2 columns
+    for (int nc = 2; nc <= 8; ++nc) {
+        std::vector<MmaJob> jobs;
+        for (const Act* x : {&a, &b}) {
+            native_quantize_q8_1(x->x, x->q_ref, n_in, nc, g_s);
+            native_quantize_q8_1_il(x->x, x->q, x->il, n_in, nc, g_s);
+        }
+        for (int i = 0; i < n; ++i) {
+            const Act& x = i & 1 ? b : a;
+            jobs.push_back({w[i], x.il, y_all[i], n_outs[i]});
+            CK(cudaMemsetAsync(y_ref[i], 0xff, (size_t) 8 * n_outs[i] * 4, g_s));
+            CK(cudaMemsetAsync(y_all[i], 0xee, (size_t) 8 * n_outs[i] * 4, g_s));
+            CK(cudaMemsetAsync(y_one[i], 0xdd, (size_t) 8 * n_outs[i] * 4, g_s));
+            native_mmvq(f.type, w[i], x.q_ref, y_ref[i], n_in, n_outs[i], nc, g_s);
+        }
+        if (!native_mma_q8_0(jobs.data(), n, n_in, nc, g_s)) {
+            std::printf("  Q8_0 jobs %d: native_mma_q8_0 declined %d columns\n", n_in, nc);
+            return bad + 1;
+        }
+        for (int i = 0; i < n; ++i) {
+            MmaJob one = jobs[(size_t) i];
+            one.y = y_one[i];
+            native_mma_q8_0(&one, 1, n_in, nc, g_s);
+        }
+        CK(cudaStreamSynchronize(g_s));
+        for (int i = 0; i < n; ++i) {
+            const size_t vals = (size_t) nc * n_outs[i];
+            const auto all = fetch<uint32_t>(y_all[i], vals);
+            if (fetch<uint32_t>(y_one[i], vals) != all) {
+                ++bad;
+                std::printf("  Q8_0 jobs %d->%d, %d columns: the job alone differs from the launch of %d\n", n_in,
+                            n_outs[i], nc, n);
+            }
+            if (nc == 2) first[i] = all;
+            else if (std::memcmp(all.data(), first[i].data(), first[i].size() * 4) != 0) {
+                ++bad;
+                std::printf("  Q8_0 jobs %d->%d: the first columns at %d columns differ from those at 2\n", n_in,
+                            n_outs[i], nc);
+            }
+            err = std::max(err, rel_err(fetch<float>(y_all[i], vals), fetch<float>(y_ref[i], vals)));
+        }
+    }
+    if (!(err < kMmaTol)) {
+        ++bad;
+        std::printf("  Q8_0 jobs %d: native_mma_q8_0 is %.2e from native_mmvq\n", n_in, err);
+    }
+    std::printf("  Q8_0 jobs %d -> %d matrices: %.1e from native_mmvq\n", n_in, n, err);
+    for (int i = 0; i < n; ++i) {
+        cudaFree(w[i]);
+        cudaFree(y_ref[i]);
+        cudaFree(y_all[i]);
+        cudaFree(y_one[i]);
+    }
+    return bad;
+}
+
 __global__ void spin_kernel(long long cycles) {
     const long long t0 = clock64();
     while (clock64() - t0 < cycles) {}
@@ -328,6 +403,14 @@ int main(int argc, char** argv) {
             bad += check_shape(f, a640, 2560);
             ++cases;
         }
+    }
+    // native_mma_q8_0: the five attention products of Inkling 2's 2,304-wide rows (some outputs ragged), and two of
+    // 6,144 (eight stages of 768 values through the kernel's two-stage ring, against three)
+    {
+        const Act b2304 = make_act(2304), c2304 = make_act(2304), b6144 = make_act(6144);
+        bad += check_q8_0_jobs(b2304, c2304, {2304, 1024, 4097, 512, 1000});
+        bad += check_q8_0_jobs(a6144, b6144, {2560, 1000});
+        cases += 2;
     }
     std::printf("mmvq_il_parity: %d shape/format cases x 1..8 columns x rows a warp: %s\n", cases,
                 bad ? "FAILED" : "bitwise equal (the tensor-core path within its tolerance)");

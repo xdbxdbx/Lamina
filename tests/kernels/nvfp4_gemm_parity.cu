@@ -1,7 +1,7 @@
 // tests/kernels/nvfp4_gemm_parity.cu - `nvfp4_gemm` (NVFP4 matrices against halves on the FP16 tensor cores) against
 // the host's sums in doubles over the same halves: groups of 0 to 150 entries (tiles in part, a group left out), a
 // row map, every scale code among the sub-blocks'.  The sums are FP32 in the tiles' order, so the test is a bound on
-// the difference, and that rows no tile names stay as they were.
+// the difference, and that rows no tile names stay as they were; the halves of a NaN stay NaN.
 //
 //     nvfp4_gemm_parity
 #include "lamina/kernels/nvfp4_gemm.hpp"
@@ -161,6 +161,27 @@ int main() {
             pass == 0 ? "with a row map" : "rows in place", n_sum, std::sqrt(rms / (double) n_sum), worst, wrong,
             halves_off, touched);
         bad += wrong != 0 || halves_off != 0 || touched != 0;
+    }
+    {   // the halves: a NaN stays NaN (the non-finite checks after the product see it), past the range saturated
+        std::vector<float> sx(16, 0.5f);
+        sx[0] = std::nanf("");
+        sx[1] = 1e6f;
+        sx[2] = -1e6f;
+        sx[9] = -std::nanf("");
+        float* d_sx = dev(sx);
+        void* d_sh = nullptr;
+        check(cudaMalloc(&d_sh, 32), "alloc");
+        nvfp4_gemm_halves(d_sx, nullptr, d_sh, 1, 16, s);
+        uint16_t sh[16];
+        check(cudaMemcpy(sh, d_sh, 32, cudaMemcpyDeviceToHost), "halves");
+        auto at = [&](int i) { return sh[(i & 7) << 1 | (i >> 3)]; };
+        const bool ok = (at(0) & 0x7fff) > 0x7c00 && (at(9) & 0x7fff) > 0x7c00 && at(1) == 0x7bff && at(2) == 0xfbff &&
+                        at(3) == 0x3800;
+        std::printf("halves of NaN, +-1e6 and 0.5: %s (%04x %04x %04x %04x)\n", ok ? "NaN, +-65504, 0.5" : "WRONG",
+                    at(0), at(9), at(1), at(2));
+        bad += !ok;
+        cudaFree(d_sx);
+        cudaFree(d_sh);
     }
     std::printf("nvfp4_gemm_parity: %s\n", bad ? "FAIL" : "PASS");
     return bad ? 1 : 0;

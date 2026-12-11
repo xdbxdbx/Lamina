@@ -13,7 +13,7 @@
 //   5. a park that evicts one the tier has no room for (its file larger than the tier's budget) lets it go without
 //      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them);
 //   6. two sessions (batch slots): the next park is the conversation of the session a new conversation takes, the
-//      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict;
+//      one used longest ago, which evicts nothing - nothing to write, though the other's park would evict;
 //   7. no RAM for the park (every conversation parks on the disk tier): nothing written ahead before the park holds
 //      a conversation; then the live one's cells in a step, its checkpoints left to its park; continued, its cells
 //      from its last unit on; its park writes no cell, and it comes back from its file whole;
@@ -286,13 +286,13 @@ int main() {
         Fake f(2);
         std::string msg;
         check(f.open_disk(dir, uint64_t(1) << 30, msg), "a two-session cache's tier opens");
-        f.run(a);   // session 0
-        f.run(d);   // session 1
-        f.run(b);   // session 1 (D the smaller): D parked
-        f.run(c);   // session 1 again: B parked beside D; A's park would evict D, C's nothing
-        check(steps(f) == 0, "6. two sessions: the next park is C's (the smaller session's), evicting nothing");
-        f.run(e);   // session 1: C parked
-        check(f.state().parked == 3 && f.state().evictions == 0, "   and C's park evicts nothing");
+        const std::vector<int64_t> big = tokens(50000, kA);
+        f.run(a);     // session 0
+        f.run(d);     // session 1
+        f.run(big);   // session 0 (used longest ago): A parked; BIG's park would evict A, D's nothing
+        check(steps(f) == 0, "6. two sessions: the next park is D's (the session used longest ago), evicting nothing");
+        f.run(e);   // session 1: D parked
+        check(f.state().parked == 2 && f.state().evictions == 0, "   and D's park evicts nothing");
     }
     {
         Fake f(1, 0);   // (no RAM for the park)

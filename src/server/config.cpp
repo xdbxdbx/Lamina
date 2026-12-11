@@ -847,6 +847,15 @@ std::vector<std::string> engine_args(const json& cfg) {
                      std::to_string(kParallelMax) + " requests together; it will use " + std::to_string(kParallelMax));
         args.insert(args.end(), {"--batch", std::to_string(*n)});
     }
+    // "parallel_read_share": F - with batch slots, the decoding requests' share of the time while a prompt is read
+    // beside them
+    if (const json& share = jget(cfg, "parallel_read_share"); !share.is_null()) {
+        if (!share.is_number() || !(share.get<double>() >= 0.0 && share.get<double>() <= 0.9))
+            throw ConfigError("\"parallel_read_share\" must be a number from 0 to 0.9, not " + py_repr_value(share));
+        const EngineArgs ea(args);
+        if (ea.value_of({"--batch", "--slots"}) && !ea.has("--batch-read-share"))
+            args.insert(args.end(), {"--batch-read-share", py_repr(share.get<double>())});
+    }
     // #477 (opt-in): "expert_profile_save": the engine saves what its adaptive tier learned there, and the next start
     // begins from it when it is a profile of the same model
     const json& save = jget(cfg, "expert_profile_save");

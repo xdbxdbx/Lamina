@@ -20,7 +20,8 @@
 namespace lamina::kernels {
 
 /// Device memory for the splits' partial sums, the caller's, free while the product runs on its stream (none: K is
-/// never split, and a product of few rows leaves most of the card idle).
+/// never split, and a product of few rows leaves most of the card idle); 16-byte aligned (read four floats at a time),
+/// else the products refuse it.
 struct GemmScratch {
     void* p = nullptr;
     size_t bytes = 0;
@@ -52,7 +53,8 @@ int gemm16_forms(int form, char* name, size_t name_size);
 void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const GemmScratch& scratch, void* stream);
 
 /// n products of one N and K in one launch: problem i is x[i] [rows[i]][K] . w[i] [N][K]^T into y[i] [rows[i]][N]
-/// (halves in, floats out); x, w and y are arrays of n pointers in device memory, rows is host memory.  K is not split.
+/// (halves in, floats out); x, w and y are arrays of n pointers in device memory, rows is host memory, x[i] and w[i]
+/// 16-byte aligned (their rows copied 16 bytes at a time; K a multiple of 8).  K is not split.
 void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n,
                     int64_t N, int64_t K, void* stream);
 

@@ -88,7 +88,8 @@ concise command reference, and return here for defaults and trade-offs.
 | --- | --- | --- | --- |
 | `--gpu CARD[,key=value...]` | `gpu` | with `-m`: best suitable GPU, then `auto` | Select GPUs and their roles; repeat in role order. See [GPUs](#gpus). |
 | `--p2p auto\|off\|RULES` | `p2p` | `auto` | Control GPU peer access. `auto` tests each pair, `off` copies through host memory, and `CARD+CARD=MODE` rules override pairs. `lamina check` shows the result ([SETUP.md](SETUP.md#the-gpus-peer-access)). |
-| `--parallel N` | `parallel` | 1 | Decode up to N requests together (maximum 8). Each request needs its own K/V slot; on Qwen4-35B-A3B and Qwen3.8-Flash-Next the lanes' K/V grows with each conversation inside one pool, what one stream can reach (`--kv-pool-tokens`). |
+| `--parallel N` | `parallel` | 1 | Decode up to N requests together (maximum 8). Each request needs its own K/V slot; on Qwen4-35B-A3B and Qwen3.8-Flash-Next the lanes' K/V grows with each conversation inside one pool (`--kv-pool-tokens`), each lane up to `--max-context`. |
+| `--parallel-read-share F` | `parallel_read_share` | 0.33 | Qwen4-35B-A3B and Qwen3.8-Flash-Next: while a prompt is read beside decoding requests, they keep this share of the time (0 to 0.9). After each chunk of the read they decode for F / (1 - F) of the chunk's time, so a larger share reads the prompt more slowly; 0 makes them wait for the read. |
 | `--expert-profile-save FILE` | `expert_profile_save` | with `-m`: `<model>-learned.bin` beside the program | Save learned expert usage so later starts place experts better. On the development PC this improved repeated code workloads by 9-14%, with little change elsewhere. |
 | `--expert-profile-save-every MIN` | `expert_profile_save_every` | 1 with `-m`; else Flash-Next 10, the others 1 | Minutes between those saves (0: at exit only). |
 | `--engine-silence-s S` | `engine_silence_s` | 300 | A request ends when the engine says nothing for S seconds, and the engine starts again (0: no limit). |
@@ -273,7 +274,7 @@ A card's settings, each optional:
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |
-| `--rope-freq-base N` | Flash-Next | 0: the model's, 1e7 | The rotation base. |
+| `--rope-freq-base N` | Flash-Next | 0: the file's rope.freq_base | The rotation base. |
 | `--rope-freq-scale F` | Flash-Next | 0: 1 / `--rope-scale` | The frequency scale. |
 | `--yarn-orig-ctx N` | Flash-Next | 0: 262,144 | YaRN's trained context. |
 | `--yarn-ext-factor F` | Flash-Next | below 0: 1 with `yarn` | YaRN's extrapolation mix. |
@@ -341,7 +342,7 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 | `--ssd-keepalive` | Hy4-flash | off (`--no-ssd-keepalive`) | Keep the Engram drive active to avoid first-read stalls on affected SSDs. Drives without the stall gain nothing. |
 | `--no-file-cache` | Flash-Next, Hy4-flash, Inkling 2 | off (`--file-cache`) | Bypass the OS file cache so model data does not occupy a second copy in RAM. This protects expert bandwidth on memory-rich systems but forces every start to reread the disk. |
 | `--hc-q8` | Flash-Next | on | The hyper-connection projections in 8 bits only: 644 MiB of VRAM, read ~30% faster. `--no-hc-q8`: BF16 copies, 1.27 GiB, a step 2-4% longer. |
-| `--expert-math fast\|exact` | Flash-Next | `fast` | `exact` (K-quant files): the GPUs compute their experts with the CPU's arithmetic, so that the output does not depend on where an expert is computed; 22-28% slower generation. For tests. |
+| `--expert-math fast\|exact` | Flash-Next | `fast` | `exact` (K-quant files, x86-64 builds): the GPUs compute their experts with the CPU's arithmetic, so that the output does not depend on where an expert is computed; 22-28% slower generation. For tests. |
 | `--expert-vram G` | Qwen3.6, Hy4-flash, Inkling 2 | available VRAM above the reserve | GiB of VRAM for routed experts. Experts that do not fit run from RAM or on the CPU, depending on the engine. |
 | `--hybrid-rows N` | Qwen3.6 | 128 | With experts in RAM: a prompt chunk of more rows streams its experts to the GPU, a smaller batch runs them from the VRAM slots and the CPU (at least 8). |
 | `--ple-gguf PATH` | Flash-Next | the model's shard that holds it | The per-layer embedding table from another GGUF, such as one of unsloth's engram tables (BF16, Q8_0, Q5_1 or IQ4_NL); the model's own table shard may then be missing, as llama.cpp's `--ple` takes it. |
@@ -378,8 +379,8 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | --- | --- | --- | --- |
 | `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2 | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6 and Qwen3.8-27B use layer counts in GPU order, such as `26,38`. Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
 | `--window-exact` | Flash-Next | off | Tests: compute every verify window row as in a window of one (no tensor-core products, each query's attention alone), so that a row's arithmetic does not depend on the rows beside it; the lanes' parity test sets it with the experts' places fixed ([HOW_IT_WORKS.md](HOW_IT_WORKS.md#exactness)). Slower. |
-| `--batch-mtp` | Qwen3.6, Qwen3.8-27B, Flash-Next | off | With batch slots (`--parallel`): each session's step verifies its drafts too (Qwen3.6 and Qwen3.8-27B with `--drafts-per-step`; Flash-Next with its draft layer, a drafter's K/V and buffers for each lane). |
-| `--kv-pool-tokens N` | Flash-Next | 0: what one stream can reach | With batch slots and `--kv-grow`: the K/V all sessions hold together, at most one session's for N tokens beside the others' least. At least `--max-context`. Lower keeps more expert-cache slots; a full pool refuses new requests (503, `kv_pool_full`) and ends a lane it cannot back (`"length"`, truncated). |
+| `--batch-mtp` | Qwen3.6, Qwen3.8-27B, Flash-Next | off | With batch slots (`--parallel`): each session's step verifies its drafts too (Qwen3.6 and Qwen3.8-27B with `--drafts-per-step`; Flash-Next with its draft layer, which every session has; without it a conversation that goes on alone after it decoded as a lane drafts weakly for a while, its text the same). |
+| `--kv-pool-tokens N` | Flash-Next | 0: what one stream can reach | With batch slots and `--kv-grow`: the K/V all sessions hold together, in tokens; each lane still reaches `--max-context`. At least `--max-context`, else the engine does not start. Lower keeps more expert-cache slots; when the pool is full the idle conversations give way, the oldest first, then a new request is refused (503, `kv_pool_full`, with Retry-After) and a lane that cannot grow ends (`"length"`, truncated). |
 
 ### Hy4-flash
 
@@ -451,6 +452,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--serve` | every model | Stay resident and take requests on stdin, as lamina sends them. |
 | `--vision` | every model | `--serve` takes pictures too: the image encoder's rows beside a request's tokens. |
 | `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B, Flash-Next | N sessions decoding together on one GPU (lamina: `--parallel`). |
+| `--batch-read-share F` | Flash-Next | The lanes' share of the time while a prompt is read beside them (lamina: `--parallel-read-share`; default 0.33, at most 0.9; 0: they wait for the read). |
 | `--tail-role-token ID` | Flash-Next, Qwen3.6, Qwen3.8-27B | A turn of this role right before the last one stays out of its checkpoint (lamina sets it with `--effort-position end`; -1: off). |
 | `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2 | lamina's `expert_profile_save` and `expert_profile_save_every`. |
 | `--tokens LIST`, `--tokens-file PATH` | every model | Generate mode's prompt as token ids, comma-separated or from a file. |

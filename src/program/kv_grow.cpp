@@ -288,18 +288,12 @@ void KvGrow::shrink(int owner, int64_t want) {
     cells = lamina::core::qsa_kv_elastic_cells(-1);
 }
 
-bool KvGrow::swap(const std::vector<std::pair<const lamina::core::QsaState*, const lamina::core::QsaState*>>& pairs) {
-    const bool ok = lamina::core::qsa_kv_elastic_swap(pairs);
-    cells = lamina::core::qsa_kv_elastic_cells(-1);
-    return ok;
-}
-
-bool KvGrow::trim(int64_t want) {
+bool KvGrow::trim(int owner, int64_t want) {
     if (!on) return true;
     const int64_t target = std::max<int64_t>(step, (want + step - 1) / step * step);
-    if (cells < target + 2 * step || lo >= top) return true;
+    if (cells_of(owner) < target + 2 * step || lo >= top) return true;
     home_.quiesce();
-    shrink(-1, target);
+    shrink(owner, target);
     // the start's parts, as its code names them
     lamina::core::ExpertCache& xcache = *home_.cache;
     std::vector<int32_t>& host_res = *home_.res;
@@ -356,21 +350,22 @@ bool KvGrow::trim(int64_t want) {
     std::fprintf(stderr,
                  "lamina serve: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from the "
                  "profile\n",
-                 (long long) cells, (long long) (lo - lo0));
+                 (long long) cells_of(owner), (long long) (lo - lo0));
     return true;
 }
 
-KvGrow::Grow KvGrow::fit(int64_t n, int64_t live, std::string& why) {
+KvGrow::Grow KvGrow::fit(int owner, int64_t n, int64_t live, std::string& why) {
     if (!on) return Grow::Grown;
+    const int64_t cells = cells_of(owner);
     if (n + 256 > cells) {
         short_ = 0;
-        const Grow g = grow(-1, n + 256);
+        const Grow g = grow(owner, n + 256);
         if (g == Grow::Fault) why = "the K/V cannot grow to this prompt: moving the experts for it failed";
         return g;
     }
     if (cells >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
         // never below the live sequence: the prompt cache may stash all of its cells next
-        if (++short_ >= 2 && !trim(std::max<int64_t>(n, live) + 256)) {
+        if (++short_ >= 2 && !trim(owner, std::max<int64_t>(n, live) + 256)) {
             why = "the K/V could not give its VRAM back to the expert cache";
             return Grow::Fault;
         }

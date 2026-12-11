@@ -20,11 +20,12 @@ constexpr int64_t kHeadRowValues = 256;   // a head row's values a multiple of i
 }   // namespace
 
 void head_argmax(int type, const void* weights, int64_t rows, const float* x, int64_t n_in, int T, void* xq, void* xil,
-                 float* logits, void* scratch, int32_t* idx, float* val, uint32_t* nonfinite, void* stream) {
+                 float* logits, void* scratch, int32_t* idx, float* val, uint32_t* nonfinite, void* stream,
+                 bool tensor_cores) {
     using namespace lamina::kernels;
     if (T >= 2) {
         native_quantize_q8_1_il(x, xq, xil, (int) n_in, T, stream);
-        native_mmvq_il(type, weights, xq, xil, logits, (int) n_in, (int) rows, T, stream);
+        native_mmvq_il(type, weights, xq, xil, logits, (int) n_in, (int) rows, T, stream, tensor_cores);
     } else {
         native_quantize_q8_1(x, xq, (int) n_in, T, stream);
         native_mmvq(type, weights, xq, logits, (int) n_in, (int) rows, T, stream);
