@@ -200,7 +200,7 @@ def lint():
 
 def build():
     tag = os.environ.get("GITHUB_REF_NAME", "") if os.environ.get("GITHUB_REF_TYPE") == "tag" else ""
-    if tag and tag != f"v{engine_version()}":   # before an hour of building
+    if tag.startswith("v") and tag != f"v{engine_version()}":   # a version's tag; before an hour of building
         fail(f"the tag {tag} is not the version the programs report, v{engine_version()}: set project(lamina "
              "VERSION ...) in CMakeLists.txt to the release's and tag that commit")
     e = env()
