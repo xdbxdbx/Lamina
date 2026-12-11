@@ -471,6 +471,18 @@ class KvPool(unittest.TestCase):
         last = [c for c in chunks if c.get("choices") and c["choices"][0].get("finish_reason")][-1]
         self.assertEqual((status, last["choices"][0]["finish_reason"], last.get("truncated")), (200, "length", True))
 
+    def test_a_later_pass_refused_after_text_ends_truncated(self):
+        # the first pass ends at a quoted marker, and the pass that would continue past it is refused: the text that
+        # went out stays, "length" and truncated, never an error after it
+        port, proc, log = mock_server(self, "--script", "</think>\n\nThe marker is `<|im_end|>", "--script",
+                                      self.REFUSAL)
+        wait_ready(port, proc, "lamina", log)
+        status, _, raw = self.post(port, chat())
+        body = json.loads(raw)
+        self.assertEqual((status, body["choices"][0]["finish_reason"], body.get("truncated")), (200, "length", True),
+                         raw)
+        self.assertEqual(body["choices"][0]["message"]["content"], "The marker is `<|im_end|>")
+
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class TemplateFile(unittest.TestCase):
