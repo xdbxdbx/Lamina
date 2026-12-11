@@ -253,6 +253,10 @@ for N, mtp in runs:
     eng.send("BGEN 0 1 " + ",".join(map(str, prompts[0])))
     seen = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
     check("lanes %d: BGEN max_new 1 ends at its admission" % N, seen[-1] == "BADM 0 0", seen[-1])
+    # an unrelated idle conversation, before the refusals: it must survive them (read before the lane starts: a GEN
+    # beside it would leave the lane's BT lines unread here)
+    idle_ids = prompts[3 % len(prompts)]
+    idle_out = eng.solo(idle_ids, 16, a.keys)[0]
     eng.send("BGEN 0 400 " + ",".join(map(str, prompts[1])))
     seen = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
     check("lanes %d: BGEN continues in its lane" % N, seen[-1] == "BADM 0 1", seen[-1])
@@ -262,9 +266,6 @@ for N, mtp in runs:
         l = eng.line()
         if l.startswith("BT 0 "):
             bts.append(int(l.split()[2]))
-    # an unrelated idle conversation, before the refusals: it must survive them
-    idle_ids = prompts[3 % len(prompts)]
-    idle_out = eng.solo(idle_ids, 16, a.keys)[0]
     eng.send("BGEN 0 5 " + ",".join(map(str, prompts[2])))
     seen = until(eng, lambda l: l.startswith("ERR") or l.startswith("BADM"))
     bts += [int(l.split()[2]) for l in seen if l.startswith("BT 0 ")]
