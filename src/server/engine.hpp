@@ -132,7 +132,8 @@ struct EngineError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
 /// An engine's ERR words, thrown: a full K/V pool's refusal (Flash-Next's lanes, words that begin with kv_pool_full) as
-/// a GpuBusy worth retrying (its slot freed, nothing read), any other as an EngineError
+/// a GpuBusy worth retrying (its slot freed, nothing read), the driver out of VRAM for the K/V (kv_no_vram) as a
+/// GpuBusy with that code, any other as an EngineError
 [[noreturn]] void throw_engine_err(const std::string& words);
 
 /// what the engine held after the last text request: its prompt's length, and the prompt with every token it sent
@@ -396,6 +397,9 @@ private:
 
 /// replays scripted completions as token ids, one per step, then the end-of-turn token (the tests' engine); with
 /// several scripts each request gets the next and the last repeats (or `cycle`: by position)
+/// A scripted engine (tests, `--engine mock`): each request answers the next script's text.  A script that begins
+/// "ERR " is the engine's refusal of the request (its words: throw_engine_err); one that begins "POOL|" answers its
+/// text and ends with the finish "pool" (a full K/V pool cut it).
 class MockEngine : public Engine {
 public:
     static constexpr int64_t kDefaultContext = 32768;
@@ -408,7 +412,12 @@ public:
     std::string last_embeddings;
 
 private:
-    std::vector<std::vector<int32_t>> scripts_;
+    struct Script {
+        std::vector<int32_t> ids;
+        std::string err;     // "ERR ...": the refusal's words
+        bool pool = false;   // "POOL|...": the finish "pool"
+    };
+    std::vector<Script> scripts_;
     double delay_;
     bool cycle_;
     size_t turns_ = 0;

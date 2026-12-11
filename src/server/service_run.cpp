@@ -634,6 +634,7 @@ private:
     std::string reasoning_text;
     double repeat_coverage = 0.0;
     bool looped = false;
+    bool pool_cut = false;   // a later pass the full K/V pool refused, after text went out: "length", truncated
     int64_t next_loop_check = kLoopCheckEvery;
     std::vector<int32_t> raw_ids;
     std::string emb;
@@ -1320,7 +1321,8 @@ void Service::Generation::reply_end() {
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
     // a full K/V pool ended it (the engine's finish "pool"): "length", short of what was asked (llama.cpp's field)
-    if (!segments.empty() && segments.back().finish == program::proto::kFinishPool) done["truncated"] = true;
+    if (pool_cut || (!segments.empty() && segments.back().finish == program::proto::kFinishPool))
+        done["truncated"] = true;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
     sink(SinkKind::kDone, done, nullptr);
 }
@@ -1336,7 +1338,18 @@ void Service::Generation::run() {
                 break;
             }
         while (!leaving) {
-            pass();
+            try {
+                pass();
+            } catch (const GpuBusy& b) {
+                // a full K/V pool's refusal of a later pass (a wrap-up, a marker's continuation) once text has gone
+                // out: the reply ends there, short of what was asked, never with an error after its output
+                if ((b.code != program::proto::kKvPoolFull && b.code != program::proto::kKvNoVram) || n == 0) throw;
+                log_line("the K/V pool refused the reply's next pass after " + std::to_string(n) +
+                         " tokens: it ends there, truncated");
+                finish = "length";
+                pool_cut = true;
+                break;
+            }
             if (leaving) break;
             Next next = after_nonfinite();
             if (next == Next::kOn) next = after_loop();
