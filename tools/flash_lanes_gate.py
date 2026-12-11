@@ -21,8 +21,8 @@ For each lane count N (a fresh engine each):
 5. with --batch-mtp, where the lanes have rows for drafts: each lane's drafts accepted (its log line) at no less than
    3/4 of the share the same request's drafts have alone (a lane drafter's K/V copied wrong lowers it, which the tokens
    alone cannot show);
-6. sessions: a new conversation that starts like a decoding lane's copies that start (its DONE says at least half of it
-   reused) and equals the same request alone; a lane reads a prompt that fills the context but for its answer and
+6. sessions: a new conversation that starts like a decoding lane's copies that start from that lane's session (the
+   engine's log says so, at least half of it) and equals the same request alone; a lane reads a prompt that fills the context but for its answer and
    decodes to the context's end (no conversation is held twice: every session reaches the whole context).
 By default a lane's text can part from its text alone at a near tie, as two solo runs whose windows differ do: the
 gate says where each lane first parts and does not fail on it.  --exact pins every source of that rounding and
@@ -275,8 +275,9 @@ for N, mtp in runs:
     # 6. sessions: a sibling of a decoding lane's conversation copies its start from that lane's session; a lane
     #    reaches the whole context
     if a.long and S >= 2:
-        base = filler[:a.long]
+        base = filler[:a.long][::-1]   # (a start no session holds yet: only the lane will)
         sib = base + prompts[2][-8:]
+        at = log_end(log)
         eng.send("BGEN 0 4096 " + ",".join(map(str, base + prompts[1][-8:])))
         lines = until(eng, lambda l: l.startswith("BADM") or l.startswith("ERR"))
         eng.send("BGEN 1 32 " + ",".join(map(str, sib)))
@@ -288,9 +289,16 @@ for N, mtp in runs:
             more_lines = until(eng, lambda l: l.startswith("BDONE 1"))
             lines += more_lines
             toks += [int(l.split()[2]) for l in more_lines if l.startswith("BT 1 ")]
+        # the engine's log says where each request started: the sibling's start copied from the lane's session
+        text, _ = log_from(log, at)
+        lane_s = re.findall(r"slot 0 decodes in session (\d+)", text)
+        copied = re.search(r"prompt cache: session \d+: copied from session %s, (\d+) cells" % lane_s[-1],
+                           text) if lane_s else None
         check("lanes %d: a new conversation copies the start a decoding lane holds" % N,
-              done != "" and reused(done) >= len(base) // 2, "%s of %d cells reused" %
-              (reused(done) if done else "none", len(sib)))
+              copied is not None and int(copied.group(1)) >= len(base) // 2 and done != "" and
+              reused(done) == int(copied.group(1)),
+              "%s cells copied from the lane's session, %s of %d reused" %
+              (copied.group(1) if copied else "no", reused(done) if done else "none", len(sib)))
         stop_slot(eng, 0, lines)
         sib_solo = eng.solo(sib, 32, a.keys)[0]   # (alone after: before, it would have been its own start)
         parity("lanes %d: a conversation started from a decoding lane's cells, against it alone" % N, toks, sib_solo)

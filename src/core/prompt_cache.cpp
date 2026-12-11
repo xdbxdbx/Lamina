@@ -889,14 +889,31 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
         use(st.session);
         return restart(tag);
     }
+    int64_t cells = 0;
+    std::string how;
     switch (st.kind) {
-        case Start::kFresh: return start_fresh(st, imgs, tag);
-        case Start::kContinue: return start_continue(st, (int64_t) ids.size(), imgs, tag);
-        case Start::kBorrowSession: return start_borrow_session(st, imgs, tag);
-        case Start::kBorrowParked: return start_borrow_parked(st, imgs, tag);
-        case Start::kTake: break;
+        case Start::kFresh:
+            cells = start_fresh(st, imgs, tag);
+            how = "read";
+            break;
+        case Start::kContinue:
+            cells = start_continue(st, (int64_t) ids.size(), imgs, tag);
+            how = "continued in place";
+            break;
+        case Start::kBorrowSession:
+            cells = start_borrow_session(st, imgs, tag);
+            how = "copied from session " + std::to_string(st.from);
+            break;
+        case Start::kBorrowParked:
+        case Start::kTake:
+            cells = st.kind == Start::kTake ? start_take(st, imgs, tag) : start_borrow_parked(st, imgs, tag);
+            how = "from the park";
+            break;
     }
-    return start_take(st, imgs, tag);
+    // (the start's kind, and the cells it gave: a copy that failed reads the prompt from fewer)
+    std::fprintf(stderr, "lamina serve: prompt cache: session %d: %s, %lld cells\n", st.session, how.c_str(),
+                 (long long) cells);
+    return cells;
 }
 
 int64_t SequenceCache::restart(uint64_t tag) {
