@@ -635,6 +635,24 @@ template <int SH> void read_multi(int n_tok, const GrMulti& m, float* scratch, c
     });
 }
 
+// What a token's arguments lack, or null
+const char* token_problem(const FusedGrArgs& x) {
+    if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed) return "R, w_norm, lo, rs and mixed";
+    if ((!x.w_down && !x.q_down) || (!x.w_up && !x.q_up)) return "the down and up weights";
+    if ((x.q_down && !x.s_down) || (x.q_up && !x.s_up)) return "the 8-bit weights' scales";
+    if (x.w_inject && !x.inject_out) return "inject_out for w_inject";
+    if (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) return "bo_prev, inj_prev and R_out to apply";
+    if (x.apply && x.inj_prev == x.inject_out) return "inj_prev apart from inject_out";
+    if (x.est_norm && (!x.est_gates || !x.est)) return "est_gates and est for est_norm";
+    return nullptr;
+}
+// Whether a token reads token 0's weights and settings (a launch reads them once for every token)
+bool same_weights(const FusedGrArgs& x, const FusedGrArgs& a0) {
+    return x.w_down == a0.w_down && x.w_up == a0.w_up && x.w_inject == a0.w_inject && x.q_down == a0.q_down &&
+           x.s_down == a0.s_down && x.q_up == a0.q_up && x.s_up == a0.s_up && x.w_norm == a0.w_norm &&
+           x.gate_ema == a0.gate_ema && x.eps == a0.eps && x.est_norm == a0.est_norm && x.est_gates == a0.est_gates;
+}
+
 }   // namespace
 
 size_t fused_gr_scratch_bytes() {
@@ -643,7 +661,7 @@ size_t fused_gr_scratch_bytes() {
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, int shape) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || scratch == nullptr || shape < 0 || shape >= lamina::core::kShapeCount) {
-        refuse("fused_gr_read_multi: invalid arguments");
+        refuse("fused_gr_read_multi: 1..%d tokens, a scratch buffer and a compiled shape", kFusedGrMaxT);
     }
     // zeroed first: the slots past n_tok reach the kernels too, and no argument byte of a captured graph is left
     // indeterminate (a graph's arguments are then the same run to run)
@@ -651,16 +669,10 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
     std::memset(&m, 0, sizeof m);
     for (int t = 0; t < n_tok; ++t) {
         m.a[t] = a[t];
-        const FusedGrArgs& x = a[t];
-        if (!x.R || !x.w_norm || (!x.w_down && !x.q_down) || (!x.w_up && !x.q_up) || !x.lo || !x.rs || !x.mixed ||
-            (x.w_inject && !x.inject_out) ||
-            (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out || x.inj_prev == x.inject_out)) ||
-            x.w_down != a[0].w_down || x.w_up != a[0].w_up || x.w_inject != a[0].w_inject || x.q_down != a[0].q_down ||
-            x.s_down != a[0].s_down || x.q_up != a[0].q_up || x.s_up != a[0].s_up || (x.q_down && !x.s_down) ||
-            (x.q_up && !x.s_up) || x.w_norm != a[0].w_norm || x.gate_ema != a[0].gate_ema || x.eps != a[0].eps ||
-            x.est_norm != a[0].est_norm || x.est_gates != a[0].est_gates || (x.est_norm && (!x.est_gates || !x.est))) {
-            refuse("fused_gr_read_multi: invalid arguments for token %d", t);
-        }
+        if (const char* lacks = token_problem(a[t])) refuse("fused_gr_read_multi: token %d needs %s", t, lacks);
+        if (!same_weights(a[t], a[0]))
+            refuse("fused_gr_read_multi: token %d's weights, gate_ema, eps, est_norm or est_gates are not token 0's",
+                   t);
     }
     lamina::core::with_shape(shape, [&](auto sh) { read_multi<sh>(n_tok, m, scratch, (cudaStream_t) stream); });
     const cudaError_t e = cudaGetLastError();
@@ -671,7 +683,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* 
 
 void fused_gr_read_tokens(const FusedGrArgs& first, int n_tok, float* scratch, void* stream, int shape) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || shape < 0 || shape >= lamina::core::kShapeCount) {
-        refuse("fused_gr_read_tokens: invalid arguments");
+        refuse("fused_gr_read_tokens: 1..%d tokens and a compiled shape", kFusedGrMaxT);
     }
     const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
     const int64_t N = g.n_embd, HC = g.hc;

@@ -112,7 +112,7 @@ void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream
 /// its formats (Q8_0 or Q8_1).
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
 /// y = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of
-/// `rows` rows of `width` floats, bitwise hadamard_rotate; x and y
+/// `rows` rows of `width` floats (a multiple of 128), bitwise hadamard_rotate; x and y
 /// may be the same.  `signs`: `width` floats on this device, or null.
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream);
 /// The same in place on FP16 rows: FP32 arithmetic, rounded once on the store.

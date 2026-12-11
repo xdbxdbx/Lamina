@@ -16,6 +16,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "q8_1_il.cuh"
 #include "vecdotq.cuh"
 
@@ -23,12 +24,11 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace lamina::kernels {
 namespace {
+static_assert(kMmvqMaxCols <= 8, "a window's columns within mma's N");
 
 __device__ __forceinline__ void mma16(int (&c)[4], int a0, int a1, int b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -437,37 +437,32 @@ template <class F, int TM, int ST> constexpr int smem_of() {
 // The current card's SMs and the CTAs an SM holds of F's 1-tile, 2-stage kernel and its held one (per device: a split
 // runs these on two)
 struct Fit {
-    int sms = 0, own = 0, held = 0;
+    int own = 0, held = 0;   // the CTAs the card runs at once of the 1-tile, 2-stage kernel and of the held one
+    bool operator==(const Fit& o) const { return own == o.own && held == o.held; }
 };
 template <class F> Fit fit_of() {
-    static std::mutex mu;
-    static std::unordered_map<int, Fit> of;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const std::lock_guard<std::mutex> lock(mu);
-    const auto [it, fresh] = of.try_emplace(dev);
-    if (fresh) {
-        Fit& f = it->second;
+    static PerDevice<Fit> of_device;
+    return of_device.get("native_mma", [](int) {
         constexpr int smem = smem_of<F, 1, 2>();
-        if (cudaDeviceGetAttribute(&f.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.own, native_mma_kernel<F, 1, 2>, F::UPT * 32, smem) !=
+        int own = 0, held = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&own, native_mma_kernel<F, 1, 2>, F::UPT * 32, smem) !=
                 cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.held, native_mma_held_kernel<F>, F::UPT * 32, smem) !=
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&held, native_mma_held_kernel<F>, F::UPT * 32, smem) !=
                 cudaSuccess) {
             (void) cudaGetLastError();
-            f = Fit{};
+            return Fit{};   // (not kept: asked again the next time)
         }
-    }
-    return it->second;
+        const int sms = device_sms("native_mma");
+        return Fit{own * sms, held * sms};
+    });
 }
 // Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run held in at most two thirds of its own waves: there the held one
 // is sooner (320 CTAs on a card of 70 SMs at 4 an SM, 2 waves to 1, ~15%; Q5_K's 768-800 on 82 SMs, 3 to 2, 4-14%),
 // where it saves one of 4-6 from 3% sooner to 8% later, so the compiler's own allocation
 template <class F> bool held_pays(int ctas) {
     const Fit f = fit_of<F>();
-    if (f.sms <= 0 || f.own <= 0 || f.held <= f.own) return false;
-    const int own = f.own * f.sms, held = f.held * f.sms;
-    return 3 * ((ctas + held - 1) / held) <= 2 * ((ctas + own - 1) / own);
+    if (f.own <= 0 || f.held <= f.own) return false;
+    return 3 * ((ctas + f.held - 1) / f.held) <= 2 * ((ctas + f.own - 1) / f.own);
 }
 
 template <class F, int TM, int ST>

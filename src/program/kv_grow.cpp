@@ -362,14 +362,14 @@ bool KvGrow::trim(int owner, int64_t want) {
 
 KvGrow::Grow KvGrow::fit(int owner, int64_t n, int64_t live, std::string& why, uint64_t keep) {
     if (!on) return Grow::Grown;
-    const int64_t cells = cells_of(owner);
-    if (n + 256 > cells) {
+    const int64_t held = cells_of(owner);
+    if (n + 256 > held) {
         short_ = 0;
         const Grow g = grow(owner, n + 256, keep);
         if (g == Grow::Fault) why = "the K/V cannot grow to this prompt: moving the experts for it failed";
         return g;
     }
-    if (cells >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
+    if (held >= std::max<int64_t>(step, (n + 256 + step - 1) / step * step) + 2 * step) {
         // never below the live sequence: the prompt cache may stash all of its cells next
         if (++short_ >= 2 && !trim(owner, std::max<int64_t>(n, live) + 256)) {
             why = "the K/V could not give its VRAM back to the expert cache";

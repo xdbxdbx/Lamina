@@ -1304,8 +1304,17 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff, bool rotated) {
                                                                                      // in floats, after it
 }
 
+namespace {
+// a width the rotation's kernels take: whole blocks
+void check_hadamard_width(const char* fn, int64_t width) {
+    if (width <= 0 || width % cpu::kHadamardBlock != 0)
+        refuse("%s: a width of %lld, not whole blocks of %d", fn, (long long) width, cpu::kHadamardBlock);
+}
+}   // namespace
+
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
+    check_hadamard_width("hadamard_rows", width);
     const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
     hadamard_rows_kernel<float><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
         x, y, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
@@ -1314,38 +1323,49 @@ void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const 
 
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream) {
     if (rows <= 0) return;
+    check_hadamard_width("hadamard_rows_f16", width);
     const unsigned blocks = (unsigned) ((rows * (width / cpu::kHadamardBlock) + (kHadRows - 1)) / kHadRows);
     hadamard_rows_kernel<__half><<<blocks, kHadRows * 32, 0, (cudaStream_t) stream>>>(
         (const __half*) x, (__half*) x, signs, 1.0f / std::sqrt((float) cpu::kHadamardBlock), rows, width);
     check("hadamard_rows_f16");
 }
 
-void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
-                           int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,
-                           void* stream) {
-    if (cap_groups <= 0 || cap_entries <= 0) return;
-    // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
-    const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
-    if (!q8_1 &&
-        (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 || L.scale_off != 0)) {
-        refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
-               L.d_act, L.gu_type, L.d_type, L.act);
+namespace {
+// native_expert_grouped's launches: its refusals, then a member a path (the interleaved activations; the
+// Hadamard-folded experts; else gate/up, then down)
+struct Grouped {
+    const NativeExpertLayout& L;
+    const unsigned long long* grp_ptr;
+    const int32_t *grp_start, *n_groups, *ent_dst, *ent_tok;
+    int64_t cap_groups, cap_entries;
+    const void* x_q8_1;
+    int64_t x_stride;
+    void* scratch;
+    float* out;
+    cudaStream_t s;
+    const block_q8_1* X = (const block_q8_1*) x_q8_1;
+    block_q8_1* hq = (block_q8_1*) scratch;                             // the hidden rows' q8_1
+    dim3 ggu = dim3((unsigned) (L.n_ff / 32), (unsigned) cap_groups);   // the gate/up kernels' grid
+
+    void validate() const {
+        // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
+        const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
+        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 ||
+                      L.scale_off != 0)) {
+            refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
+                   L.d_act, L.gu_type, L.d_type, L.act);
+        }
+        if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
+            refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
+                   (long long) L.n_ff, (long long) L.n_embd);
+        }
+        // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
+        if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
+            refuse("native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld", (long long) x_stride,
+                   (long long) (L.n_embd / 32) * kQ8_1Bytes);
+        }
     }
-    if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
-        refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
-               (long long) L.n_ff, (long long) L.n_embd);
-    }
-    // the Q8_1 kernels read their rows unpadded (n_embd / 32 blocks of 36 bytes); only the Q8_K ones take x_stride
-    if (L.gu_act != GgmlType::Q8_K && x_stride != (L.n_embd / 32) * kQ8_1Bytes) {
-        refuse("native_expert_grouped: q8_1 rows of %lld bytes, the kernels read %lld", (long long) x_stride,
-               (long long) (L.n_embd / 32) * kQ8_1Bytes);
-    }
-    cudaStream_t s = (cudaStream_t) stream;
-    auto* hq = (block_q8_1*) scratch;
-    const auto* X = (const block_q8_1*) x_q8_1;
-    const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-    if (L.x_il) {
+    void interleaved() const {
         if (!il_fits(L)) {
             refuse("native_expert_grouped: interleaved activations for a layout without their kernels");
         }
@@ -1365,15 +1385,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             native_down_il_kernel<IL_DOWN_G, IL_DOWN_NS, 2>
                 <<<gdi, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/down");
-        return;
     }
-    if (L.had_block > 0) {   // Hadamard-folded: the trellis formats, at the geometry their kernels take
+    // the trellis formats, at the geometry their kernels take
+    void folded() const {
         if (L.had_block != cpu::kHadamardBlock || L.n_embd != kSubWide.n_embd || L.n_ff != kSubWide.n_ff) {
             refuse("native_expert_grouped: a rotation of %d over %lld x %lld (the folded kernels take Flash-Next's "
                    "%d over %lld x %lld alone)",
                    L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock,
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
+        if (L.act != 0 || L.scale_off != 0)
+            refuse("native_expert_grouped: the folded kernels take SwiGLU without per-expert scales (act %d, scales "
+                   "at %zu)",
+                   L.act, L.scale_off);
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);
@@ -1392,74 +1416,93 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         switch (L.d_type) { LAMINA_TQP_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
 #undef LAMINA_DOWN_H
         check("native_expert_grouped/down");
-        return;
+        // clang-format on
     }
-    // clang-format on
-    if (L.gu_act == GgmlType::Q8_K) {
-        switch (L.gu_type) {
-            case GgmlType::Q4_K:
-                native_gus_contract_kernel<GgmlType::Q4_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
-                    grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
-                break;
-            case GgmlType::Q5_K:
-                native_gus_contract_kernel<GgmlType::Q5_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
-                    grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
-                break;
-            default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
-        }
-    } else if (const int ns = gu_sub_ns(L); ns > 0) {
-        if (L.gu_type == GgmlType::IQ3_S && ns == 80 && rtx50())
-            native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
-                <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
-        else switch (L.gu_type) {
-            // clang-format off
+    void gate_up() const {
+        if (L.gu_act == GgmlType::Q8_K) {
+            switch (L.gu_type) {
+                case GgmlType::Q4_K:
+                    native_gus_contract_kernel<GgmlType::Q4_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
+                        grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
+                    break;
+                case GgmlType::Q5_K:
+                    native_gus_contract_kernel<GgmlType::Q5_K><<<ggu, GUS_WARPS * 32, 0, s>>>(
+                        grp_ptr, grp_start, n_groups, ent_tok, x_q8_1, x_stride, L, scratch);
+                    break;
+                default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
+            }
+        } else if (const int ns = gu_sub_ns(L); ns > 0) {
+            if (L.gu_type == GgmlType::IQ3_S && ns == 80 && rtx50())
+                native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
+                    <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else switch (L.gu_type) {
+                // clang-format off
 #define LAMINA_GU_SUB(T) case T: if (ns == 80) native_gus_sub_kernel<T, 80><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
-                                 else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
+                                     else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
 #undef LAMINA_GU_SUB
+            }
+            // clang-format on
+        } else switch (L.gu_type) {
+            // clang-format off
+#define LAMINA_GU(T) case T: native_gus_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            LAMINA_FMTS(LAMINA_GU)
+#undef LAMINA_GU
+            default: refuse("native_expert_grouped: gate/up type %d", L.gu_type);
         }
         // clang-format on
-    } else switch (L.gu_type) {
-        // clang-format off
-#define LAMINA_GU(T) case T: native_gus_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-        LAMINA_FMTS(LAMINA_GU)
-#undef LAMINA_GU
-        default: refuse("native_expert_grouped: gate/up type %d", L.gu_type);
     }
-    // clang-format on
-    check("native_expert_grouped/gu");
-    const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
-    if (L.d_act == GgmlType::Q8_0 && L.d_type == GgmlType::Q8_0) {
-        native_down_contract_kernel<GgmlType::Q8_0>
-            <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
-        native_down_contract_kernel<GgmlType::Q5_1>
-            <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-    } else if (const int G = down_sub_g(L); G > 0) {
-        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
-        const bool wide = L.n_ff == kSubWide.n_ff;
-        if (L.d_type == GgmlType::IQ4_NL && wide)
-            native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 40>
-                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else if (L.d_type == GgmlType::IQ4_NL)
-            native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 32>
-                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else if (wide)
-            native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 20>
-                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else
-            native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 16>
-                <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    } else {
-        switch (L.d_type) {
-            // clang-format off
+    void down() const {
+        const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
+        if (L.d_act == GgmlType::Q8_0 && L.d_type == GgmlType::Q8_0) {
+            native_down_contract_kernel<GgmlType::Q8_0>
+                <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
+        } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
+            native_down_contract_kernel<GgmlType::Q5_1>
+                <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
+        } else if (const int G = down_sub_g(L); G > 0) {
+            const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
+            const bool wide = L.n_ff == kSubWide.n_ff;
+            if (L.d_type == GgmlType::IQ4_NL && wide)
+                native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 40>
+                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (L.d_type == GgmlType::IQ4_NL)
+                native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 32>
+                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else if (wide)
+                native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 20>
+                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else
+                native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 16>
+                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else {
+            switch (L.d_type) {
+                // clang-format off
 #define LAMINA_DOWN(T) case T: native_down_kernel<T><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        LAMINA_FMTS(LAMINA_DOWN)
+                LAMINA_FMTS(LAMINA_DOWN)
 #undef LAMINA_DOWN
-        default: refuse("native_expert_grouped: down type %d", L.d_type);
+                default: refuse("native_expert_grouped: down type %d", L.d_type);
+                    // clang-format on
+            }
+        }
     }
-        // clang-format on
-    }
+};
+}   // namespace
+
+void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                           int64_t cap_entries, const void* x_q8_1, int64_t x_stride, void* scratch, float* out,
+                           void* stream) {
+    if (cap_groups <= 0 || cap_entries <= 0) return;
+    const auto s = (cudaStream_t) stream;
+    const Grouped g{L,           grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups,
+                    cap_entries, x_q8_1,  x_stride,  scratch,  out,     s};
+    g.validate();
+    if (L.x_il) return g.interleaved();
+    if (L.had_block > 0) return g.folded();
+    g.gate_up();
+    check("native_expert_grouped/gu");
+    g.down();
     check("native_expert_grouped/down");
 }
 

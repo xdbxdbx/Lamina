@@ -237,8 +237,10 @@ when that conversation goes on alone its drafts are weak until the layer has cau
 Each session's K/V grows with its own conversation, all of them inside one pool (`--kv-pool-tokens`, all lanes
 together; by default what one stream can reach), each up to `--max-context`, so one lane can reach the whole context
 in a pool smaller than all of them at once. When the pool is full, the idle conversations give way, the oldest first;
-a new request the pool still cannot back is refused (503, `kv_pool_full`, with Retry-After) and nothing else changes,
-as when the GPU has no VRAM left for its K/V because another program holds it (503, `kv_no_vram`);
+a new request the pool still cannot back is refused (503, `kv_pool_full`, with Retry-After) and nothing else changes.
+When the GPU has no VRAM left for its K/V because another program holds it, the request is refused too (503,
+`kv_no_vram`), but the idle conversations that gave way for it stay dropped, and the expert slots it took come back
+only when the K/V next shrinks;
 a request it cannot back further (a lane's window, a request's own windows) ends alone, as `"length"`
 (`"truncated": true`), its conversation dropped and its K/V back to the others. When the engine
 stops, the server starts it again.
@@ -276,6 +278,7 @@ conversation its attention layers' K and V besides; a prompt's end is kept with 
 reads nothing. With the config's
 `parallel` it runs several requests at once on one GPU, each in a session of its own: a session holds a conversation
 with its checkpoints, a request runs in the session that holds its conversation (a new one in the session that
-holds nothing, else the one used longest ago, whose conversation is parked), and a conversation that shares its
+holds nothing, else the one used longest ago, whose conversation is parked, whatever its size, as on every engine;
+with the prompt cache off, the same session, read afresh), and a conversation that shares its
 start with one in another session copies that start's K and V from there on the GPU
 ([SETUP.md](SETUP.md#qwen36-35b-a3b-and-qwen38-27b)).

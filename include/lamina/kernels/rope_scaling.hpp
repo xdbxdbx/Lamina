@@ -40,10 +40,11 @@ namespace lamina::kernels {
 
 enum class RopeScalingType { None, Linear, YaRN };
 
-/// The float32 constants the rope kernels take (`rope_scaled_angle`'s arguments).  The defaults are
-/// the identity: freq_scale 1, no correction, magnitude 1 - with them the helper computes `cosf(theta) * 1.0f`
-/// on `1.0f * theta`, which is the unscaled `cosf(theta)` bit for bit.
+/// The float32 constants the rope kernels take: the angle's step `theta_scale` and `rope_scaled_angle`'s arguments.
+/// Those default to the identity: freq_scale 1, no correction, magnitude 1 - with them the helper computes
+/// `cosf(theta) * 1.0f` on `1.0f * theta`, which is the unscaled `cosf(theta)` bit for bit.
 struct RopeKernelArgs {
+    float theta_scale = 0.0f;   ///< freq_base^(-2 / n_rot): pair i turns by position * theta_scale^i
     float freq_scale = 1.0f;
     float corr_low = 0.0f;
     float corr_high = 0.0f;
@@ -90,11 +91,13 @@ struct RopeScaling {
         out[1] = end > (float) (n_rot - 1) ? (float) (n_rot - 1) : end;
     }
 
-    /// The rope kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold, so an
-    /// unscaled run computes the unscaled rotation exactly.  Linear/YaRN: ggml's `rope_yarn`
-    /// arguments (`attn_factor` is the raw knob; the helper applies the log term when correcting).
+    /// The rope kernels' constants: theta_scale in the host's float powf, as ggml computes it before its kernels'
+    /// powf; `none` the identity scaling WHATEVER the other knobs hold, so an unscaled run computes the unscaled
+    /// rotation exactly.  Linear/YaRN: ggml's `rope_yarn` arguments (`attn_factor` is the raw knob; the helper
+    /// applies the log term when correcting).
     RopeKernelArgs kernel_args(int n_rot) const {
         RopeKernelArgs a;
+        a.theta_scale = std::pow((float) freq_base, -2.0f / (float) n_rot);
         if (type == RopeScalingType::None) return a;
         float cd[2];
         corr_dims(n_rot, cd);

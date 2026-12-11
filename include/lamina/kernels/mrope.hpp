@@ -55,12 +55,11 @@ __device__ __forceinline__ int mrope_pos(const int32_t* tab, int pos, int pair) 
     return tab ? __ldg(tab + (size_t) pos * 3 + pair % 3) : pos;
 }
 /// The rotation's cos and sin for `pair` at rotary position `p`, the angle in FP32 as llama.cpp's: unscaled,
-/// p * theta_scale^pair through cosf / sinf; SCALED, rope_scaled_angle with `k`.  The fast-math files (decode) take
+/// p * k.theta_scale^pair through cosf / sinf; SCALED, rope_scaled_angle with `k`.  The fast-math files (decode) take
 /// the approximate cosf / sinf, the prompt path the precise ones.
 template <bool SCALED>
-__device__ __forceinline__ void rope_cs(const RopeKernelArgs& k, float theta_scale, int p, int pair, float& c,
-                                        float& s) {
-    const float theta = p * powf(theta_scale, float(pair));
+__device__ __forceinline__ void rope_cs(const RopeKernelArgs& k, int p, int pair, float& c, float& s) {
+    const float theta = p * powf(k.theta_scale, float(pair));
     if constexpr (!SCALED) {
         c = cosf(theta);
         s = sinf(theta);

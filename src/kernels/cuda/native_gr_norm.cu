@@ -50,16 +50,8 @@ __global__ void weighted_rms_norm(const float* __restrict__ input, const float* 
         partial += value * value;
     }
 
-    // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
-    // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     __shared__ float sums[32];
-    partial = warp_sum(partial);
-    const int lane = tid % 32;
-    if (lane == 0) sums[tid / 32] = partial;
-    __syncthreads();
-    partial = 0.0f;
-    if (lane < BlockSize / 32) partial = sums[lane];
-    partial = warp_sum(partial);
+    partial = block_reduce_sum<BlockSize>(partial, sums);
 
     const float mean = partial / n_cols;
     const float scale = rsqrtf(mean + epsilon);

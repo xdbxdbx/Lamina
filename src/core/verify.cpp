@@ -287,6 +287,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 bool Verifier::check(std::string& err) const {
     const ModelGeometry& g = *g_;
     static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::cpu::MAXT, "the CPU's experts take a whole window");
+    static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::PleTable::kAheadSlots,
+                  "a window's PLE rows read ahead, a token a slot");
     if (max_t_ < 2 || max_t_ > lamina::kernels::kVerifyMaxT) {
         err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
