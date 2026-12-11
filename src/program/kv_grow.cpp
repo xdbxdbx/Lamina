@@ -95,10 +95,9 @@ bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t ma
                 kv_pool_bound(bound, kv_pool_cap(lamina::core::qsa_kv_elastic_chunks(pool_tokens + 64, -1), others));
         }
         if (lamina::core::qsa_kv_elastic_chunks(0) > lamina::core::qsa_kv_elastic_chunks(0, -1) || pool_tokens > 0)
-            std::fprintf(
-                stderr, "lamina serve: the K/V pool: %.2f GiB for the session and its lanes together (%lld chunks%s)\n",
-                (double) bound * (double) lamina::core::vmm_granularity() / kGiB, (long long) bound,
-                pool_tokens > 0 ? ", --kv-pool-tokens" : "");
+            std::fprintf(stderr, "lamina serve: the K/V pool: %.2f GiB for every session together (%lld chunks%s)\n",
+                         (double) bound * (double) lamina::core::vmm_granularity() / kGiB, (long long) bound,
+                         pool_tokens > 0 ? ", --kv-pool-tokens" : "");
         std::fprintf(stderr,
                      "lamina serve: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert cache "
                      "(%lld slots) gives the K/V room below slot %lld as the context grows\n",
