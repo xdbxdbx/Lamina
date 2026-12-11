@@ -603,6 +603,30 @@ int main() {
         CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11, 12, 13}) && slots.alive());
         slots.close();
     }
+    {   //    a promoted request the pool cannot back ends with the finish pool, never a refusal after its tokens
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        r1.start(slots, {1, 2, 3}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2,3");
+        say("T 10\n");
+        CHECK(wait_for([&] { return r1.got() == 1; }));
+        r2.start(slots, {4, 5}, 4);
+        CHECK(wait_for([&] { return slots.admission().first == 1; }));
+        say("T 11\n");
+        CHECK(wait_heard("STOP") == "STOP");
+        P::print_done({2, 3, 1.0, 2.0, "cancel", 0, 0, 0, 0, 0, 3});
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 6 1,2,3,10,11");
+        say("ERR kv_pool_full: the lanes' conversations hold the pool\n");
+        r1.th.join();
+        CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11}) && r1.fig.finish == "pool");
+        CHECK(wait_heard("GEN 4 ") == "GEN 4 4,5");   // (alone now: the solo path)
+        say("T 20\n");
+        P::print_done({1, 2, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 2});
+        r2.th.join();
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20}) && slots.alive());
+        slots.close();
+    }
     {   //    a solo leg the pool ended (finish pool) ends the request: never continued in a slot
         g_heard.clear();
         lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
