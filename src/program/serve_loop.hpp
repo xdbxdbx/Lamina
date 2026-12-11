@@ -298,7 +298,7 @@ private:
     int32_t* d_hist = nullptr;
     lamina::program::BiasRow bias_row;   // a request's logit_bias, the row the verifier's sampling adds
     int64_t rounds = 0;
-    const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
+    const int W = o.max_window();   // the widest window: the draft layer's, prompt lookup's or the lanes'
     /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
     std::optional<lamina::spec::SuffixDrafter> lookup;
     std::vector<int32_t> ids32;

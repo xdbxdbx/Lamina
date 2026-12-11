@@ -625,10 +625,10 @@ int ServeLoop::request(const std::string& line) {
     // The session is planned first, nothing moved: the elastic K/V makes room for the prompt there (KvGrow::fit),
     // within the pool, where the idle conversations give way, the oldest first, never this session's.  The one it
     // copies its start from keeps its conversation, but an idle one only at first: where the pool cannot back the
-    // prompt beside it, it may give way too, and the request is planned again from the best start left.  A prompt
-    // the pool still cannot back is refused (kv_pool_full), and nothing gave way.
+    // prompt beside it, it may give way too, and the request is planned again from the best start left, in the session
+    // the room was made in.  A prompt the pool still cannot back is refused (kv_pool_full), and nothing gave way.
     lamina::core::Start plan;
-    for (int tries = 0;; ++tries) {
+    for (int tries = 0; tries < 2; ++tries) {
         plan = pcache->plan(rq.ids, req_imgs, 0, busy());
         if (plan.session < 0) {   // (the server's view of its slots and this one differ: it tries again)
             serve_print("ERR every session decodes (--batch %d)\n", n_lanes());
@@ -655,14 +655,14 @@ int ServeLoop::request(const std::string& line) {
             return 0;
         }
         if (room == KvGrow::Grow::Short && tries == 0 && idle_lender) continue;   // (the lender may give way now)
-        if (room == KvGrow::Grow::Short || tries > 3) {   // (a plan that kept changing: refused as full)
+        if (room == KvGrow::Grow::Short) {
             pool_full(rq.n);
             return 0;
         }
-        if (tries == 0) break;
-        // a lender that gave way changed the plan: planned again, and room made there
-        const lamina::core::Start again = pcache->plan(rq.ids, req_imgs, 0, busy());
-        if (again.session == plan.session && again.kind == plan.kind && again.from == plan.from) break;
+        // where the lender gave way, the best start left: into this session, which holds the room (every other one
+        // only lends, as a busy one)
+        if (tries == 1) plan = pcache->plan(rq.ids, req_imgs, 0, busy() | ~((uint64_t) 1 << plan.session));
+        break;
     }
     rq.track = pcache->enabled();
     rq.reuse = pcache->begin(rq.ids, req_imgs, 0, busy(), &rq.sess, &plan);
@@ -1343,11 +1343,10 @@ void ServeLoop::to_lane(Request& rq) {
     ln.p = dr.p;
     ln.x = dr.x;
     ln.drafts.assign((size_t) W, 0);
-    // the first window's drafts (prompt lookup's, else the draft layer's) are the lane's first proposals
-    const std::vector<int32_t>& d = dr.lk > 0 ? dr.ldrafts : dr.drafts;
-    ln.kept = dr.lk > 0 ? dr.lk : use_mtp ? dr.kept : 0;
-    ln.kept = std::min(ln.kept, W - 1);
-    for (int i = 0; i < ln.kept; ++i) ln.drafts[(size_t) i] = d[(size_t) i];
+    // the draft layer's drafts of the request's last window are the lane's first proposals; a lane drafts with the
+    // layer alone, so a window prompt lookup drafted hands none on
+    ln.kept = use_mtp && dr.lk == 0 ? std::min(dr.kept, W - 1) : 0;
+    for (int i = 0; i < ln.kept; ++i) ln.drafts[(size_t) i] = dr.drafts[(size_t) i];
     ln.produced = dr.produced;
     ln.max_new = rq.max_new;
     ln.sp = rq.sp;
