@@ -82,9 +82,10 @@ public:
     /// saying what it keeps (a path's own words after "per conversation" and after "the conversations requests
     /// replace": `per_conversation`, `per_park`), the disk tier (open_disk).
     void open(const CacheOptions& o, const std::string& per_conversation = {}, const std::string& per_park = {});
-    /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
-    /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
-    std::function<bool(int64_t cells)> ensure_kv;
+    /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from session `session`'s device
+    /// state (a parked conversation's restore, a conversation's park, a start copied from session `lender`; -1: none),
+    /// so its pools can grow to hold them first.  false: no room.
+    std::function<bool(int session, int64_t cells, int lender)> ensure_kv;
     /// --ram-reserve-mib: the RAM the parked conversations may still take, the system's available RAM less the
     /// reserve (negative when it is below it; ConversationCache::kNoRamLimit when it cannot be read).  Unset: only
     /// the park's budget limits them.  The pinned expert arena is not swappable, so with the park's budget beside it
@@ -140,13 +141,6 @@ public:
     /// Session `s` was used now (a request that decoded in it ended): of sessions that hold as much, a new
     /// conversation takes the one used longest ago.
     void touch(int s);
-    /// Between requests: the selected session's conversation leaves it, parked whole where the park takes it (its
-    /// cells, its checkpoints and one at its end), and the session holds none (the engine's elastic K/V then gives its
-    /// cells to another session).
-    void park_live();
-    /// Between requests, the selected session holding none: it holds `tokens` now (no pictures, tag 0), a conversation
-    /// the engine moved into its state from another session, to be continued (or parked: park_live).
-    void adopt_live(const std::vector<int64_t>& tokens);
     /// A buffer for the checkpoint a prompt run fills as it goes (prefill::Prefill::set_checkpoint), where the cache
     /// has a pinned one to give (else null: checkpoint() copies at the end).  checkpoint() takes it; one it does not
     /// goes back at the next prepare(), begin() or clear(), once the engine's copies have ended (kv_settle: one whose

@@ -82,6 +82,10 @@ inline constexpr const char* kFinishPool = "pool";
 /// An ERR's first word when the elastic K/V's pool cannot back a new request's prompt (Flash-Next): nothing changed,
 /// the engine goes on; lamina answers 503 with Retry-After and this code
 inline constexpr std::string_view kKvPoolFull = "kv_pool_full";
+/// An ERR's first word when the driver has no VRAM for the K/V the pool would back (another program took it): nothing
+/// changed, the engine goes on; lamina answers 503 with this code (not kKvPoolFull: waiting for a request to end
+/// frees none of it)
+inline constexpr std::string_view kKvNoVram = "kv_no_vram";
 
 /// `line` is a `verb` line with fields: the verb, a space, the rest
 constexpr bool has_fields(std::string_view line, std::string_view verb) {

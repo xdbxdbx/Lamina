@@ -160,8 +160,10 @@ sizes and limits: [PARAMETERS.md](PARAMETERS.md#the-prompt-cache).
 - **A full K/V pool** (Qwen4-35B-A3B and Qwen3.8-Flash-Next with `parallel`): the sessions share one pool of K/V. A
   request whose prompt it cannot back, once idle conversations have given way, is answered 503 with `Retry-After: 10`
   and the error code `kv_pool_full` (once a stream has started, its error event carries the code; Anthropic's type is
-  `overloaded_error`). A decoding request it cannot back ends as `"length"` with `"truncated": true` (llama.cpp's
-  field) while the others go on.
+  `overloaded_error`); where the GPU has no VRAM left for that K/V (another program holds it) the code is
+  `kv_no_vram`, with `Retry-After: 15`. A decoding request it cannot back, or a reply whose later pass (a thinking
+  budget's wrap-up) it refuses after text went out, ends as `"length"` with `"truncated": true` (llama.cpp's field)
+  while the others go on.
 - **Guards**: a reply that repeats one token 256 times ends as `"length"`; a verify window whose logits are not finite
   emits nothing, the engine drops its cached state and the server retries the request once if nothing was sent yet; a
   request the engine stays silent on for 300 s ends. The model writes `<|im_end|>` and `<|endoftext|>` as the one token

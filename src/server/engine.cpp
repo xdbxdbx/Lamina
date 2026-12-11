@@ -769,6 +769,8 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
 
 void throw_engine_err(const std::string& words) {
     if (words.rfind(proto::kKvPoolFull, 0) == 0) throw GpuBusy(words, kKvPoolRetryS, std::string(proto::kKvPoolFull));
+    // (the driver out of VRAM for the K/V: another program holds it, which no request's end frees)
+    if (words.rfind(proto::kKvNoVram, 0) == 0) throw GpuBusy(words, kGpuBusyRetryS, std::string(proto::kKvNoVram));
     throw EngineError(words);
 }
 
@@ -779,17 +781,23 @@ MockEngine::MockEngine(const Tokenizer& tok, std::vector<std::string> scripts, i
     max_context_ = known_ctx_ = max_context;
     const std::vector<int32_t> end = tok.encode(kImEnd, true);
     for (const auto& s : scripts) {
-        std::vector<int32_t> ids = tok.encode(s, true);
-        ids.insert(ids.end(), end.begin(), end.end());
-        scripts_.push_back(std::move(ids));
+        Script x;
+        if (s.rfind("ERR ", 0) == 0) {
+            x.err = s.substr(4);
+        } else {
+            x.pool = s.rfind("POOL|", 0) == 0;
+            x.ids = tok.encode(x.pool ? s.substr(5) : s, true);
+            if (!x.pool) x.ids.insert(x.ids.end(), end.begin(), end.end());   // (a cut answer has no end)
+        }
+        scripts_.push_back(std::move(x));
     }
-    if (scripts_.empty()) scripts_.push_back(end);
+    if (scripts_.empty()) scripts_.push_back({end, {}, false});
 }
 
 void MockEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, const json&, Cancel& cancel,
                           const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                           const std::function<bool()>&) {
-    std::vector<int32_t> script;
+    Script script;
     {
         std::lock_guard<std::mutex> lk(mu_);
         last_prompt = ids;
@@ -801,10 +809,17 @@ void MockEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, cons
     }
     held.reset();
     drained.clear();
-    for (int64_t k = 0; k < max_new && k < (int64_t) script.size(); ++k) {
+    if (!script.err.empty()) throw_engine_err(script.err);
+    for (int64_t k = 0; k < max_new && k < (int64_t) script.ids.size(); ++k) {
         if (cancel.is_set()) return;
         if (delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(delay_));
-        if (!on_token(script[(size_t) k])) return;
+        if (!on_token(script.ids[(size_t) k])) return;
+    }
+    if (script.pool) {   // the finish a full K/V pool gives, as a DONE line says it
+        last = DoneFigures{};
+        last.finish = proto::kFinishPool;
+        last.generated = (int64_t) std::min<size_t>((size_t) max_new, script.ids.size());
+        ++dones;
     }
 }
 

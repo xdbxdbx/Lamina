@@ -3,8 +3,8 @@
 //   1. room enough: nobody gives;
 //   2. the cells past the conversations first, the holder used longest ago first, then whole conversations in the
 //      same order, no more than the need;
-//   3. holders that decode (or are continued from) and the one that grows never give; the engine's session gives only
-//      its cells past its conversation;
+//   3. the holders as the serve loop builds them (kv_pool_holders): sessions that decode, or that the request keeps
+//      (its own, its lender), and the one that grows never give;
 //   4. all of them together short: nothing gives;
 //   5. the bound: the room, or --kv-pool-tokens' cap where lower; the cap refused below one context; the default and
 //      the cap's meaning.
@@ -17,9 +17,11 @@ using lamina::program::kv_pool_bound;
 using lamina::program::kv_pool_cap;
 using lamina::program::kv_pool_default;
 using lamina::program::kv_pool_give_way;
+using lamina::program::kv_pool_holders;
 using lamina::program::kv_pool_tokens_refusal;
 using lamina::program::KvGive;
 using lamina::program::KvHolder;
+using lamina::program::KvSession;
 
 namespace {
 
@@ -46,44 +48,44 @@ int64_t freed(const std::vector<KvGive>& g) {
 }   // namespace
 
 int main() {
-    // the engine's session (-1) and three lanes: what each maps, its least, its conversation, busy, last use
-    const std::vector<KvHolder> h = {
-        {-1, 40, 10, 30, false, true, 5},   // 10 past its conversation of 20, which it keeps
-        {0, 50, 10, 50, false, false, 2},   // nothing past it, a conversation of 40, used longest ago
-        {1, 30, 10, 12, false, false, 3},   // 18 past it, a conversation of 2
-        {2, 90, 10, 90, true, false, 1},    // decodes
+    // four sessions: what each maps, its least, its conversation's chunks, whether it decodes, its last use
+    const std::vector<KvSession> sessions = {
+        {40, 10, 30, false, 5},   // 10 past its conversation of 20
+        {50, 10, 50, false, 2},   // nothing past it, a conversation of 40, used longest ago
+        {30, 10, 12, false, 3},   // 18 past it, a conversation of 2
+        {90, 10, 90, true, 1},    // decodes
     };
+    const std::vector<KvHolder> h = kv_pool_holders(sessions, 0);
     std::vector<KvGive> out;
 
     std::printf("1. room enough\n");
-    check(kv_pool_give_way(h, 0, 2, out) && out.empty(), "no need: nobody gives");
+    check(kv_pool_give_way(h, 0, 3, out) && out.empty(), "no need: nobody gives");
 
     std::printf("2. the order\n");
-    check(kv_pool_give_way(h, 5, 2, out) && same(out, {{1, false, 18}}),
+    check(kv_pool_give_way(h, 5, 3, out) && same(out, {{2, false, 18}}),
           "the cells past a conversation, the least recently used holder with any first");
-    check(kv_pool_give_way(h, 20, 2, out) && same(out, {{1, false, 18}, {-1, false, 10}}),
+    check(kv_pool_give_way(h, 20, 3, out) && same(out, {{2, false, 18}, {0, false, 10}}),
           "then the next one's: no conversation goes while cells past them are left");
-    check(kv_pool_give_way(h, 29, 2, out) && same(out, {{1, false, 18}, {-1, false, 10}, {0, true, 40}}),
+    check(kv_pool_give_way(h, 29, 3, out) && same(out, {{2, false, 18}, {0, false, 10}, {1, true, 40}}),
           "then whole conversations, the one used longest ago first");
-    check(kv_pool_give_way(h, 70, 2, out) &&
-              same(out, {{1, false, 18}, {-1, false, 10}, {0, true, 40}, {1, true, 2}}) && freed(out) >= 70,
-          "the next whole one only while the need is not covered, never the session's");
+    check(kv_pool_give_way(h, 70, 3, out) && same(out, {{2, false, 18}, {0, false, 10}, {1, true, 40}, {2, true, 2}}) &&
+              freed(out) >= 70,
+          "the next whole one only while the need is not covered");
 
     std::printf("3. who never gives\n");
-    check(kv_pool_give_way(h, 20, -1, out) && same(out, {{1, false, 18}, {0, true, 40}}),
-          "the one that grows (the session) gives nothing, nor does a decoding lane");
-    std::vector<KvHolder> h2 = h;
-    h2[1].busy = true;   // (the lane a request continues from)
-    check(kv_pool_give_way(h2, 30, 2, out) && same(out, {{1, false, 18}, {-1, false, 10}, {1, true, 2}}),
-          "a lane marked busy keeps its conversation");
+    check(kv_pool_give_way(h, 20, 0, out) && same(out, {{2, false, 18}, {1, true, 40}}),
+          "the session that grows gives nothing, nor does a decoding one");
+    check(kv_pool_give_way(kv_pool_holders(sessions, 1u << 1), 30, 3, out) &&
+              same(out, {{2, false, 18}, {0, false, 10}, {2, true, 2}}),
+          "a session the request keeps (its own, its lender) keeps its conversation");
 
     std::printf("4. too little in all\n");
-    check(!kv_pool_give_way(h, 71, 2, out) && out.empty(), "70 chunks could be given, 71 asked: nothing gives");
-    check(kv_pool_give_way(h, 70, 2, out) && freed(out) == 70, "70 asked: every chunk the givers can spare");
+    check(!kv_pool_give_way(h, 91, 3, out) && out.empty(), "90 chunks could be given, 91 asked: nothing gives");
+    check(kv_pool_give_way(h, 90, 3, out) && freed(out) == 90, "90 asked: every chunk the givers can spare");
 
     std::printf("5. the bound\n");
     check(kv_pool_default(300, 700) == 1000, "the default: what the pools hold and the room left");
-    check(kv_pool_cap(600, 40) == 640, "the cap: one session at N cells beside the others' least");
+    check(kv_pool_cap(600, 40) == 640, "the cap: N cells' K/V beside the others' least");
     check(kv_pool_bound(1000, 0) == 1000, "no --kv-pool-tokens: the room");
     check(kv_pool_bound(1000, 600) == 600 && kv_pool_bound(1000, 1500) == 1000, "the cap where lower");
     check(kv_pool_tokens_refusal(0, 262144).empty() && kv_pool_tokens_refusal(262144, 262144).empty(),

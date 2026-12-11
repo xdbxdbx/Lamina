@@ -176,7 +176,9 @@ private:
     bool lanes_active() const;
     /// One window over the lanes that decode (lane_plan.hpp's rows): their tokens out, their ends said.  0, or the
     /// run's exit code (its words said: the verifier failed)
-    int lane_window();
+    /// `hold`: the sessions that give nothing to the lanes' growth beside them (bit s: the request being read or
+    /// decoded in session s)
+    int lane_window(uint64_t hold);
     /// A prompt read beside decoding lanes (--batch-read-share, Strata's rule): after each run of the read, the lanes'
     /// windows go on until their time is share / (1 - share) of the run's, so they keep that share of the time
     struct ReadShare {
@@ -189,7 +191,7 @@ private:
     } read_share;
     /// The lanes' windows after a run of a prompt read, for their share of the time (ReadShare); at once when the last
     /// lane ends.  0, or lane_window's exit code
-    int lanes_beside_read();
+    int lanes_beside_read(uint64_t keep);
     /// BSTOP lines queued (applied: the lanes end at their next window)
     void poll_bstop();
     void lane_stop(int slot);
@@ -198,12 +200,10 @@ private:
     // ---- the K/V pool (KvGrow's bound): who gives way
     /// KvGrow's make_room: `need` chunks given by the sessions other than `self` that may give (kv_pool.hpp's rule,
     /// the oldest idle conversation first); false, nothing given: they cannot cover it
-    bool give_way(int self, int64_t need);
+    bool give_way(int self, int64_t need, uint64_t keep);
     /// `ERR kv_pool_full: ...` for a prompt of `n` tokens the pool cannot back
     void pool_full(int64_t n);
-    /// The sessions that do not give way: the running request's, and at its admission the one it copies its start
-    /// from (-1: none)
-    int pool_self = -1, pool_lender = -1;
+
     /// After a BGEN's first window: its session decodes on as a lane, where it is
     void to_lane(Request& rq);
     /// Whether the prompt path holds its loans, or the image encoder one: the lanes' windows then leave the adaptive

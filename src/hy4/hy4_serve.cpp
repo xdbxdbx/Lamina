@@ -72,7 +72,7 @@ struct Serve {
         cache = std::make_unique<Cache>(E, copt);
         cache->whole_prompt = true;   // (a prompt's end is a checkpoint with its logits)
         cache->free_rewind = kMaxT;   // (the rings keep kMaxT cells to spare)
-        cache->ensure_kv = [this](int64_t cells) {
+        cache->ensure_kv = [this](int, int64_t cells, int) {
             E.ensure(cells);
             return cells <= E.ctx;
         };

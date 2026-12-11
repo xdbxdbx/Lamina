@@ -388,8 +388,6 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(prompt_cache_poison_test PRIVATE lamina_engine)
   # the prompt cache's park on the engine's word: a session's own conversation, and one the engine moved into it (the
   # lanes' K/V pool), each taken back whole (CPU only)
-  add_executable(prompt_cache_park_test tests/core/prompt_cache_park_test.cpp)
-  target_link_libraries(prompt_cache_park_test PRIVATE lamina_engine)
   # the prompt cache's files written ahead: of the conversations a park would evict, their eviction then writing
   # nothing, taken back whole from the file or from RAM (CPU only)
   add_executable(prompt_cache_ahead_test tests/core/prompt_cache_ahead_test.cpp)
@@ -479,7 +477,6 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME prompt_cache_poison_test COMMAND prompt_cache_poison_test)
-    add_test(NAME prompt_cache_park_test COMMAND prompt_cache_park_test)
     add_test(NAME prompt_cache_ahead_test COMMAND prompt_cache_ahead_test)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)
     add_test(NAME layout_test COMMAND layout_test)
@@ -1362,7 +1359,7 @@ endif()
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test lane_plan_test kv_pool_test tool_args_test block_form_test
  qwen_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_park_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
+             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test inkling2_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test

@@ -237,8 +237,10 @@ when that conversation goes on alone its drafts are weak until the layer has cau
 Each session's K/V grows with its own conversation, all of them inside one pool (`--kv-pool-tokens`, all lanes
 together; by default what one stream can reach), each up to `--max-context`, so one lane can reach the whole context
 in a pool smaller than all of them at once. When the pool is full, the idle conversations give way, the oldest first;
-a new request the pool still cannot back is refused (503, `kv_pool_full`, with Retry-After) and nothing else changes;
-a lane it cannot back ends alone, as `"length"` (`"truncated": true`), its K/V back to the others. When the engine
+a new request the pool still cannot back is refused (503, `kv_pool_full`, with Retry-After) and nothing else changes,
+as when the GPU has no VRAM left for its K/V because another program holds it (503, `kv_no_vram`);
+a request it cannot back further (a lane's window, a request's own windows) ends alone, as `"length"`
+(`"truncated": true`), its conversation dropped and its K/V back to the others. When the engine
 stops, the server starts it again.
 
 ## Exactness
@@ -259,7 +261,7 @@ drafts can. `tools/flash_lanes_gate.py --exact` requires them equal token for to
 pin each of those: `--window-exact` (every row computed as in a window of one: no tensor-core products, each query's
 attention a launch of its own), `LAMINA_IQ_MT_MIN=1` (the CPU pool's kernels the same for one row as for several),
 `--adapt-every 0`, `--pcie-frac 0`, no GPU tier, `--no-prefill-borrow` and `--no-kv-grow` (no expert changes place
-while the runs go on). That gate has not been run on a GPU yet.
+while the runs go on), and passes at 2 and 8 lanes, with and without `--batch-mtp`.
 
 ## Qwen3.6-35B-A3B and Qwen3.8-27B
 

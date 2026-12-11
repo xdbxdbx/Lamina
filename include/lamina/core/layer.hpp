@@ -127,6 +127,9 @@ int64_t qsa_kv_elastic_cells(int owner = kKvEveryOwner);
 int64_t qsa_kv_elastic_need(int64_t cells, int owner = kKvEveryOwner);
 /// Chunks the elastic states of `owner` hold at `cells` cells, mapped or not (0 cells: their least, a page each).
 int64_t qsa_kv_elastic_chunks(int64_t cells, int owner = kKvEveryOwner);
+/// The same for `cells` past one state's context: what that many cells' K/V of `owner`'s kind takes, wherever they are
+/// (a pool of several sessions' cells, --kv-pool-tokens).
+int64_t qsa_kv_elastic_chunks_for(int64_t cells, int owner);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner = kKvEveryOwner);

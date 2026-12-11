@@ -30,6 +30,9 @@ each one's own limit), it requires:
 5. the engine still serves: a short request alone answers;
 6. one lane reaches the whole --max-context inside a pool smaller than the lanes' contexts together: a prompt of the
    context less 48 tokens is read in a lane and decodes to the context's end (BDONE, never ERR nor pool).
+With --pool P (more than --ctx; two lanes, --kv-pool-tokens P) the pool's whole is P tokens, not one context: each
+lane admitted with most of a context beside the other, both decoding at once, a third request refused while they hold
+the pool (nothing gives way), and read once they are idle.
 With --wide N (no --kv-pool-tokens; --unpinned: without the pins and the K/V floor, whose room is the VRAM free beside
 the expert cache): N lanes at --ctx must start (READY at that context, INFO batch_slots=N, the log's
 "the K/V pool") and decode N short prompts together.  Each session reserves addresses for the whole context: on a 4090
@@ -52,6 +55,8 @@ ap.add_argument("--ctx", type=int, default=32768)
 ap.add_argument("--mtp", action="store_true", help="--batch-mtp: each lane drafts")
 ap.add_argument("--exact", action="store_true", help="--window-exact: the tokens must equal alone bit for bit")
 ap.add_argument("--wide", type=int, default=0, help="N lanes at --ctx with the default pool instead")
+ap.add_argument("--pool", type=int, default=0,
+                help="a pool of this many tokens, more than one context (2 lanes), its own checks instead")
 ap.add_argument("--unpinned", action="store_true", help="--wide without the pins (the K/V floor's room is the VRAM's)")
 ap.add_argument("--prompts", default=str(Path(__file__).resolve().parent / "qwen35" / "parity_prompts.ids"))
 ap.add_argument("--log", default=str(Path("flash_pool_gate.log").resolve()))
@@ -86,6 +91,24 @@ def reused(done):
     return int(done.split()[8])
 
 
+def decoded(lines, slot, max_new):
+    """Whether a reply really decoded: (ok, why) from its token lines and its end (BDONE, or DONE where it ended at its
+    admission or ran alone): never the finish pool, "length" at all of max_new, "stop" after two tokens at least"""
+    n = sum(1 for x in lines if x.startswith("T ") or x.startswith("BT %d " % slot))
+    end = next((x for x in reversed(lines) if x.startswith("BDONE %d " % slot) or x.startswith("DONE")), "")
+    fin = end.split()[3] if end.startswith("BDONE") else end.split()[5] if end.startswith("DONE") else ""
+    ok = (fin == "length" and n == max_new) or (fin == "stop" and n >= 2)
+    return ok, "%d tokens, finish %s (%s)" % (n, fin or "none", end or "no end")
+
+
+def stop_slot(eng, slot, seen):
+    """BSTOP `slot` unless its BDONE is among `seen`: the lines read up to its BDONE"""
+    if any(x.startswith("BDONE %d " % slot) for x in seen):
+        return []
+    eng.send("BSTOP %d" % slot)
+    return until(eng, lambda x: x.startswith("BDONE %d " % slot))
+
+
 def until(eng, pred):
     out = []
     while True:
@@ -114,6 +137,44 @@ if a.wide:
     r = eng.batch([{"ids": prompts[i % len(prompts)], "n": 64, "slot": i} for i in range(a.wide)])
     check("wide: %d lanes decode together" % a.wide, all(len(t) > 0 for t in r["tokens"]),
           "%.1f tok/s aggregate" % r["tail_tok_s"])
+    eng.close()
+    print("GATE", "PASS" if ok else "FAIL", flush=True)
+    sys.exit(0 if ok else 1)
+
+if a.pool:
+    # a pool of more than one context: two lanes each hold most of a context at once, which one context's pool could
+    # not; a third request while they decode is refused and nothing gives way; once they end it is read
+    C, P = a.ctx, a.pool
+    if P <= C:
+        raise SystemExit("--pool must be more than --ctx")
+    each = min(C - 4096, (P - 4096) // 2)   # (the two lanes' conversations, the room for their windows beside)
+    eng = Eng(a.exe, base_args() + ["--batch", "2", "--kv-pool-tokens", str(P)] + (["--batch-mtp"] if a.mtp else []),
+              env=ENV, log=a.log)
+    check("pool %d: said" % P, "--kv-pool-tokens" in log_text(a.log))
+    lines = []
+    for i in range(2):
+        eng.send("BGEN %d 2048 %s" % (i, ",".join(map(str, long_prompt(each, 701 + 3313 * i)))))
+        seen = until(eng, lambda x: x.startswith("BADM %d" % i) or x.startswith("ERR"))
+        lines += seen
+        check("pool %d: lane %d admitted with %d tokens beside the other" % (P, i, each), seen[-1] == "BADM %d 1" % i,
+              seen[-1])
+    more = until(eng, lambda x: x.startswith("BT 1 ") or x.startswith("BDONE"))
+    lines += more
+    check("pool %d: both lanes decode together, %d tokens held (more than one context)" % (P, 2 * each),
+          more[-1].startswith("BT 1 ") and not any(x.startswith("BDONE") for x in lines), more[-1])
+    at = len(log_text(a.log))
+    third = long_prompt(C // 2, 9001)
+    eng.send("GEN 8 " + ",".join(map(str, third)))
+    seen = until(eng, lambda x: x.startswith("DONE") or x.startswith("ERR"))
+    lines += seen
+    check("pool %d: a third request while both decode is refused kv_pool_full" % P,
+          seen[-1].startswith("ERR kv_pool_full"), seen[-1])
+    check("pool %d: nothing gave way for it" % P, "gives way" not in log_text(a.log)[at:])
+    for i in range(2):
+        lines += stop_slot(eng, i, lines)
+    toks, done, _, _ = eng.solo(third, 8)
+    check("pool %d: with the lanes idle, the third request is read (their conversations give way)" % P,
+          len(toks) >= 2 and done.split()[5] != "pool", done)
     eng.close()
     print("GATE", "PASS" if ok else "FAIL", flush=True)
     sys.exit(0 if ok else 1)
@@ -152,7 +213,10 @@ if seen[-1] == "BADM 0 1":
 same.append(("2: the lane's next turn", turn2, 32, out2))
 lane_rates = re.findall(r"slot 0 \(session \d+\): .*drafts accepted (\d+) of (\d+)", log_text(a.log))
 
-# 3. a full pool refuses a new request; the decoding lane goes on
+# 3. a full pool refuses a new request; the decoding lane goes on.  An unrelated small conversation, idle, kept from
+# before: it survives the refusal
+idle_ids = prompts[3 % len(prompts)]
+idle_out = eng.solo(idle_ids, 16)[0]
 lane0 = long_prompt(C * 6 // 10, 2203)
 eng.send("BGEN 0 %d %s" % (C // 4, ",".join(map(str, lane0))))
 seen = until(eng, lambda x: x.startswith("BADM") or x.startswith("ERR"))
@@ -173,6 +237,10 @@ turn = lane0 + lane0_out
 toks, done, _, _ = eng.solo(turn, 8)
 check("3: lane 0's next turn continues every cell it wrote", reused(done) == len(turn) - 1,
       "%d of %d cells reused" % (reused(done), len(turn)))
+back = idle_ids + idle_out
+done = eng.solo(back, 8)[1]
+check("3: an unrelated idle conversation survived the refusal", reused(done) == len(back) - 1,
+      "%d of %d cells reused" % (reused(done), len(back)))
 
 # 4. a lane the pool cannot back ends alone; the other goes on.  A lane that ends at its answer's end first sends its
 # next turn (up to 6), so the two keep growing until the pool is full
@@ -249,8 +317,9 @@ check("5: a request alone answers", len(toks) > 0, done)
 full = long_prompt(C - 48, 5003)
 eng.send("BGEN 1 40 " + ",".join(map(str, full)))   # (8: the engine keeps them)
 seen = until(eng, lambda x: x.startswith("BDONE 1") or x.startswith("BADM 1 0") or x.startswith("ERR"))
+good, why = decoded(seen, 1, 40)
 check("6: a lane reads %d tokens and decodes to the context's end in the pool" % len(full),
-      not seen[-1].startswith("ERR") and "pool" not in seen[-1], seen[-1])
+      good and not any(x.startswith("DONE") and x.split()[5] == "pool" for x in seen), why)
 eng.close()
 
 # the same requests alone, on an engine without lanes under the same pins
