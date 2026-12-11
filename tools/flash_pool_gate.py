@@ -32,7 +32,8 @@ each one's own limit), it requires:
    context less 48 tokens is read in a lane and decodes to the context's end (BDONE, never ERR nor pool).
 With --pool P (more than --ctx; two lanes, --kv-pool-tokens P) the pool's whole is P tokens, not one context: each
 lane admitted with most of a context beside the other, both decoding at once, a third request refused while they hold
-the pool (nothing gives way), and read once they are idle.
+the pool (nothing gives way), and read once they are idle; each lane leaves itself room to decode on through
+the checks.
 With --wide N (no --kv-pool-tokens; --unpinned: without the pins and the K/V floor, whose room is the VRAM free beside
 the expert cache): N lanes at --ctx must start (READY at that context, INFO batch_slots=N, the log's
 "the K/V pool") and decode N short prompts together.  Each session reserves addresses for the whole context: on a 4090
@@ -147,26 +148,32 @@ if a.pool:
     C, P = a.ctx, a.pool
     if P <= C:
         raise SystemExit("--pool must be more than --ctx")
-    each = min(C - 4096, (P - 4096) // 2)   # (the two lanes' conversations, the room for their windows beside)
+    # Each lane's conversation leaves it room in its half of the pool for `room` tokens more, and asks for that many:
+    # it decodes on (never ended by the pool, nor by its own limit for that long) while the third request is sent
+    # and refused; it is stopped once the checks are made.
+    room = 4096
+    each = min(C - room - 512, P // 2 - room - 512)
     eng = Eng(a.exe, base_args() + ["--batch", "2", "--kv-pool-tokens", str(P)] + (["--batch-mtp"] if a.mtp else []),
               env=ENV, log=a.log)
     check("pool %d: said" % P, "--kv-pool-tokens" in log_text(a.log))
     lines = []
     for i in range(2):
-        eng.send("BGEN %d 2048 %s" % (i, ",".join(map(str, long_prompt(each, 701 + 3313 * i)))))
+        eng.send("BGEN %d %d %s" % (i, room, ",".join(map(str, long_prompt(each, 701 + 3313 * i)))))
         seen = until(eng, lambda x: x.startswith("BADM %d" % i) or x.startswith("ERR"))
         lines += seen
         check("pool %d: lane %d admitted with %d tokens beside the other" % (P, i, each), seen[-1] == "BADM %d 1" % i,
               seen[-1])
-    more = until(eng, lambda x: x.startswith("BT 1 ") or x.startswith("BDONE"))
-    lines += more
-    check("pool %d: both lanes decode together, %d tokens held (more than one context)" % (P, 2 * each),
-          more[-1].startswith("BT 1 ") and not any(x.startswith("BDONE") for x in lines), more[-1])
     at = len(log_text(a.log))
     third = long_prompt(C // 2, 9001)
-    eng.send("GEN 8 " + ",".join(map(str, third)))
+    eng.send("GEN 8 " + ",".join(map(str, third)))   # (at once: both lanes decode)
     seen = until(eng, lambda x: x.startswith("DONE") or x.startswith("ERR"))
     lines += seen
+    lines += until(eng, lambda x: x.startswith("BT 1 ") or x.startswith("BDONE"))
+    lines += until(eng, lambda x: x.startswith("BT 0 ") or x.startswith("BDONE"))
+    ended = [x for x in lines if x.startswith("BDONE")]
+    check("pool %d: both lanes decode together, %d tokens held (more than one context)" % (P, 2 * each),
+          not ended and any(x.startswith("BT 0 ") for x in lines) and any(x.startswith("BT 1 ") for x in lines),
+          "a lane ended first: %s" % ended[0] if ended else "")
     check("pool %d: a third request while both decode is refused kv_pool_full" % P,
           seen[-1].startswith("ERR kv_pool_full"), seen[-1])
     check("pool %d: nothing gave way for it" % P, "gives way" not in log_text(a.log)[at:])
