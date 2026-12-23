@@ -88,6 +88,9 @@ struct Seq {
     std::unique_ptr<DiskFile, FileFree> file;
     uint64_t disk_bytes = 0;
     bool ahead = false;   ///< a session's conversation: its file is one written ahead (it parks in RAM as one without)
+    /// A RAM-parked conversation queued for spilling to the disk tier without blocking the caller; it keeps its RAM
+    /// copy and stays searchable/restorable until flushed, and yields its slot to newer deferred parks.
+    bool spill_pending = false;
     bool on_disk() const { return disk_bytes > 0; }
     uint64_t stamp = 0;   ///< the park's clock at its last use (a session's conversation: at its last request)
     /// What its state depends on besides its tokens and images (SequenceCache::begin): requests of another tag do
@@ -228,23 +231,21 @@ constexpr int kMaxSessions = 64;
 /// decode, then the park, then a decoding session.
 ///   * A conversation's own next request (superseded: its end, few cells before it, the same request again, its last
 ///     answer in another rendering) continues it where it is: in its session, or back from the park.
-///   * Any other request is a new conversation, which takes the session whose conversation is the smallest (one that
-///     holds nothing first; of equal ones the one used longest ago) - a session's conversation that gives way is
-///     parked (SequenceCache::begin), which costs by its cells, as bringing it back does, and where the park cannot
-///     take it, reading it again does - and starts there from what it shares with another: cells copied from that
-///     one's session or from the park.  Where the session it takes is the lender's own, it continues in place, and
-///     the lender is parked first when a kParkShare-th of it or more is dropped.
-/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), the one whose
-/// conversation is the smallest, of equal ones the one used longest ago; -1: every one decodes.
+///   * Any other request is a new conversation, which takes the session that holds nothing, else the one used longest
+///     ago, whatever its size - a session's conversation that gives way is parked (SequenceCache::begin), and where
+///     the park cannot take it, it is read again when it comes back - and starts there from what it shares with
+///     another: cells copied from that one's session or from the park.  Where the session it takes is the lender's own,
+///     it continues in place, and the lender is parked first when a kParkShare-th of it or more is dropped.
+/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), one that holds
+/// nothing, else the one used longest ago (the smallest stamp); -1: every one decodes.
 inline int new_session(const std::vector<Seq>& lives, uint64_t busy) {
     int at = -1;
     for (int s = 0; s < (int) lives.size(); ++s) {
         if (((busy >> s) & 1) != 0) continue;
         const Seq& c = lives[(size_t) s];
         const Seq* const now = at < 0 ? nullptr : &lives[(size_t) at];
-        if (now == nullptr || c.tokens.size() < now->tokens.size() ||
-            (c.tokens.size() == now->tokens.size() && c.stamp < now->stamp))
-            at = s;
+        const bool empty = c.tokens.empty(), now_empty = now != nullptr && now->tokens.empty();
+        if (now == nullptr || (empty && !now_empty) || (empty == now_empty && c.stamp < now->stamp)) at = s;
     }
     return at;
 }
@@ -335,9 +336,53 @@ public:
         for (const Seq& s : entries_) n += ram(s);
         return n;
     }
-    /// The conversations on the disk tier, and their files' bytes.
+    /// The conversations in RAM (including any marked spill_pending), those queued to spill, and those on the disk
+    /// tier with their files' bytes.
+    size_t ram_size() const {
+        return (size_t) std::count_if(entries_.begin(), entries_.end(), [](const Seq& s) { return !s.on_disk(); });
+    }
+    size_t pending_spill_size() const {
+        return (size_t) std::count_if(entries_.begin(), entries_.end(),
+                                      [](const Seq& s) { return !s.on_disk() && s.spill_pending; });
+    }
     size_t disk_size() const {
         return (size_t) std::count_if(entries_.begin(), entries_.end(), [](const Seq& s) { return s.on_disk(); });
+    }
+    /// Whether `incoming` bytes fit in RAM right now with zero evictions (respecting slots, budget, and `spare`).
+    bool fits_in_ram(uint64_t incoming, int64_t spare = kNoRamLimit) const {
+        if (slots_ > 0 && ram_size() >= slots_) return false;
+        const uint64_t ram_cap = ram_limit(spare);
+        if (incoming > budget_ || incoming > ram_cap) return false;
+        return bytes() + incoming <= budget_ && ram() + incoming <= ram_cap;
+    }
+    /// Deferred room check for non-blocking parking (no synchronous disk I/O): requires `incoming` to fit alongside
+    /// all currently RAM-resident entries (including any `spill_pending`) within both `budget_` and `spare`.  If only
+    /// `slots_` overflows, marks the least recently used unpinned RAM entries `spill_pending` (indices in `to_spill`)
+    /// and returns true.  Returns false with nothing marked if budget, RAM, or pinned lenders block it.
+    bool make_room_defer(uint64_t incoming, std::vector<size_t>& to_spill, int64_t spare = kNoRamLimit) {
+        to_spill.clear();
+        const uint64_t ram_cap = ram_limit(spare);
+        if (incoming > budget_ || incoming > ram_cap) return false;
+        if (bytes() + incoming > budget_ || ram() + incoming > ram_cap) return false;
+        size_t active_slots = 0;
+        for (const Seq& s : entries_)
+            if (!s.on_disk() && !s.spill_pending) ++active_slots;
+        while (slots_ > 0 && active_slots >= slots_) {
+            const size_t pick = oldest(to_spill, false, false, true);
+            if (pick == entries_.size()) return false;
+            to_spill.push_back(pick);
+            --active_slots;
+        }
+        for (size_t i : to_spill) entries_[i].spill_pending = true;
+        return true;
+    }
+    /// Moves all RAM entries marked `spill_pending` out to `out`, clearing the flag and counting them as evicted so
+    /// readmitting them on the disk tier preserves `evictions_`.
+    void take_pending_spills(std::vector<Seq>& out) {
+        std::vector<size_t> picks;
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (!entries_[i].on_disk() && entries_[i].spill_pending) picks.push_back(i);
+        take_out(picks, out);
     }
     uint64_t disk_bytes() const {
         uint64_t n = 0;
@@ -408,6 +453,7 @@ public:
                 const size_t pick = oldest({}, false, whole);
                 if (pick == entries_.size()) break;
                 spare += (int64_t) ram(entries_[pick]);
+                entries_[pick].spill_pending = false;
                 evicted.push_back(std::move(entries_[pick]));
                 entries_.erase(entries_.begin() + (ptrdiff_t) pick);
                 ++evictions_;
@@ -431,6 +477,7 @@ public:
     /// Moves the entry at `at` out (the conversation continues live).
     Seq take(size_t at) {
         Seq s = std::move(entries_[at]);
+        s.spill_pending = false;
         entries_.erase(entries_.begin() + (ptrdiff_t) at);
         return s;
     }
@@ -455,11 +502,13 @@ private:
         return spare > INT64_MAX - held ? UINT64_MAX : (uint64_t) (held + spare);
     }
     /// The least recently used conversation in RAM (`disk`: on the disk tier; `whole`: of those whose copies are whole
-    /// in RAM) that lends nothing and is not among `skip`; size(): none.
-    size_t oldest(const std::vector<size_t>& skip, bool disk, bool whole = false) const {
+    /// in RAM; `skip_pending`: ignore entries already marked `spill_pending`) that lends nothing and is not among
+    /// `skip`; size(): none.
+    size_t oldest(const std::vector<size_t>& skip, bool disk, bool whole = false, bool skip_pending = false) const {
         size_t pick = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i)
             if (entries_[i].pin < 0 && entries_[i].on_disk() == disk && (!whole || in_ram(entries_[i])) &&
+                (!skip_pending || !entries_[i].spill_pending) &&
                 std::find(skip.begin(), skip.end(), i) == skip.end() &&
                 (pick == entries_.size() || entries_[i].stamp < entries_[pick].stamp))
                 pick = i;
@@ -469,6 +518,7 @@ private:
     void take_out(std::vector<size_t> victims, std::vector<Seq>& evicted) {
         std::sort(victims.begin(), victims.end(), std::greater<size_t>());   // erased from the back
         for (size_t i : victims) {
+            entries_[i].spill_pending = false;
             evicted.push_back(std::move(entries_[i]));
             entries_.erase(entries_.begin() + (ptrdiff_t) i);
             ++evictions_;
