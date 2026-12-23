@@ -548,7 +548,25 @@ SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int ses
 
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
                          const CacheOptions& o)
-    : SequenceCache(o, session_ckpt_bytes(g)), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
+    : PromptCache(g, std::vector<Session>{{&ss, std::move(kv)}}, stream, o) {}
+
+PromptCache::PromptCache(const ModelGeometry& g, std::vector<Session> sessions, void* stream, const CacheOptions& o)
+    : SequenceCache(o, session_ckpt_bytes(g), (int) sessions.size()), g_(g), sessions_(std::move(sessions)),
+      ss_(sessions_.at(0).ss), kv_(sessions_[0].kv), stream_(stream) {}
+
+void PromptCache::session_select(int s) {
+    ss_ = sessions_[(size_t) s].ss;
+    kv_ = sessions_[(size_t) s].kv;
+}
+
+bool PromptCache::kv_from(int from, int64_t cells) {
+    // Copy the lender's first `cells` cells on the device, state by state (each session's states are carved alike).
+    const std::vector<QsaState*>& src = sessions_[(size_t) from].kv;
+    if (src.size() != kv_.size() || !check_kv(current(), cells, from)) return false;
+    for (size_t i = 0; i < kv_.size(); ++i)
+        if (!qsa_state_copy_cells(*kv_[i], *src[i], g_, cells, stream_)) return false;
+    return cudaStreamSynchronize((cudaStream_t) stream_) == cudaSuccess;
+}
 
 SequenceCache::~SequenceCache() {
     // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies
@@ -650,18 +668,18 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
         session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1));
     } else {
         cudaDeviceSynchronize();
-        if (!(split ? session_ckpt_save_layers(ss_, g_, host, stream_, 0, split_from, 0)
-                    : session_ckpt_save(ss_, g_, host, stream_)))
+        if (!(split ? session_ckpt_save_layers(*ss_, g_, host, stream_, 0, split_from, 0)
+                    : session_ckpt_save(*ss_, g_, host, stream_)))
             return false;
     }
     if (split) split_save(pos, host);
     return true;
 }
 
-bool PromptCache::state_load(int64_t, const void* host) { return session_ckpt_load(ss_, g_, host, stream_); }
+bool PromptCache::state_load(int64_t, const void* host) { return session_ckpt_load(*ss_, g_, host, stream_); }
 
 void PromptCache::state_zero() {
-    session_zero(ss_, g_, stream_);
+    session_zero(*ss_, g_, stream_);
     cudaStreamSynchronize((cudaStream_t) stream_);
 }
 

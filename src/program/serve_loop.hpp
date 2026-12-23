@@ -43,9 +43,18 @@ namespace lamina::program {
 /// prefix the prompt cache holds, or from an empty sequence: the rest of its prompt goes through the batched prompt
 /// path, its last tokens through verify windows.  Decoding is greedy unless the request's keys sample.
 ///
-/// The members are the session's, kept across requests, each declared where the loop makes it (and given back in
-/// reverse); the prompt cache, the input and prompt lookup, whose constructors work, are optionals made where they
-/// were.  A request's state is a Request its steps share.
+/// SESSIONS (--batch N): the engine holds N sessions total (session 0 = `ss`, owner -1; session k = `lanes[k - 1]`,
+/// owner k - 1).  `INFO batch_slots=N slot_cache=1` is emitted before READY.  `BGEN <slot> ...` / `BGENI <slot> ...`
+/// map strictly 1:1 to session `slot`: its prompt is read in session `slot` through its first window (`T`, then DONE),
+/// then `BADM <slot> 1` (0: it ended there), and session `slot` decodes on as a lane beside the others in shared
+/// verify windows (`Verifier::run_lanes`): `BT <slot> <id>` lines until `BDONE <slot> <produced> <finish> <ms>`.
+/// `BSTOP <slot>` is processed in queue order and ends session `slot` immediately (`lane_end`).
+///
+/// THE K/V POOL (the elastic K/V with lanes): each session's K/V grows with its own conversation, up to the context,
+/// all of them inside one bound (KvGrow).  Where it is full, idle conversations park temporarily in RAM/SSD (falling
+/// back to drop) and shrink, oldest first (kv_pool.hpp); a prompt it still cannot back is refused with
+/// `ERR kv_pool_full: ...`; a window it cannot back ends that request alone with finish `pool` (and returns `spare_`
+/// chunks to the expert cache).
 class ServeLoop {
 public:
     explicit ServeLoop(FlashEngine& engine) : eng(engine) {}
@@ -61,29 +70,61 @@ private:
     /// One request, from its line to its DONE
     struct Request {
         explicit Request(ServeLoop& s);
+        bool admit = false;           // BGEN / BGENI: admitted into session `slot` after its first window
+        bool go = false;              // BADM 1: continue decoding in its lane
+        bool pool_dry = false;        // the K/V pool or VRAM could not back a window (finish `pool`)
+        int slot = -1;                // BGEN's slot (strictly 1:1 with session `slot`)
+        int sess = 0;                 // target session index
         long long max_new = 0;
         double spec_min_p = 0;        // spec_min_p=: this request's draft floor
         std::vector<int32_t> score;   // score=ID:ID:...: see the first window
         std::vector<int64_t> ids;
         int64_t n = 0;
-        int hist_n = 0;             // the penalties' history (kPenaltyWindow at most)
-        Clock::time_point r0{};     // the request's start
-        bool track = false;         // the prompt cache is on
-        int64_t reuse = 0;          // the cells it continues from
-        DecodeRound dr;             // the feed's windows too
-        std::vector<float> dprob;   // the drafts' probabilities (the draft dump's)
-        PromptPlan plan;            // the prompt's parts (prompt_plan.hpp)
-        int64_t batched_end = 0;    // the batched part's end (a run cut short moves it)
+        int hist_n = 0;               // the penalties' history (kPenaltyWindow at most)
+        lamina::kernels::SamplerParams sp{};
+        Clock::time_point r0{};       // the request's start
+        bool track = false;           // the prompt cache is on
+        int64_t reuse = 0;            // the cells it continues from
+        DecodeRound dr;               // the feed's windows too
+        std::vector<float> dprob;     // the drafts' probabilities (the draft dump's)
+        PromptPlan plan;              // the prompt's parts (prompt_plan.hpp)
+        int64_t batched_end = 0;      // the batched part's end (a run cut short moves it)
         /// A window whose logits held a NaN or an infinity (upstream #879): nothing of it is used, the request
         /// ends with the finish "nonfinite", and the next one starts from an empty sequence.
         int64_t poison_at = -1;
-        int64_t merge_from = 0;   // the first decode window's first position: [merge_from, n) are prompt tokens
+        int64_t merge_from = 0;       // the first decode window's first position: [merge_from, n) are prompt tokens
         double prompt_ms = 0;
         const char* finish = proto::kFinishLength;
-        Clock::time_point d0{};   // the decode's start
+        Clock::time_point d0{};       // the decode's start
         int64_t draft_offered = 0, draft_accepted = 0;
         // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
         int64_t hits0 = 0, look0 = 0, pcie0 = 0;
+    };
+    /// One active lane (session `s` == HTTP slot `s`)
+    struct LaneRun {
+        bool active = false;
+        int slot = -1;
+        int64_t p = 0;
+        int32_t x = 0;
+        std::vector<int32_t> drafts;
+        int kept = 0;
+        int64_t produced = 0;
+        int64_t max_new = 0;
+        int64_t offered = 0, accepted = 0;
+        lamina::kernels::SamplerParams sp{};
+        int hist_n = 0;
+        float min_p = 0.0f;
+        std::vector<int32_t> consumed;
+        Clock::time_point t0{};
+    };
+    /// Tracks time spent reading a prompt chunk to pace concurrent lane windows (`--batch-read-share`).
+    struct ReadShare {
+        double last_read_ms = 0.0;
+        double lanes_ms(double share) const {
+            if (share <= 0.0 || last_read_ms <= 0.0) return 0.0;
+            const double clamped = share < 0.95 ? share : 0.95;
+            return last_read_ms * (clamped / (1.0 - clamped));
+        }
     };
     /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
     /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first
@@ -98,15 +139,36 @@ private:
         } gpu[lamina::core::kMaxGpuTiers];
     };
 
+    int n_sessions() const { return 1 + (int) eng.lanes.size(); }
+    int n_lanes() const { return n_sessions() > 1 ? n_sessions() : 0; }
+    lamina::core::SessionState& session(int s) { return s == 0 ? ss : eng.lanes[(size_t) s - 1]->ss; }
+    lamina::core::MtpDrafter& mtp_of(int s) { return s == 0 ? mtp : *eng.lanes[(size_t) s - 1]->mtp; }
+    const int32_t* positions(int s) const {
+        return s == 0 ? nullptr : eng.lanes[(size_t) s - 1]->positions.as<int32_t>();
+    }
+    std::vector<lamina::core::QsaState*> kv_states_of(int s);
+    bool loans_out() const { return prompt_loan || enc_loan.cache != nullptr; }
+    uint64_t busy() const;
+    bool lanes_active() const;
+    int lanes_beside_read(uint64_t keep);
+    void poll_bstop();
+    bool lane_stop_now(int slot);
+    bool lane_end(int lane, const char* finish);
+    void to_lane(Request& rq);
+    int lane_window(uint64_t hold);
+    bool give_way(int self, int64_t need, uint64_t keep);
+    void pool_full(int64_t n);
+    bool upload_positions(int s);
+
     int start();   ///< up to READY: the prompt path, the elastic K/V, the verifier, the prompt cache, the input, the
                    ///< warm-up, the windows' graphs, INFO
     bool loan_line(const std::string& line);   ///< LEND / UNLEND, the image encoder's loan: true when the line is one
-    int request(const std::string& line);      ///< a GEN / GENI line, then its steps: 0, or the run's exit code
+    int request(const std::string& line);      ///< a GEN/GENI/BGEN/BGENI line, then its steps: 0, or exit code
     int prompt_part(Request& rq);              ///< the prompt's batched part, the checkpoints on the way
-    int feed_prompt(Request& rq);        ///< the rest of the prompt through verify windows, the turn's checkpoints
-    int decode(Request& rq);             ///< the verify windows
-    void answer(Request& rq);            ///< TIERS, CACHE and DONE, then the loop's work between requests
-    void report(const std::string& e);   ///< a failed request: said, then ERR (the engine exits after it)
+    int feed_prompt(Request& rq);              ///< the rest of the prompt through verify windows, checkpoints
+    int decode(Request& rq);                   ///< the verify windows
+    void answer(Request& rq);                  ///< TIERS, CACHE and DONE, then the loop's work between requests
+    void report(const std::string& e);         ///< a failed request: said, then ERR (the engine exits after it)
     /// --expert-profile-save: the counted routing blended with the profile the engine started from
     /// (blend_learned_profile), written through <P>.tmp
     void save_profile(const char* why);
@@ -114,7 +176,9 @@ private:
     /// The lent slots' refill the last answer did not finish, a batch at a time while no request waits.
     void finish_refill();
     void replan();   ///< --arena-place: the swaps for the residency the tiers left, planned once its refill is in
-    bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
+    /// Periodic maintenance while idle or between lane bursts (profile save timer; arena replan/swaps when idle).
+    void idle_maintenance(bool allow_disk);
+    bool next_line(std::string& out);   ///< the next request's line, maintenance and disk spill/promotion first
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);
     /// Every tier's queued moves given up or, their residents gone, sent, landed and admitted: no copy may still land
@@ -166,7 +230,7 @@ private:
     /// drafts: the same tokens, a window each
     lamina::core::Drafter* drafter = nullptr;
     bool use_mtp = false;      // the drafter is the MTP draft layer (its K/V the prompt cache's, the draft dump)
-    bool use_dflash = false;   // a DFlash2 block drafter (the trunk's rows from the batched prompt path)
+    bool use_dflash = false;   // a DFlash2 block drafter (single-stream only, --batch <= 1)
     PromptPath pp;
     lamina::prefill::Prefill& prefill = pp.prefill;
     lamina::prefill::ExpertRunner& offload = pp.offload;
@@ -218,24 +282,26 @@ private:
     int32_t* d_hist = nullptr;
     lamina::program::BiasRow bias_row;   // a request's logit_bias, the row the verifier's sampling adds
     int64_t rounds = 0;
-    const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
+    const int W = o.max_window();   // the widest window: the draft layer's, prompt lookup's or the lanes'
     /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
     std::optional<lamina::spec::SuffixDrafter> lookup;
     std::vector<int32_t> ids32;
-    /// The previous request's prompt and its pictures: where a new one leaves it, it gets a checkpoint
-    /// (prompt_plan.hpp's `fork`).
-    std::vector<int64_t> prev_prompt;
-    std::vector<lamina::core::ImgKey> prev_imgs;
-    /// The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
-    /// or more of the image encoder's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
-    /// order, or a list of such files (read_vision_records); each image's rows go to its run of <|image_pad|> tokens
-    /// (a video's group: of <|video_pad|> tokens), whose M-RoPE positions are mtmd's: t = p, h = p + y, w = p + x,
-    /// and the text after the image continues at p + max(nx, ny) (the pads: the model's ChatTokens).
-    bool mrope_identity = true;
+    /// Per session: its previous request's prompt and pictures (prompt_plan.hpp's `fork`).
+    std::vector<std::vector<int64_t>> prev_prompt;
+    std::vector<std::vector<lamina::core::ImgKey>> prev_imgs;
+    /// Per session: whether its positions table holds the identity, and whether the prompt path's later stages' do.
+    std::vector<char> pos_identity;
+    bool stage_identity = true;
     std::vector<float> img_rows;
     std::vector<const float*> row_ptr;
     std::vector<lamina::core::ImgKey> req_imgs;
     TierCounters req_tiers{};
+    /// Multi-lane state (slot k == session k)
+    std::vector<LaneRun> lanes;
+    std::vector<int32_t> lane_tok, lane_out;
+    long long lane_turn = 0;
+    bool prompt_loan = false;
+    ReadShare read_share;
     /// The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     /// server has it borrow (its "vision" section's "lend"): for a new picture it asks for a GPU's last cache
     /// slots, as a prompt's buffers take them, loads its weights there, encodes and gives them back, all between

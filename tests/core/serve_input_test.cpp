@@ -93,6 +93,41 @@ int main() {
         in.poll(l);
         in.start_request();
         check(l == "GEN 5" && !in.stop.load(), "poll()'s line as next()'s");
+        check(!in.ended(), "ended() is false before EOF");
+        // Strict FIFO ordering between BSTOP and BGEN
+        s.feed("BSTOP 0");
+        s.feed("BGEN 0 10 1");
+        int slot = -1;
+        in.locked([&](auto& q) {
+            check(!q.lines.empty() && lamina::program::parse_bstop_slot(q.lines.front().text, 4, slot) && slot == 0,
+                  "leading BSTOP 0 parsed at front of queue");
+            q.lines.pop_front();
+        });
+        in.poll(l);
+        check(l == "BGEN 0 10 1", "BGEN 0 stays behind BSTOP 0 in FIFO order");
+        s.feed("BGEN 0 10 1");
+        s.feed("BSTOP 0");
+        in.locked([&](auto& q) {
+            check(!q.lines.empty() && !lamina::program::parse_bstop_slot(q.lines.front().text, 4, slot),
+                  "leading BGEN stops BSTOP drain so trailing BSTOP stays behind it");
+        });
+        in.poll(l);
+        check(l == "BGEN 0 10 1", "BGEN 0 dequeued before its trailing BSTOP 0");
+        in.poll(l);
+        check(lamina::program::parse_bstop_slot(l, 4, slot) && slot == 0, "trailing BSTOP 0 dequeued after BGEN 0");
+        // Strict parse_bstop_slot validation (no std::atoi)
+        check(!lamina::program::parse_bstop_slot("BSTOP", 4, slot), "BSTOP with no slot refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP ", 4, slot), "BSTOP with empty slot refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP -1", 4, slot), "BSTOP negative slot refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP +0", 4, slot), "BSTOP signed slot refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP 0abc", 4, slot), "BSTOP trailing text refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP  0", 4, slot), "BSTOP leading space refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP 4", 4, slot), "BSTOP out-of-range slot refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP 99999999999999999999999", 4, slot), "BSTOP overflow refused");
+        check(!lamina::program::parse_bstop_slot("BSTOP 0", 0, slot), "BSTOP with zero slots refused");
+        check(lamina::program::parse_bstop_slot("BSTOP 3", 4, slot) && slot == 3, "BSTOP 3 accepted for 4 slots");
+        in.quit();
+        check(in.ended(), "ended() is true after quit() with empty queue");
     }
     std::printf("serve_input_test: %s\n", g_fail ? "FAIL" : "PASS");
     return g_fail ? 1 : 0;
