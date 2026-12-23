@@ -60,10 +60,8 @@ void iq_dequant_experts_f16(int gu_type, int d_type, const uint8_t* const* blobs
 struct NativeExpertLayout {
     int gu_type = -1, d_type = -1;
     int gu_act = GgmlType::Q8_1, d_act = GgmlType::Q8_1;   // ggml vec_dot activation types
-    bool q5k_fma = true;       // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
-    bool shape_rows = false;   // the decoded-once kernels at every compiled shape's widths (core::kCompiledShapes:
-                               // n_embd 2048 and n_ff 512 too), not Flash-Next's alone: the Flash-Next path's layouts
-    uint8_t q5k_fma_pad[6] = {};
+    bool q5k_fma = true;   // exact Q5_K dots: the mins' sum as one FMA (cpu::NativeFmt::q5k_fma)
+    uint8_t q5k_fma_pad[7] = {};
     int64_t n_embd = 0, n_ff = 0;
     size_t gu_row = 0, d_row = 0;      // bytes per row
     size_t up_off = 0, down_off = 0;   // byte offsets inside the blob
@@ -81,8 +79,8 @@ struct NativeExpertLayout {
                             // that decode an NVFP4 word once take them, where native_expert_il says so
     uint8_t x_il_pad[7] = {};
 };
-static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) + sizeof(int32_t) + 3 * sizeof(bool) +
-                                                6 + 7 + 2 * sizeof(int64_t) + 6 * sizeof(size_t) + sizeof(const float*),
+static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) + sizeof(int32_t) + 2 * sizeof(bool) +
+                                                7 + 7 + 2 * sizeof(int64_t) + 6 * sizeof(size_t) + sizeof(const float*),
               "NativeExpertLayout: a field the compiler pads after (make its padding a field)");
 /// `native_expert_grouped` has kernels for this layout that read interleaved activations (NVFP4 gate/up and down rows
 /// at Inkling 2 Mini's shape): a caller sets `x_il` and writes its q8_1 blocks in that order; the rows are the same

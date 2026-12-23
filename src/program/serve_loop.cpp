@@ -1395,7 +1395,7 @@ bool ServeLoop::lane_end(int lane, const char* finish) {
     pcache->touch(lane);
     ln.active = false;
     ln.slot = -1;
-    if (pcache && pcache->pending_spill_size() > 0) pcache->flush_pending_spills();
+    if (!lanes_active() && pcache && pcache->pending_spill_size() > 0) pcache->flush_pending_spills();
     if (!lanes_active()) clocks.release_after(o.clocks_hold);
     return ok;
 }

@@ -329,8 +329,9 @@ draws on it, or where NVML cannot say) and fills the rest with experts.
 fastest link first: a short copy test measures each GPU's rate from the host at the first start after a boot (kept
 until the next one in the user's cache folder, `gpu-links.txt` beside the peer checks: delete it to measure again),
 and the log shows it. Each tier holds the next experts of the profile and of the conversation and computes them beside
-the CPU; the first one also computes the experts of a prompt that the main GPU lacks and part of the output head. A
-tier may drive the display: one that does keeps 2 GiB free, a headless one 512 MiB. Only the first tier takes part in
+the CPU; the first one also computes part of the output head and the experts of a prompt that the main GPU lacks (these
+are streamed to the main GPU instead where its link is much the faster: `--no-prompt-offload`, chosen at the start). A
+tier may drive the display: one that does keeps 1.5 GiB free, a headless one 512 MiB. Only the first tier takes part in
 prompts (and the second with `--prompt-tiers 2`). The others help generation, where an expert crosses the link once
 and stays, so a GPU on a slow link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces
 of work, and Windows' driver lowers its clocks between them until its results come late: its `clocks` lock them while
@@ -603,9 +604,9 @@ next chunk while the one after it runs this one): the 31B over two RTX 3090s rea
 737 a chunk at a time (BF16 experts still wait for the host at each layer). A split gives one card's numbers, but for
 the rounding of the 26B-A4B's experts in prompts; spread so, the 31B's Q8_0 over three cards decoded 14% faster than
 with each card filled in turn. Where the cards do not hold the 26B-A4B at those
-cells, the routed experts of its last layers stay in pinned RAM, as Mistral 5 Nano's (below), the drafts kept: on a
-12 GB card's stand-in 13-15 of its 30 layers', thinking at 107 tok/s on an RTX 5070 Ti's x16 link and 23 on an RTX
-3090's x4 one ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
+cells, each of its layers keeps part of its experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)):
+on a 12 GB card's stand-in 59-67 of 128, thinking at 275 tok/s on an RTX 5070 Ti and 249 on an RTX 3090 on a PCIe 4.0 x4
+link ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
 1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
 and their layers on one card. Five layers of six attend their last 1,024 tokens and the
 sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
@@ -658,14 +659,11 @@ FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaPro
 the MXFP4_MOE holds 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
 routed experts and the MLP, which run in sequence.
 
-Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), the routed experts of its last
-MoE layers stay in pinned RAM, mapped for the cards, as many layers as that takes: each window first copies the experts
-its rows chose across the card's link into a stage in VRAM (a prompt chunk's take nearly all of a layer's). On the
-three cards above, AtomicChat's Q4_K_M and unsloth's UD-Q8_K_XL (58 GB) keep three and two layers' experts in RAM; one RTX 5070
-Ti alone runs the MXFP4_MOE with 38 GiB of them there, at 37 tok/s. The cards wait on their links meanwhile, and
-without clock locks they drop to slower clocks: Q4_K_M thinks at 31 tok/s with the cards' clocks free and at 79 with
-`clocks=` ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). With experts in RAM the model drafts only where asked
-(`--drafts-per-step`, `--drafter`): a window's drafts route to more experts, read across the links, than they save.
+Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), each MoE layer keeps part of its
+experts in pinned RAM ([below](#experts-in-ram-on-gemma-4-and-mistral-5-nano)). The MXFP4_MOE then thinks at 105 tok/s on
+two 24 GB cards and at 64 on one card of 24 or 16 GB, all with drafts; on the three cards above, without drafts, the
+59 GB Q4_K_M at 99 and the 58 GB UD-Q8_K_XL at 63. With experts in RAM the model drafts one token a step
+(`--drafts-per-step N` another number): a further draft's rows use further experts there.
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
@@ -677,6 +675,37 @@ tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISO
 checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
 parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
 a parked conversation keeps its cells on the cards as Gemma 4's do.
+
+`--expert-split 1` divides the model over the cards by its experts instead: the first card runs every layer's dense part
+(6 GiB of the MXFP4_MOE with the MTP block) and holds the context, and each layer's 512 experts lie over all the cards,
+which compute their shares at the same time. So the first card should be the fastest, with the widest PCIe link; the
+others exchange only the experts' small rows. With an RTX 5070 Ti (4 GiB kept free) before two RTX 3090s, against the
+layer split with the 3090s first, answers come 14-29% faster, a 2.2K-token prompt reads 37% faster, one of 16K tokens as
+fast and those of 63K and 126K tokens 6% slower, at 338,432 tokens of context instead of 237,056. On two cards
+(UD-IQ2_XXS), an RTX 5070 Ti before an RTX 3090 answers 5-13% faster and reads prompts of 16K and 63K tokens 17-19%
+faster than either order of the layer split; two equal RTX 3090s read them about a third slower, for answers no faster.
+So it is off by default: try it where one card is clearly faster than the others, and list that one first. The cards
+have to hold every expert (none stays in RAM); `lamina check` shows their shares and the context.
+
+## Experts in RAM on Gemma 4 and Mistral 5 Nano
+
+Where the config's cards do not hold Gemma 4 26B-A4B or Mistral 5 Nano, every MoE layer keeps as many of its experts on
+its card as fit, the same number each, and the rest in pinned RAM. The cards' ones follow the text: the engine counts
+the experts each token uses, the counts fading over the last thousands of tokens, and an expert in RAM used often
+enough to pay for the copy takes the place of the least used one on the card, during a prompt and every 32 tokens of
+an answer. A new subject's first tokens are therefore the slowest.
+
+While generating, the CPU computes the experts in RAM and the card its own at the same time. The start times the RAM
+and each card's PCIe link; where the link is much the faster, or the CPU has no kernel for the experts' format (BF16),
+the card copies the missing experts into a small part of its VRAM and computes them itself (`--ram-experts cpu` or
+`gpu` picks one). In prompts the experts with the most tokens cross the link and the CPU takes those with the fewest,
+shared so that both finish together. Several cards that keep at least three quarters of the experts read a long
+prompt otherwise: each copies all of a layer's experts in RAM across its link ahead of the layer, and as none waits
+for the CPU the cards work on different chunks at once (`--ram-stream 0` leaves that VRAM to more experts). The chunks
+are 2,048 rows on Gemma 4 and 4,096 on Mistral 5 Nano (`--prefill N`:
+larger chunks read long prompts faster and leave less VRAM for experts). An answer can differ from one computed with
+every expert on the card in the last digits, so at a near tie in its text; `--ram-moves 0` keeps the experts where the
+load placed them, for comparisons. `lamina check` says how many experts of which layers stay in RAM.
 Each card runs a part of every token and its
 clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:
 [PARAMETERS.md](PARAMETERS.md)).
@@ -690,9 +719,8 @@ Pictures: the repositories' projectors (`mmproj-*.gguf`, Pixtral's tower: BF16 a
 lmstudio-community's, Q8_0 in ggml-org's) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
 picture's rows go into the prompt's chunks like its text, `[IMG]` a row and `[IMG_END]` after them, at up to 1,540
 pixels on its longer side (3,025 tokens). The engine lends the encoder no VRAM: it keeps its own on its card, taken
-before the engine plans (the BF16 projector 3.6 GB, Q8_0 2.2 GB), so where the cards are full the encoder moves experts
-to RAM. On the three cards above the BF16 projector on the 16 GB card moves two layers' (thinking 85 tok/s -> 37), the
-Q8_0 one a layer's (75 tok/s); on the CPU it takes none, and a picture of 1,800-2,000 tokens takes 45-55 s there
+before the engine plans (the BF16 projector 3.6 GB, Q8_0 2.2 GB), so where the cards are full the encoder moves some of
+each layer's experts to RAM, the Q8_0 projector fewer; on the CPU it takes none, and a picture of 1,800-2,000 tokens takes 45-55 s there
 against 0.6 s on a GPU. The GPU encoder keeps the tower's matrices in BF16 (an F16 file's turned back to BF16,
 which holds its values) and rounds their inputs to BF16: its activations pass FP16's range.
 

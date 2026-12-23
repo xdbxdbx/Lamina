@@ -349,7 +349,11 @@ __device__ __forceinline__ float vec_dot_q8_0_q8_1(const void* __restrict__ vbq,
 // value bitwise (expert_grouped_parity checks it through the grouped kernels, mmvq_multi_parity through the dense
 // multi-column products).
 template <int TY> struct Split;
-template <int N> struct SplitAct {
+template <int N, int D = 1> struct SplitAct {   // N ints of D q8_1 blocks
+    int u[N];
+    float d8[D];
+};
+template <int N> struct SplitAct<N, 1> {
     int u[N];
     float d8;
 };

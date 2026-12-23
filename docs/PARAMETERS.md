@@ -265,7 +265,10 @@ A card's settings, each optional:
 | `--head-split F` | Flash-Next | `auto` | Share of the output head run on the first tier. `auto` balances memory bandwidth; 0 keeps the full head on the main GPU. |
 | `--pcie-frac F` | Flash-Next | `auto` | Share of uncached experts read by the main GPU over PCIe instead of computed on the CPU. `auto` uses link speed; slow links stay on the CPU. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel`; `direct` on a GPU that shares the system's memory | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
-| `--pool-workers N` | every model but Gemma 4 and Mistral 5 Nano (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--pool-workers N` | every model (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--ram-experts auto\|cpu\|gpu` | Gemma 4, Mistral 5 Nano | `auto` | What computes the experts the cards do not hold while generating. `cpu`: the CPU, beside the card's own. `gpu`: their card, which first copies them over its link. `auto` times both at the start and takes the CPU unless the link brings an expert in under 0.8 of the CPU's time; experts in a format the CPU has no kernel for (BF16) run on their card. Prompts use both. |
+| `--ram-moves 0\|1` | Gemma 4, Mistral 5 Nano | 1 | The experts on the cards follow the text: its most used ones in RAM trade places with the least used on the card, during prompts and every 32 tokens of an answer. 0 keeps the experts the load placed: slower, and the same request computes each expert on the same side every time. |
+| `--ram-stream 0\|1` | Gemma 4, Mistral 5 Nano on several cards | 1 | Where at most a quarter of the experts are in RAM, a prompt of several chunks reads all of a layer's over its card's link, those it does not use too: no card waits for the CPU, so the cards work on the prompt at once. It takes the VRAM of two layers' experts in RAM on each card. 0 reads only the experts used: slower long prompts, slightly faster answers. |
 
 ### The context
 
@@ -380,6 +383,7 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--layer-split LIST` | Qwen3.6, Qwen3.8-27B, Inkling 2, Gemma 4, Mistral 5 Nano | fewest GPUs that fit the model; Inkling 2: automatic when needed | Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano use layer counts in GPU order, such as `26,38` (Gemma 4: its last card takes the layers whose cells the drafter reads; E2B and E4B stay on one card). Inkling 2 uses `DEV:A-B`, or 0 to keep layers on the first GPU and overflow experts to RAM. A two-GPU Qwen3.6 split measured 1.6-1.7x faster generation and 1.9-3.3x faster prompts. |
+| `--expert-split 0\|1` | Mistral 5 Nano on several cards | 0: a layer split | 1: the first card runs every layer and holds the context, and all of them compute their share of each layer's experts at once. Faster answers and short prompts where the first card is the fastest and has a wide link, slower long prompts ([SETUP.md](SETUP.md#mistral-5-nano)). Every expert has to fit the cards; without `--layer-split`. |
 | `--batch-mtp` | Qwen3.6, Qwen3.8-27B | off | With batch slots (`--parallel`) and `--drafts-per-step`: each session's step verifies its drafts too. |
 
 ### Hy4-flash
@@ -466,7 +470,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--main-cells N` | Inkling 2 | The first card keeps N cells at most, so that cells reach the other cards at a short context. |
 | `--spec-split` | Flash-Next | A step's tokens in two groups, the GPU's work on one beside the CPU's on the other: the same output, ~7% slower. |
 | `--disable-hit` | Flash-Next | Every routed expert computed by the CPU (`--expert-math exact`'s reference). |
-| `--no-prompt-offload` | Flash-Next | With a tier: the prompt path streams the experts the main GPU lacks to it instead of computing them on the first tier (slower). |
+| `--no-prompt-offload`, `--prompt-offload` | Flash-Next | With a tier: a prompt's experts that the main GPU lacks are streamed to it, or computed on the first tier. By default the start decides by the GPUs' measured links: streamed where that takes the links half the time (a main GPU at x16 whose tier sits in an x4 slot), else on the tier. |
 | `--dump-routing PATH` | Flash-Next | The routed experts' ids and weights per layer and position. |
 | `--window-hashes PATH` | Flash-Next | Per step a hash of its final rows and its picks: builds that do the same arithmetic write the same file (a fixed text through `--spec-follow`, `--adapt-every 0`). |
 | `--window-logits PATH` | Flash-Next | Per emitted token the 64 likeliest with their log-probabilities, for comparisons with llama.cpp. |

@@ -17,6 +17,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/layer_split.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/core/warm_up.hpp"
@@ -46,7 +47,9 @@ namespace lamina::program {
 /// none: the current one), the layers each takes (none: the fewest that hold the model, each its share), the VRAM each
 /// leaves free (the first's --vram-reserve-mib, else its --stage-reserve-mib, else its default), the clocks each is
 /// locked at while a request runs (--stage-clocks: its card's clocks=, none by default) and how long after it, and
-/// the warm-up after a pause (--warm-ms), parked conversations kept on the cards (--park-vram)
+/// the warm-up after a pause (--warm-ms), parked conversations kept on the cards (--park-vram), who runs the experts
+/// the cards do not hold (--ram-experts, --pool-workers), whether those they hold follow the text (--ram-moves) and
+/// whether a prompt's others may stream (--ram-stream)
 struct SplitArgs {
     /// a lock's seconds past a request: a follow-up finds the cards' clocks up
     static constexpr double kClocksHold = 1.0;
@@ -58,6 +61,7 @@ struct SplitArgs {
     double clocks_hold = kClocksHold;
     int warm_ms = lamina::core::WarmUp::kDefaultMs;
     bool park_vram = true;
+    lamina::core::RamOptions ram;
 
     /// flag `a` read (its value by next()), or false for another
     template <class Next> bool parse(const std::string& a, Next next) {
@@ -70,8 +74,20 @@ struct SplitArgs {
         else if (a == "--clocks-hold") clocks_hold = seconds_flag(a, next());
         else if (a == "--warm-ms") warm_ms = std::max(0, std::atoi(next()));
         else if (a == "--park-vram") park_vram = std::atoi(next()) != 0;
+        else if (a == "--ram-experts") ram.run = ram_run(next());
+        else if (a == "--ram-moves") ram.moves = std::atoi(next()) != 0;
+        else if (a == "--ram-stream") ram.stream = std::atoi(next()) != 0;
+        else if (a == "--pool-workers") ram.workers = std::max(0, std::atoi(next()));
         else return false;
         return true;
+    }
+    static lamina::core::RamRun ram_run(const std::string& v) {
+        using lamina::core::RamRun;
+        if (v == "auto") return RamRun::Auto;
+        if (v == "cpu") return RamRun::Cpu;
+        if (v == "gpu") return RamRun::Card;
+        std::fprintf(stderr, "lamina: --ram-experts takes auto, cpu or gpu, not '%s'\n", v.c_str());
+        throw lamina::core::Fatal{2};
     }
     /// The locks of the cards the plan took (`devs`, by stage) that --stage-clocks gives one, in `gc` (each tried
     /// once now: one the driver refuses leaves its card at the driver's clocks, said on the console).  A card that
@@ -96,8 +112,8 @@ struct SplitArgs {
             if (!gc.locks(d)) free.push_back(d);
         w.init(free, warm_ms);
     }
-    /// where the layers go, the plan keeping room for prompt chunks of `chunk` rows
-    lamina::core::Placement placement(int chunk) const {
+    /// where the layers go, the plan keeping room for prompt chunks of `chunk` rows (`ram_chunk`: Placement's)
+    lamina::core::Placement placement(int chunk, int ram_chunk) const {
         lamina::core::Placement where;
         where.devs = stage_gpus;
         if (where.devs.empty()) {
@@ -114,6 +130,8 @@ struct SplitArgs {
         where.split = layer_split;
         where.ctx = max_ctx;
         where.chunk = chunk;
+        where.ram_chunk = ram_chunk;
+        where.ram_stream = ram.stream;
         return where;
     }
 };

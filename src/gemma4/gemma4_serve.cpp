@@ -19,6 +19,9 @@ namespace lamina::gemma4 {
 // --prefill auto (the default): a prompt chunk's rows, doubled up to the most while the VRAM holds the whole context
 // beside them (on long prompts each doubling up to 4,096 rows is faster; 8,192 is slower for the 12B)
 constexpr int kPrefillRows = 1024, kPrefillMaxRows = 4096;
+// ... with experts in RAM (4,096 read long prompts a little faster, but leave fewer experts on the cards: slower
+// answers)
+constexpr int kPrefillRamRows = 2048;
 
 struct Args {
     std::string model, drafter, drafter_flag = lamina::kDrafterFlag;
@@ -27,6 +30,7 @@ struct Args {
     lamina::program::SplitArgs split;
     lamina::program::DraftArgs draft;
     int drafts = kDraftsPerStep, prefill = kPrefillRows, prefill_max = kPrefillMaxRows;
+    int prefill_ram = kPrefillRamRows;
     bool serve = false, graphs = true, vision = false;
     lamina::core::CacheOptions copt;
 };
@@ -45,6 +49,7 @@ int parse_args(int argc, char** argv, Args& o) {
             const bool fixed = v != "auto";
             o.prefill = fixed ? std::max(0, std::atoi(v.c_str())) : kPrefillRows;
             o.prefill_max = fixed ? o.prefill : kPrefillMaxRows;
+            o.prefill_ram = fixed ? o.prefill : kPrefillRamRows;
         } else if (a == "--vision") o.vision = true;
         else if (a == "--kv") o.kv = next();
         else if (a == "--drafts-per-step") o.drafts = std::max(0, std::min(kMaxT - 1, std::atoi(next())));
@@ -81,7 +86,7 @@ int run_engine(int argc, char** argv, bool check_only) {
     Args o;
     if (const int rc = parse_args(argc, argv, o); rc != 0) return rc;
     if (check_only) return 0;
-    const Placement where = o.split.placement(o.prefill);
+    const Placement where = o.split.placement(o.prefill, o.prefill_ram);
     CK(cudaSetDevice(where.devs[0]));
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
@@ -104,7 +109,8 @@ int run_engine(int argc, char** argv, bool check_only) {
                      (int) kImagePad.size(), kImagePad.data());
         return 2;
     }
-    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), o.prefill, o.prefill_max, reserve);
+    E.ram_opt = o.split.ram;
+    E.init(m, std::min<int64_t>(o.split.max_ctx, m.g.n_ctx), m.chunk, o.prefill_max, reserve);
     E.drafts = m.drafter.on ? o.drafts : 0;
     lamina::core::GpuClocks clocks;
     o.split.add_clocks(clocks, m.stage_dev);

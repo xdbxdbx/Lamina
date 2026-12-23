@@ -109,5 +109,20 @@ __global__ void k_moe_sum(const float* parts, const float* w, float* y, int k, i
     y[(size_t) t * n + c] = acc;
 }
 
+/// The same over the picks whose expert this card holds alone (slot[ids[e]] >= 0; 0 for a row without one)
+__global__ void k_held_sum(const float* parts, const float* w, const int32_t* ids, const int32_t* slot, float* y, int k,
+                           int n, const int32_t* inv) {
+    const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    float acc = 0.f;
+    for (int j = 0; j < k; ++j) {
+        const size_t e = (size_t) t * k + j;
+        if (slot[ids[e]] < 0) continue;
+        const float p = parts[(size_t) (inv ? inv[e] : (int32_t) e) * n + c] * w[e];
+        acc = acc + p;
+    }
+    y[(size_t) t * n + c] = acc;
+}
+
 }   // namespace
 }   // namespace lamina::kernels

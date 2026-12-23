@@ -26,6 +26,7 @@
 
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/ram_experts.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
@@ -47,6 +48,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -101,10 +103,6 @@ struct Card {
     lamina::core::TokenStage tok_stage;   // pos0's pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
-    // a window's routed blobs of a layer whose experts are in RAM, copied here (its picks' cap of the card's widest
-    // such layer), and their addresses
-    uint8_t* ram_stage = nullptr;
-    unsigned long long* staged = nullptr;
     void* argmax_scratch = nullptr;
     // the decode attention's partials: [rows][heads][chunks] of the widest head
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
@@ -119,6 +117,7 @@ struct Card {
     __half *sk = nullptr, *sv = nullptr;   // a window layer's own K and V [tmax][HKV][hd] until the chunk is done
     // the experts' entries sorted by expert (expert_groups.cuh's sort_entries), MMQ's row map, their products' rows
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
+    int32_t* rrel = nullptr;   // the bounds of a part of the experts (MMQ::Context::run_part's)
     int64_t ident_rows = 0;
     int32_t* hroute = nullptr;                                  // pinned: the most rows an expert has, then the bounds
     float *lg_r = nullptr, *mq_gu = nullptr, *mq_h = nullptr;   // (mq_gu, mq_h: the BF16 experts' in a window too)
@@ -161,6 +160,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     bool float_mats = false;     // a matrix is F16 or BF16 (float_matrix): a prompt chunk's input rounded into pr.x16
     bool bf16_experts = false;   // a layer's experts are BF16 (float activations: experts_rows, experts_gemm)
     int drafts = 0;              // drafts a window (0: none)
+    lamina::core::RamOptions ram_opt;   // (set before init)
+    lamina::core::RamExperts ram;       // the layers' experts in RAM (Layer::ex)
     std::vector<LayerCells> cells;
     int chunks_full = 0, chunks_swa = 0;   // a full layer's chunks over the context, a window layer's
     // pictures (--vision): a forward's rows that take a picture's rows in place of the embedding's; in the window
@@ -244,19 +245,27 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void ffn(const Layer& L, int li, int T);
     /// The per-layer inputs of the forward's T rows (ple_in) from x, the scaled embedding: E2B's and E4B's
     void ple_inputs(int T);
-    void experts(const Layer& L, int T);
-    /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels
-    void experts_rows(const Layer& L, int r0, int T);
-    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert; `to_host`:
-    /// the most rows one has and the bounds in hroute, waited for
-    void route_sorted(const Layer& L, int T, bool to_host);
+    void experts(const Layer& L, int li, int T);
+    /// The router of rows r0 .. r0 + T - 1 (T <= kMaxT): each row's picks and weights, those in RAM on their way
+    void route_rows(const Layer& L, int li, int r0, int T);
+    /// Their experts: grouped by expert on the native kernels
+    void experts_rows(const Layer& L, int li, int r0, int T);
+    void bf16_rows(const Layer& L, int li, int r0, int T);
+    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert (by its
+    /// place where some are in RAM: RamExperts::plan_chunk); `to_host`: the bounds on the host, waited for
+    struct Sorted {
+        int max_rows = 0;                    // the most rows an expert has
+        const int32_t* bounds_h = nullptr;   // (null: on the device alone)
+    };
+    Sorted route_sorted(const Layer& L, int li, int T, bool to_host);
     /// A prompt chunk's experts on MMQ: gate+up and down a launch each
-    void experts_mmq(const Layer& L, int T);
+    void experts_mmq(const Layer& L, int li, int T);
     /// A prompt chunk's BF16 experts: each expert's rows rounded to BF16 (as llama.cpp's cuBLAS path rounds them), its
     /// gate+up and down on the tensor cores
-    void experts_gemm(const Layer& L, int T);
+    void experts_gemm(const Layer& L, int li, int T);
     void quant(const float* in, int n, int T) { pr.quant(in, n, T, st); }
     void mm(const Mat& w, float* out, int T) { pr.mm(w, out, T, st); }
+    void mm_group(std::initializer_list<lamina::prefill::Products::Out> outs, int T) { pr.mm_group(outs, T, st); }
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's

@@ -208,7 +208,6 @@ bool TierGpu::record_graph(const lamina::kernels::cpu::NativeFmt& f, int groups,
     lamina::kernels::NativeExpertLayout L =
         lamina::kernels::native_expert_layout(gu_type, d_type, n_embd_, n_ff_, gu_act, d_act);
     L.q5k_fma = f.q5k_fma;
-    L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
     if (lamina::kernels::cpu::tq_supported(d_type)) {   // the trellis formats are Hadamard-folded (core::PackImage)
         L.had_block = lay_->rotation().block;
         L.d_signs = d_signs_.as<float>();

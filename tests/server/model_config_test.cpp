@@ -15,6 +15,7 @@
 
 #include "../core/gguf_fixture.hpp"
 #include "check.hpp"
+#include "lamina/gemma4/split.hpp"
 #include "lamina/inkling2/geometry.hpp"
 
 #include <algorithm>
@@ -1029,6 +1030,19 @@ int main() {
         out = report(small, {"--max-context", "2000000"}, st);
         CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
 
+        // --layer-split: its counts in place of the fewest cards, refused as the start refuses them
+        out = report(sized(3ull << 30), {"--layer-split", "3,3"}, st);
+        CHECK(out.find("layers 0-2 on GPU 1 (9.0 GiB) and layers 3-5 on GPU 0 (10.0 GiB)") != std::string::npos &&
+              st.empty());
+        out = report(sized(3ull << 30), {"--layer-split", "3,2"}, st);
+        CHECK(st.size() == 1 && st[0] == "--layer-split: the counts add up to 5 layers, the model has 6");
+        out = report(sized(3ull << 30), {"--layer-split", "6"}, st);
+        CHECK(st.size() == 1 && st[0] == "--layer-split takes a layer count for every GPU (2)");
+        out = report(sized(3ull << 30), {"--layer-split", "5,1"}, st);   // (the drafter reads layer 4's cells)
+        CHECK(st.size() == 1 && st[0].find("the last GPU takes the layers from 4 on") != std::string::npos);
+        out = report(small, {"--layer-split", "3,3"}, st);
+        CHECK(st.size() == 1 && st[0] == lamina::gemma4::kOneCardSplit);
+
         // NemoChonk: its split planned at the longest context it holds, the embedding in RAM, the file's MTP block
         // drafting with the last card (its cells there too); with --drafts-per-step 0 or no block, none
         lamina::ModelFacts nc = sized(5ull << 30);
@@ -1057,8 +1071,16 @@ int main() {
         nc.unread_bytes = 0;
         out = report(nc, json::array(), st);
         CHECK(out.find("  drafts: none (no MTP block in the model's file") != std::string::npos && st.empty());
-        // a file its cards do not hold: its last layers' experts in pinned RAM until they do, the start allowed;
-        // its file's block then drafts only where asked
+        // --layer-split: the counts at the longest context they hold; counts its cards do not hold, a stop
+        nc.layer_bytes.assign(6, 3ull << 30);
+        nc.bytes = 20ull << 30;
+        out = report(nc, {"--layer-split", "4,2"}, st);
+        CHECK(out.find("layers 0-3 on GPU 1 (12.0 GiB) and layers 4-5 on GPU 0 (7.0 GiB)") != std::string::npos &&
+              out.find("  context: about ") != std::string::npos && st.empty());
+        out = report(nc, {"--layer-split", "1,5"}, st);
+        CHECK(st.size() == 1 && st[0].find("with --layer-split's counts: others, another GPU") != std::string::npos);
+        // a file its cards do not hold: some of each layer's experts in pinned RAM until they do, the start allowed;
+        // its file's block then drafts one a window
         lamina::ModelFacts big = sized(12ull << 30);
         big.arch = "nemochonk";
         big.context = 1048576;
@@ -1067,24 +1089,54 @@ int main() {
         big.card_cell_bytes = 256;
         big.layer_expert_bytes.assign(6, 11ull << 30);
         big.n_expert = 512;
-        big.expert_window = 80;
         out = report(big, json::array(), st);
-        CHECK(out.find("the embedding and the experts of layers") != std::string::npos &&
-              out.find("read across their cards' links") != std::string::npos && st.empty());
-        CHECK(out.find("the experts of layers 0-") == std::string::npos);   // (the last layers first, not every one)
+        CHECK(out.find("the embedding and ") != std::string::npos &&
+              out.find(" of the 512 experts of layers 0-5 (a text's least used: slower)") != std::string::npos &&
+              st.empty());
         big.unread_bytes = 1ull << 30;
         big.bytes += big.unread_bytes;
         out = report(big, json::array(), st);
-        CHECK(out.find("  drafts: none (with experts in RAM") != std::string::npos && st.empty());
+        CHECK(out.find("  drafts: the file's MTP block, up to 1 a window") != std::string::npos && st.empty());
         out = report(big, {"--drafts-per-step", "2"}, st);
         CHECK(out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
-        // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more layers' experts in RAM
+        // with --layer-split the experts of the card that overflows, the last card's kept where it holds them
+        big.unread_bytes = 0;
+        big.bytes = 73ull << 30;
+        out = report(big, {"--layer-split", "5,1", "--prefill", "1024"}, st);
+        CHECK(out.find(" experts of layers 0-4 (") != std::string::npos && st.empty());
+        // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more experts in RAM
         const json reserved{{"model", big.path},
                             {"gpu", json::array({{{"id", "GPU-a"}, {"reserve", "12G"}}, "GPU-b"})},
                             {"args", json::array()},
                             {"vision", false}};
         out = report_lines(reserved, two, big, 100ull << 30, &st);
-        CHECK(out.find("the experts of layers") != std::string::npos && st.empty());
+        CHECK(out.find(" experts of layers 0-5 (") != std::string::npos && st.empty());
+        // Mistral 5 Nano split by its experts: the first card's layers, every card's share, the longest context;
+        // layer counts, a context or a file the cards do not hold: a stop
+        lamina::ModelFacts shared = sized(5ull << 30);
+        shared.arch = "nemochonk";
+        shared.context = 1048576;
+        shared.draft_from = -1;
+        shared.host_bytes = 1ull << 30;
+        shared.card_cell_bytes = 256;
+        shared.layer_expert_bytes.assign(6, 4ull << 30);
+        shared.n_expert = 512;
+        out = report(shared, {"--expert-split", "1"}, st);
+        CHECK(out.find(", each layer's experts also on GPU 0") != std::string::npos &&
+              out.find("  VRAM: every layer on GPU 1 (") != std::string::npos &&
+              out.find("each layer's 512 experts over its GPUs: ") != std::string::npos &&
+              out.find("  context: about ") != std::string::npos && st.empty());
+        out = report(shared, {"--expert-split", "1", "--layer-split", "3,3"}, st);
+        CHECK(st.size() == 1 && st[0] == "--expert-split 1 takes no --layer-split");
+        out = report(shared, {"--expert-split", "1", "--max-context", "1000000000"}, st);
+        CHECK(st.size() == 1 && st[0].find("--max-context 1000000000 is past the about ") == 0);
+        shared.layer_expert_bytes.assign(6, 14ull << 30);
+        shared.layer_bytes.assign(6, 15ull << 30);
+        shared.bytes = 92ull << 30;
+        out = report(shared, {"--expert-split", "1"}, st);
+        CHECK(st.size() == 1 && st[0].find("its GPUs do not hold the model at ") == 0);
+        out = report(shared, {"--expert-split", "0"}, st);
+        CHECK(out.find("every layer on GPU") == std::string::npos);
     }
 
     {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of

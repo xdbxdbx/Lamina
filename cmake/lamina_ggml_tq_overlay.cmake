@@ -168,7 +168,7 @@ function(lamina_ggml_tq_overlay GGML OUT)
   _tq_edit(_m REPLACE "static __global__ void mul_mat_q(\n        const char * __restrict__ x, const char * __restrict__ x_gate,"
     "static __global__ void mul_mat_q(\n        LAMINA_MMQ_X_PARAMS, const char * __restrict__ x_gate,")
   set(_xoff "const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*")
-  set(_xbase "const char * x = LAMINA_MMQ_X_PICK(fastdiv(zt, channel_ratio));")
+  set(_xbase "const char * x = dense ? x0 : LAMINA_MMQ_X_PICK(fastdiv(zt, channel_ratio));")
   _tq_edit(_m BEFORE "        ${_xoff}I_dst*stride_row_x;" "        ${_xbase}\n")   # one tile, tiling
   _tq_edit(_m BEFORE "\n        ${_xoff}I*stride_row_x;" "\n        ${_xbase}")      # stream-k, the tiles it finishes
   _tq_edit(_m BEFORE "\n    ${_xoff}I*stride_row_x;" "\n    ${_xbase}")              # stream-k, its last tile's part
@@ -177,6 +177,20 @@ function(lamina_ggml_tq_overlay GGML OUT)
   _tq_edit(_m AFTER "static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {\n"
     "    GGML_ASSERT(!args.x_tab || args.nchannels_x <= 16); // LAMINA: the kernel's 16 bases\n    const char * xb[16];\n    for (int i = 0; i < 16; ++i) {\n        xb[i] = args.x_tab ? args.x_tab[i] : args.x;\n    }\n")
   _tq_edit_all(_m "(args.x, (const char *) args.fusion.gate," "(LAMINA_MMQ_X_ARGS(xb), (const char *) args.fusion.gate," 3)
+
+  # ---- mmq.cuh: a dense product's kernel, without the experts' pick and row map ---------------------------------------
+  # The picked base takes registers through the whole tile: on an RTX 3090 a dense model's Q4_0 prompt products ran 2%
+  # longer than ggml's kernel, Q6_K's and Q8_0's up to 1% on an RTX 5070 Ti.  An instance of its own for those types at
+  # the widest tile, which every chunk of 113 rows or more takes, reads the one matrix; the other types and widths, where
+  # it measured no gain or runs short, keep the one kernel and the program its size.
+  _tq_edit(_m BEFORE "// LAMINA: x as 16 bases (lamina_ggml_tq_overlay.cmake)\n"
+    "// LAMINA: whether dense products have a kernel of their own (lamina_ggml_tq_overlay.cmake)\ntemplate <ggml_type type, int J, bool fallback, bool has_fusion>\nstatic constexpr bool lamina_mmq_dense = J == 128 && !fallback && !has_fusion &&\n    (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0);\n\n")
+  _tq_edit(_m REPLACE "bool has_fusion, bool force_tiling = false>\n__launch_bounds__"
+    "bool has_fusion, bool force_tiling = false, bool dense = false>\n__launch_bounds__")
+  _tq_edit_all(_m "if (ids_dst) {" "if (!dense && ids_dst) {" 3)
+  _tq_edit(_m AFTER "    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);\n"
+    "    auto * kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;\n    if constexpr (lamina_mmq_dense<type, J, fallback, has_fusion>) { // LAMINA\n        if (!args.ids_dst && !args.x_tab) {\n            kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, true>;\n            CUDA_SET_SHARED_MEMORY_LIMIT(kernel, nbytes_shared);\n        }\n    }\n")
+  _tq_edit_all(_m "    mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<" "    kernel<<<" 2)
 
   # ---- mmq.cuh: the stream-k fixup instantiated once per distinct body (src/prefill/mmq_fixup.cu) ---------------------
   # mul_mat_q_stream_k_fixup is a template of the type, yet its code reads only the tile's width, the row layout, its

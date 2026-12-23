@@ -74,6 +74,21 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 /// apart); 0 where the split does not apply (a vocabulary past what its merge holds)
 size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab);
 
+/// sample_tokens' split top_k for logits held in parts, each on a GPU of its own (core::SplitHead): every part's
+/// kTopKListSpan ids keep their top_k, the lists meet on one GPU, and the pick is sample_tokens' of the whole rows.
+/// Whether a draw can go that way: a sampled one without a penalty window or a logit_bias (rows on one GPU alone).
+bool samples_by_lists(const SamplerParams& p, const int* history, int n_tokens, int n_vocab);
+inline constexpr int kTopKListSpan = 4096;
+/// The lists of the ids [first, first + n_rows) of `n_vocab` (`first` a multiple of kTopKListSpan) from their logits,
+/// n_rows a token, into their places among the whole rows' (`lists`: sample_tokens_scratch_bytes, device or mapped)
+void top_k_lists(const float* logits, int n_tokens, int first, int n_rows, int n_vocab, const int* history,
+                 int history_len, const SamplerParams& p, void* lists, void* stream);
+/// The lists of the ids from `first` on, from mapped memory into the same places of the device's
+void copy_top_k_lists(void* dst, const void* src, int n_tokens, int first, int n_vocab, const SamplerParams& p,
+                      void* stream);
+/// The picks from every id's lists
+void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream);
+
 // flags[t] = 1 where row t of `logits` (n floats a row) holds a NaN or an infinity, else 0.  Device pointers; the
 // launch zeroes the flags first.
 void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void* stream);

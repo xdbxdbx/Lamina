@@ -47,9 +47,10 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 // and scaled by its norm) and writes its output back (each stream the mix of the old ones plus the output's weight
 // times the output).
 
-/// A write of a part's output `upd` [rows][n] back into the streams (upd null: none)
+/// A write of a part's output `upd` [rows][n], plus `upd2` where it has a second one, back into the streams (upd null:
+/// none)
 struct HcWrite {
-    const float *mix = nullptr, *w = nullptr, *upd = nullptr;
+    const float *mix = nullptr, *w = nullptr, *upd = nullptr, *upd2 = nullptr;
 };
 /// A read of the streams into `out` [rows][n] (out null: none)
 struct HcRead {
@@ -57,48 +58,77 @@ struct HcRead {
     float* out = nullptr;
 };
 
-/// A row a block: the write first, then up to two reads of the streams it leaves.  llama.cpp's orders: a read's sum is
-/// the MMVF's (lanes 0, 1, 2 folded as (0 + 2) + 1), the mix's an F32 GEMM's, the output's product added after it.
-__global__ void __launch_bounds__(kThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
+/// The small weights of k_hc's write and reads in registers, loaded once: the streams' stores could alias them
+struct HcWeights {
+    float mix[kStreams * kStreams], w[kStreams], r0[kStreams], r1[kStreams];
+    __device__ __forceinline__ HcWeights(const HcWrite& wr, const HcRead& a, const HcRead& b) {
+#pragma unroll
+        for (int i = 0; i < kStreams * kStreams; ++i) mix[i] = wr.upd ? wr.mix[i] : 0.f;
+#pragma unroll
+        for (int i = 0; i < kStreams; ++i) {
+            w[i] = wr.upd ? wr.w[i] : 0.f;
+            r0[i] = a.out ? a.w[i] : 0.f;
+            r1[i] = b.out ? b.w[i] : 0.f;
+        }
+    }
+};
+
+/// Stream i's value after a write: llama.cpp's F32 GEMM of the mix, the output's product added after it
+__device__ __forceinline__ float hc_mixed(const HcWeights& hw, int i, float s0, float s1, float s2, float u) {
+    const float* m = hw.mix + i * kStreams;
+    return __fadd_rn(fmaf(m[2], s2, fmaf(m[1], s1, m[0] * s0)), __fmul_rn(hw.w[i], u));
+}
+/// A read's sum in llama.cpp's MMVF order: lanes 0, 1, 2 folded as (0 + 2) + 1
+__device__ __forceinline__ float hc_sum(const float (&w)[kStreams], float s0, float s1, float s2) {
+    return __fadd_rn(__fadd_rn(w[0] * s0, w[2] * s2), w[1] * s1);
+}
+
+constexpr int kRowThreads = 1024;   // k_hc's and k_layer_norm's block: a row in few passes, each waits for its loads
+
+/// k_hc's dynamic shared memory: the reads' rows of n floats
+inline size_t hc_smem(int n, int reads) { return (size_t) reads * n * sizeof(float); }
+
+/// A row a block: the write first, then up to two reads (r1 only beside r0) of the streams it leaves, held in shared
+/// memory until their RMS is known.  The squares are summed as kThreads threads a row would.
+__global__ void __launch_bounds__(kRowThreads) k_hc(float* hs, int n, HcWrite wr, HcRead r0, HcRead r1, float eps) {
+    extern __shared__ float held[];
     __shared__ float sh[32];
     const size_t t = blockIdx.x;
+    const int tid = threadIdx.x;
     float* row = hs + t * kStreams * n;
     const float* u = wr.upd ? wr.upd + t * n : nullptr;
+    const float* u2 = wr.upd2 ? wr.upd2 + t * n : nullptr;
     float* o0 = r0.out ? r0.out + t * n : nullptr;
     float* o1 = r1.out ? r1.out + t * n : nullptr;
-    float ss0 = 0.f, ss1 = 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+    const HcWeights hw(wr, r0, r1);
+    for (int c = tid; c < n; c += blockDim.x) {
         float s0 = row[c], s1 = row[n + c], s2 = row[2 * n + c];
         if (u) {
-            const float uc = u[c];
-            const float* m = wr.mix;
-            const float n0 = __fadd_rn(fmaf(m[2], s2, fmaf(m[1], s1, m[0] * s0)), __fmul_rn(wr.w[0], uc));
-            const float n1 = __fadd_rn(fmaf(m[5], s2, fmaf(m[4], s1, m[3] * s0)), __fmul_rn(wr.w[1], uc));
-            const float n2 = __fadd_rn(fmaf(m[8], s2, fmaf(m[7], s1, m[6] * s0)), __fmul_rn(wr.w[2], uc));
+            const float uc = u2 ? __fadd_rn(u[c], u2[c]) : u[c];
+            const float n0 = hc_mixed(hw, 0, s0, s1, s2, uc), n1 = hc_mixed(hw, 1, s0, s1, s2, uc);
+            s2 = hc_mixed(hw, 2, s0, s1, s2, uc);
             s0 = n0;
             s1 = n1;
-            s2 = n2;
             row[c] = s0;
             row[n + c] = s1;
             row[2 * n + c] = s2;
         }
-        if (o0) {
-            const float v = __fadd_rn(__fadd_rn(r0.w[0] * s0, r0.w[2] * s2), r0.w[1] * s1);
-            o0[c] = v;
-            ss0 += v * v;
-        }
-        if (o1) {
-            const float v = __fadd_rn(__fadd_rn(r1.w[0] * s0, r1.w[2] * s2), r1.w[1] * s1);
-            o1[c] = v;
-            ss1 += v * v;
-        }
+        if (o0) held[c] = hc_sum(hw.r0, s0, s1, s2);
+        if (o1) held[n + c] = hc_sum(hw.r1, s0, s1, s2);
     }
     if (o0 == nullptr) return;   // (the same for the whole block)
-    const float sc0 = rsqrtf(block_sum(ss0, sh) / (float) n + eps);
-    const float sc1 = o1 ? rsqrtf(block_sum(ss1, sh) / (float) n + eps) : 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        o0[c] = sc0 * o0[c] * r0.norm[c];
-        if (o1) o1[c] = sc1 * o1[c] * r1.norm[c];
+    __syncthreads();
+    const auto rms_scale = [&](const float* v) {
+        float ss = 0.f;
+        if (tid < kThreads)
+            for (int c = tid; c < n; c += kThreads) ss += v[c] * v[c];
+        return rsqrtf(block_sum(ss, sh) / (float) n + eps);
+    };
+    const float sc0 = rms_scale(held);
+    const float sc1 = o1 ? rms_scale(held + n) : 0.f;
+    for (int c = tid; c < n; c += blockDim.x) {
+        o0[c] = sc0 * held[c] * r0.norm[c];
+        if (o1) o1[c] = sc1 * held[n + c] * r1.norm[c];
     }
 }
 
@@ -125,27 +155,38 @@ __global__ void __launch_bounds__(kThreads) k_rms(const float* x, const float* w
     for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = sc * xr[c] * w[c];
 }
 
-/// The mean and variance of a row of n as ggml-cuda's norm_f32 takes them (the sums of x and x^2 in one pass)
+/// The mean and variance of a row of n as ggml-cuda's norm_f32 takes them (the sums of x and x^2 in one pass, by
+/// kThreads threads at most)
 __device__ __forceinline__ float2 mean_inv_std(const float* x, int n, float eps, float* sh) {
+    const int threads = min((int) blockDim.x, kThreads);
     float s = 0.f, s2 = 0.f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        s += x[c];
-        s2 += x[c] * x[c];
-    }
+    if (threadIdx.x < threads)
+        for (int c = threadIdx.x; c < n; c += threads) {
+            s += x[c];
+            s2 += x[c] * x[c];
+        }
     s = block_sum(s, sh);
     s2 = block_sum(s2, sh);
     const float mean = s / (float) n, var = s2 / (float) n - mean * mean;
     return make_float2(mean, rsqrtf(var + eps));
 }
 
-/// y[t] = layer_norm(x[t]) * w + b over rows of n (a row a block)
-__global__ void __launch_bounds__(kThreads) k_layer_norm(const float* x, const float* w, const float* b, float* y,
-                                                         int n, float eps) {
+/// k_layer_norm's dynamic shared memory: a row of n floats
+inline size_t layer_norm_smem(int n) { return (size_t) n * sizeof(float); }
+
+/// k_layer_norm's threads a row: a few rows wait for their loads, a chunk's keep the memory busy
+inline int layer_norm_threads(int rows) { return rows <= kMaxT ? kRowThreads : kThreads; }
+
+/// y[t] = layer_norm(x[t]) * w + b over rows of n (a row a block, held in shared memory until its mean is known)
+__global__ void __launch_bounds__(kRowThreads) k_layer_norm(const float* x, const float* w, const float* b, float* y,
+                                                            int n, float eps) {
+    extern __shared__ float held[];
     __shared__ float sh[32];
     const size_t t = blockIdx.x;
-    const float* xr = x + t * n;
-    const float2 mi = mean_inv_std(xr, n, eps, sh);
-    for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = (xr[c] - mi.x) * mi.y * w[c] + b[c];
+    for (int c = threadIdx.x; c < n; c += blockDim.x) held[c] = x[t * n + c];
+    __syncthreads();
+    const float2 mi = mean_inv_std(held, n, eps, sh);
+    for (int c = threadIdx.x; c < n; c += blockDim.x) y[t * n + c] = (held[c] - mi.x) * mi.y * w[c] + b[c];
 }
 
 /// x = relu(c tanh(x / c))^2 in place (the MLPs' activation)
@@ -154,10 +195,10 @@ __global__ void k_relu2(float* x, int64_t n) {
     if (i < n) x[i] = relu2_soft(x[i], lamina::nemochonk::kReluClamp);
 }
 
-/// y += a
-__global__ void k_add(float* y, const float* a, int64_t n) {
+/// y += a, or a + b where there is a b
+__global__ void k_add(float* y, const float* a, const float* b, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = y[i] + a[i];
+    if (i < n) y[i] = y[i] + (b ? __fadd_rn(a[i], b[i]) : a[i]);
 }
 
 /// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for
@@ -205,38 +246,51 @@ constexpr int kSteps = (int) lamina::nemochonk::kHouseholder;
 constexpr int kGdpVecs = 1 + kSteps;               // a token's head: q, then the steps' k
 constexpr float kQkScale = 0.08838834764831845f;   // 1 / sqrt(kSsmState)
 constexpr int kConvThreads = 2 * kSsmState;        // k_gdp_conv's block: two vectors' channels
+constexpr int kConvRows = 16;                      // ... and a prompt chunk's rows
 constexpr float kSoftplusLinear = 20.f;            // softplus(x) = x from here (ggml's)
 
 /// y[t][c] = silu(sum_j taps[c][j] x[t - 3 + j][c]), the rows before the first from `state` (ggml_ssm_conv's sum);
 /// q's and the k's vectors (the first nq + nk channels, kSsmState each: a block's halves) L2-normed (llama.cpp's
-/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128))
+/// build_gdn_l2_norm: an RMS norm of eps / 128, then 1 / sqrt(128)).  A block takes `per` rows of its channels, a
+/// thread keeping the kConvTail rows before in registers: grid (blocks(C, kConvThreads), ceil(T / per)).
 __global__ void __launch_bounds__(kConvThreads) k_gdp_conv(ConvIn in, const float* taps, const float* state, float* y,
-                                                           float eps) {
+                                                           float eps, int T, int per) {
+    constexpr int kWarps = kSsmState / 32;
     __shared__ float part[kConvThreads / 32];
-    const int C = in.channels(), t = blockIdx.y, tid = threadIdx.x;
-    const int c = blockIdx.x * kConvThreads + tid;
-    float s = 0.f;
-    if (c < C) {
-#pragma unroll
-        for (int j = 0; j < kConvTaps; ++j) {
-            const int r = t - kConvTail + j;
-            const float x = r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c];
-            s += x * taps[(size_t) c * kConvTaps + j];
-        }
-        s = silu_fast(s);
-    }
+    const int C = in.channels(), tid = threadIdx.x, c = blockIdx.x * kConvThreads + tid;
     const int half = tid / kSsmState, first = blockIdx.x * kConvThreads + half * kSsmState;
-    if (first < in.nq + in.nk) {   // (a whole half: nq and nk are multiples of kSsmState)
-        constexpr int kWarps = kSsmState / 32;
-        const float w = warp_sum(s * s);
-        if ((tid & 31) == 0) part[tid >> 5] = w;
-        lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
-        float ss = 0.f;
+    const bool here = c < C, normed = first < in.nq + in.nk;   // (a whole half: nq and nk are multiples of kSsmState)
+    const auto at = [&](int r) { return r >= 0 ? in.at(r, c) : state[(size_t) (kConvTail + r) * C + c]; };
+    const int t0 = blockIdx.y * per, t1 = min(T, t0 + per);
+    float x[kConvTaps] = {}, w[kConvTaps] = {};
+    if (here) {
 #pragma unroll
-        for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
-        s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+        for (int j = 0; j < kConvTaps; ++j) w[j] = taps[(size_t) c * kConvTaps + j];
+#pragma unroll
+        for (int j = 0; j < kConvTail; ++j) x[j + 1] = at(t0 - kConvTail + j);
     }
-    if (c < C) y[(size_t) t * C + c] = s;
+    for (int t = t0; t < t1; ++t) {
+        float s = 0.f;
+        if (here) {
+#pragma unroll
+            for (int j = 0; j < kConvTail; ++j) x[j] = x[j + 1];
+            x[kConvTail] = at(t);
+#pragma unroll
+            for (int j = 0; j < kConvTaps; ++j) s += x[j] * w[j];
+            s = silu_fast(s);
+        }
+        if (normed) {
+            const float sum = warp_sum(s * s);
+            if ((tid & 31) == 0) part[tid >> 5] = sum;
+            lamina::kernels::bar_sync(1 + half, kSsmState);   // (the half's warps alone)
+            float ss = 0.f;
+#pragma unroll
+            for (int i = 0; i < kWarps; ++i) ss += part[half * kWarps + i];
+            lamina::kernels::bar_sync(1 + half, kSsmState);   // (read before the next row's)
+            s *= rsqrtf(ss / (float) kSsmState + eps / (float) kSsmState) * kQkScale;
+        }
+        if (here) y[(size_t) t * C + c] = s;
+    }
 }
 
 /// The conv state after T rows: the last kConvTail rows of [state; x] (a thread a channel)
@@ -403,48 +457,69 @@ __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const flo
 __device__ __forceinline__ int seen(const int32_t* pos0, int t) { return *pos0 + t + 1; }
 
 constexpr int kScoreCells = 256;   // k_scores' cells a block (a thread each)
+constexpr int kScoreRows = 8;      // ... and rows, at most
 constexpr int kNanoHeads = 4;      // Mistral 5 Nano's indexer
 
-// Adjacent lanes read different keys. Fetch eight dimensions per load, keeping the pairwise accumulation order.
-__device__ __forceinline__ float index_score(const __half* key, const float qs[][kIdxDim], const float* ws, int heads) {
-    constexpr int pairs = sizeof(uint4) / sizeof(__half2);
-    float acc[kIdxHeadsMax] = {};
-    for (int d = 0; d < kIdxDim; d += 2 * pairs) {
+/// The scores of the R rows whose queries lie in `qs` (`heads` of kIdxDim values a row) at one key: sum_h relu(q[h] .
+/// key) ws[h], the products summed in pairs of dimensions, whatever R is.  (A lane a key: eight dimensions a load.)
+template <int R>
+__device__ __forceinline__ void index_scores(const __half* key, const float4* qs, const float ws[][kIdxHeadsMax],
+                                             int heads, float (&s)[R]) {
+    constexpr int kLoad = sizeof(uint4) / sizeof(__half), kQuads = kIdxDim / 4;
+    float acc[R][kIdxHeadsMax] = {};
+    for (int d = 0; d < kIdxDim; d += kLoad) {
         const uint4 pack = *reinterpret_cast<const uint4*>(key + d);
+        float2 kv[kLoad / 2];
 #pragma unroll
-        for (int j = 0; j < pairs; ++j) {
-            const float2 kv = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
+        for (int j = 0; j < kLoad / 2; ++j) kv[j] = __half22float2(reinterpret_cast<const __half2*>(&pack)[j]);
 #pragma unroll
-            for (int h = 0; h < kIdxHeadsMax; ++h)
-                if (h < heads) acc[h] += qs[h][d + 2 * j] * kv.x + qs[h][d + 2 * j + 1] * kv.y;
-        }
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int h = 0; h < kIdxHeadsMax; ++h) {
+                if (h >= heads) continue;
+#pragma unroll
+                for (int j = 0; j < kLoad / 4; ++j) {
+                    const float4 q = qs[(r * heads + h) * kQuads + d / 4 + j];
+                    acc[r][h] += q.x * kv[2 * j].x + q.y * kv[2 * j].y;
+                    acc[r][h] += q.z * kv[2 * j + 1].x + q.w * kv[2 * j + 1].y;
+                }
+            }
     }
-    float s = 0.f;
 #pragma unroll
-    for (int h = 0; h < kIdxHeadsMax; ++h)
-        if (h < heads) s += fmaxf(acc[h], 0.f) * ws[h];
-    return s;
+    for (int r = 0; r < R; ++r) {
+        s[r] = 0.f;
+#pragma unroll
+        for (int h = 0; h < kIdxHeadsMax; ++h)
+            if (h < heads) s[r] += fmaxf(acc[r][h], 0.f) * ws[r][h];
+    }
 }
 
-/// The indexer's scores of row t over the cells it sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale (llama.cpp's
-/// lightning indexer, its weights scaled first); rows that see no more than `top_k` cells skipped (they attend every
-/// cell).  Grid (blocks a row, each taking every gridDim.x-th tile of 256 cells; rows from r0): its size the
-/// context's, not the position's (a graph's launch).
+/// The indexer's scores of rows [r0, r0 + nr) over the cells each sees: sum_h relu(q[t][h] . key[c]) w[t][h] wscale
+/// (llama.cpp's lightning indexer, its weights scaled first), row t's in scores[t - r0].  A block takes R rows, so the
+/// keys are read once for them; one whose rows see no more than `top_k` cells ends (they attend every cell).  Grid
+/// (blocks a row, each taking every gridDim.x-th tile of 256 cells; ceil(nr / R)): its size the context's, not the
+/// position's (a graph's launch).
+template <int R>
 __global__ void __launch_bounds__(kScoreCells) k_scores(const float* q, const float* w, int heads, const __half* keys,
-                                                        const int32_t* pos0, int top_k, int r0, float wscale,
+                                                        const int32_t* pos0, int top_k, int r0, int nr, float wscale,
                                                         float* scores, size_t ld) {
-    __shared__ float qs[kIdxHeadsMax][kIdxDim];
-    __shared__ float ws[kIdxHeadsMax];
-    const int t = r0 + blockIdx.y, n = seen(pos0, t);
+    __shared__ float4 qs[R * kIdxHeadsMax * kIdxDim / 4];
+    __shared__ float ws[R][kIdxHeadsMax];
+    const int first = blockIdx.y * R, rows = min(R, nr - first), n = seen(pos0, r0 + first + rows - 1);
     if (n <= top_k || blockIdx.x * kScoreCells >= n) return;   // (the same for the whole block)
-    for (int i = threadIdx.x; i < heads * kIdxDim; i += blockDim.x)
-        qs[i / kIdxDim][i % kIdxDim] = q[(size_t) t * heads * kIdxDim + i];
-    if (threadIdx.x < heads) ws[threadIdx.x] = w[(size_t) t * heads + threadIdx.x] * wscale;
+    const size_t t = r0 + first;
+    const float4* const q0 = reinterpret_cast<const float4*>(q + t * heads * kIdxDim);
+    for (int i = threadIdx.x; i < rows * heads * kIdxDim / 4; i += blockDim.x) qs[i] = q0[i];
+    for (int i = threadIdx.x; i < rows * heads; i += blockDim.x) ws[i / heads][i % heads] = w[t * heads + i] * wscale;
     __syncthreads();
     for (int c = blockIdx.x * kScoreCells + threadIdx.x; c < n; c += gridDim.x * kScoreCells) {
         const __half* key = keys + (size_t) c * kIdxDim;
-        scores[(size_t) blockIdx.y * ld + c] =
-            heads == kNanoHeads ? index_score(key, qs, ws, kNanoHeads) : index_score(key, qs, ws, heads);
+        float s[R];
+        if (heads == kNanoHeads) index_scores<R>(key, qs, ws, kNanoHeads, s);
+        else index_scores<R>(key, qs, ws, heads, s);
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < rows) scores[(size_t) (first + r) * ld + c] = s[r];
     }
 }
 

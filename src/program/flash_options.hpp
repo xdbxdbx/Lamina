@@ -84,8 +84,10 @@ struct Options {
     /// them after the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session.
     bool no_prefill_borrow = false;
     /// With --second-gpu, the prompt path's experts the main GPU's cache does not hold run on the second GPU
-    /// (default); `--no-prompt-offload` streams them to the main GPU instead.
-    bool no_prompt_offload = false;
+    /// (`--prompt-offload`) or are streamed to the main GPU (`--no-prompt-offload`); by default what the two links move
+    /// sooner (FlashEngine::place_prompt_experts).
+    enum class PromptOffload { Auto, Tier, Main };
+    PromptOffload prompt_offload = PromptOffload::Auto;
     /// --serve: a throw-away prompt part through the prompt path before READY (the kernels its first part loads);
     /// `--no-warmup` leaves that to the first request.
     bool no_warmup = false;
@@ -138,7 +140,7 @@ struct Options {
     uint64_t expert_cache_bytes = 0;   ///< the main GPU's cache=SIZE: its slots once their size is known
     bool vram_pin_auto = false;        ///< the main GPU's vram-only=auto
     std::vector<double> second_gpu_gib{0.0};
-    /// default (empty): 2048 MiB on a GPU the desktop or another graphics program uses, 512 on a headless one
+    /// default (empty): 1,536 MiB on a GPU the desktop or another graphics program uses, 512 on a headless one
     /// (gpu_select.hpp's probe)
     std::vector<double> second_gpu_reserve_mib;
     double second_gpu_min_mb = 4.0;   ///< a layer's misses from which the tiers take
@@ -282,13 +284,14 @@ struct Options {
 /// decision after the parse.
 struct Resolved {
     explicit Resolved(const Options& o)
-        : no_prompt_offload(o.no_prompt_offload), tier_names(o.tier_names), tier_cards(o.tier_cards),
-          adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus), second_gpu(o.second_gpu),
-          ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers), mtp(o.mtp), tier_set(o.tier_set),
-          expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib), prefill_chunk(o.prefill_chunk),
-          feed_max(o.feed_max), prompt_split(o.prompt_split), max_context(o.max_context), pcie_mode(o.pcie_mode),
-          prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {}
-    bool no_prompt_offload;
+        : no_prompt_offload(o.prompt_offload == Options::PromptOffload::Main), tier_names(o.tier_names),
+          tier_cards(o.tier_cards), adapt_every(o.adapt_every), main_gpu(o.main_gpu), tier_gpus(o.tier_gpus),
+          second_gpu(o.second_gpu), ple_gguf(o.ple_gguf), pcie_frac(o.pcie_frac), prompt_tiers(o.prompt_tiers),
+          mtp(o.mtp), tier_set(o.tier_set), expert_cache(o.expert_cache), vram_reserve_mib(o.vram_reserve_mib),
+          prefill_chunk(o.prefill_chunk), feed_max(o.feed_max), prompt_split(o.prompt_split),
+          max_context(o.max_context), pcie_mode(o.pcie_mode), prefill_borrow(!o.no_prefill_borrow), eos_ids(o.eos_ids) {
+    }
+    bool no_prompt_offload;   // (auto's answer once the caches are filled)
     std::vector<std::string> tier_names;
     std::vector<lamina::program::GpuCard> tier_cards;
     int adapt_every;

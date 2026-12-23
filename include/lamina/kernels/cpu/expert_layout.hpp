@@ -75,18 +75,12 @@ bool cpu_gather_fast_here();
 /// later, P- and E-cores alike; the same integer sums): cpu_avx2_ok() and CPUID 7.1:EAX[4].  LAMINA_NO_AVXVNNI=1 and
 /// LAMINA_FORCE_ISA=avx2 answer no.
 bool cpu_avxvnni_ok();
-/// Whether this CPU has MONITORX / MWAITX (AMD: CPUID 8000_0001h ECX[29]; user-mode instructions, nothing asked of
-/// the OS): the pool's parked workers wait in them (pool.hpp).  LAMINA_NO_MWAITX=1 answers no.
-bool cpu_mwaitx_ok();
-/// Whether this CPU has UMONITOR / UMWAIT (Intel's WAITPKG: CPUID 7h ECX[5], Alder Lake and Sapphire Rapids on;
-/// user-mode instructions, their longest wait the OS's limit): the pool's parked workers wait in them where the CPU
-/// has no MWAITX (pool.hpp).  LAMINA_NO_UMWAIT=1 answers no.
-bool cpu_waitpkg_ok();
 /// Whether a native pack's matrices of this ggml type and input width `n_in` run on Lamina's own Q2_0 kernels
 /// (q2_rows_any's AVX-512 and AVX2 rows; the AVX2 rows pair 64-value blocks, so a width that is not a multiple of 128
-/// takes ggml-cpu's dot there).  On arm64 a Q2_0 layer takes ggml-cpu's own Q2_0 vec_dot like every other native type.
+/// takes ggml-cpu's dot there), up to the H values an ActQ holds.  On arm64 a Q2_0 layer takes ggml-cpu's own Q2_0
+/// vec_dot like every other native type.
 inline bool q2_native_kernels(int type, int64_t n_in) {
-    return type == GgmlType::Q2_0 && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % (2 * QK) == 0);
+    return type == GgmlType::Q2_0 && n_in <= H && cpu_avx2_ok() && (cpu_avx512_ok() || n_in % (2 * QK) == 0);
 }
 /// The CPU's brand string (CPUID 0x80000002..4), for messages; "unknown" when it has none.
 std::string cpu_name();

@@ -92,6 +92,7 @@ __global__ void bf16_expert_mmvf_kernel(const uint8_t* __restrict__ w, size_t st
                                         const int32_t* __restrict__ ids, const float* __restrict__ x, int per_row,
                                         float* __restrict__ y, int n_in, int n_out) {
     const int e = (int) blockIdx.y, row0 = (int) blockIdx.x * kRows, rows = min(kRows, n_out - row0);
+    if (ids[e] < 0) return;
     const uint16_t* W = reinterpret_cast<const uint16_t*>(w + (size_t) ids[e] * stride + off) + (size_t) row0 * n_in;
     float acc[kRows][1];
     mmvf_multi_rows<BLOCK_SIZE, kRows, false, 1>(x + (size_t) (e / per_row) * n_in, W, n_in, 1, rows, acc);
