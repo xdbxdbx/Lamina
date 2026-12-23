@@ -40,6 +40,9 @@ inline constexpr std::string_view kLent = "LENT";         // LENT <address> <byt
 inline constexpr std::string_view kUnlent = "UNLENT";     // the loan is back
 inline constexpr std::string_view kErr = "ERR";           // ERR <text>: refused, or failed
 inline constexpr std::string_view kNoLoan = "no loan: ";   // an ERR's text when a LEND is refused
+inline constexpr std::string_view kKvPoolFull = "kv_pool_full";
+inline constexpr std::string_view kKvNoVram = "kv_no_vram";
+inline constexpr std::string_view kKvPoolTokens = "kv_pool_tokens";   // INFO key: actual VRAM-capped usable pool tokens
 // an ERR's text for a line that is no request the engine knows
 inline constexpr std::string_view kExpectedGen =
     "expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [key=value ...] <file> <id,id,...>";
@@ -79,6 +82,7 @@ static_assert(size_t(kBtSlot) == kBdoneSlot && size_t(kBadmSlot) == kBdoneSlot, 
 inline constexpr const char* kFinishStop = "stop";
 inline constexpr const char* kFinishCancel = "cancel";
 inline constexpr const char* kFinishLength = "length";
+inline constexpr const char* kFinishPool = "pool";
 inline constexpr const char* kFinishNonfinite = "nonfinite";
 
 /// `line` is a `verb` line with fields: the verb, a space, the rest
