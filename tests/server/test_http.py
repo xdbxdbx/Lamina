@@ -420,6 +420,96 @@ def config_file(**keys):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class KvPool(unittest.TestCase):
+    """A full K/V pool (Flash-Next's lanes) as lamina answers it: a refused request a 503 with Retry-After and the code
+    kv_pool_full or kv_no_vram, streamed or not; an answer the pool cut "length" with "truncated": true, on a stream's
+    last chunk; id_slot validation; and live per-chunk timings."""
+
+    REFUSAL = "ERR kv_pool_full: the sessions' conversations hold the pool"
+    NO_VRAM = "ERR kv_no_vram: no VRAM for the K/V"
+
+    def post(self, port, body):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
+                                     method="POST", headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, dict(e.headers), e.read()
+
+    def test_a_refusal_is_a_503_with_its_code_and_wait(self):
+        port, proc, log = mock_server(self, "--script", self.REFUSAL)
+        wait_ready(port, proc, "lamina", log)
+        status, headers, raw = self.post(port, chat())
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(headers.get("Retry-After"), "10")
+        self.assertEqual(json.loads(raw)["error"]["code"], "kv_pool_full")
+
+    def test_no_vram_is_a_503_with_15s_wait(self):
+        port, proc, log = mock_server(self, "--script", self.NO_VRAM)
+        wait_ready(port, proc, "lamina", log)
+        status, headers, raw = self.post(port, chat())
+        self.assertEqual(status, 503, raw)
+        self.assertEqual(headers.get("Retry-After"), "15")
+        self.assertEqual(json.loads(raw)["error"]["code"], "kv_no_vram")
+
+    def test_a_streamed_refusal_carries_its_code(self):
+        port, proc, log = mock_server(self, "--script", self.REFUSAL)
+        wait_ready(port, proc, "lamina", log)
+        status, headers, raw = self.post(port, chat(stream=True))
+        text = raw.decode(errors="replace")
+        if status == 503:   # refused before the stream started: the answer as unstreamed
+            self.assertEqual(headers.get("Retry-After"), "10")
+            self.assertEqual(json.loads(raw)["error"]["code"], "kv_pool_full")
+        else:   # an error event, never a chunk of text before it
+            events = [json.loads(x[6:]) for x in text.splitlines() if x.startswith("data: {")]
+            errors = [e for e in events if "error" in e]
+            self.assertTrue(errors and errors[-1]["error"]["code"] == "kv_pool_full", text)
+            self.assertFalse(any(e.get("choices", [{}])[0].get("delta", {}).get("content") for e in events), text)
+
+    def test_an_answer_the_pool_cut_is_truncated(self):
+        port, proc, log = mock_server(self, "--script", "POOL|</think>\n\nA partial answer")
+        wait_ready(port, proc, "lamina", log)
+        status, _, raw = self.post(port, chat())
+        body = json.loads(raw)
+        self.assertEqual((status, body["choices"][0]["finish_reason"], body.get("truncated")), (200, "length", True))
+        port2, proc2, log2 = mock_server(self, "--script", "POOL|</think>\n\nA partial answer")
+        wait_ready(port2, proc2, "lamina", log2)
+        status, _, raw = self.post(port2, chat(stream=True))
+        chunks = [json.loads(x[6:]) for x in raw.decode().splitlines() if x.startswith("data: {")]
+        last = [c for c in chunks if c.get("choices") and c["choices"][0].get("finish_reason")][-1]
+        self.assertEqual((status, last["choices"][0]["finish_reason"], last.get("truncated")), (200, "length", True))
+
+    def test_a_later_pass_refused_after_text_ends_truncated(self):
+        # the first pass ends at a quoted marker, and the pass that would continue past it is refused: the text that
+        # went out stays, "length" and truncated, never an error after it
+        port, proc, log = mock_server(self, "--script", "</think>\n\nThe marker is `<|im_end|>", "--script",
+                                      self.REFUSAL)
+        wait_ready(port, proc, "lamina", log)
+        status, _, raw = self.post(port, chat())
+        body = json.loads(raw)
+        self.assertEqual((status, body["choices"][0]["finish_reason"], body.get("truncated")), (200, "length", True),
+                         raw)
+        self.assertEqual(body["choices"][0]["message"]["content"], "The marker is `<|im_end|>")
+
+    def test_id_slot_validation_and_live_timings(self):
+        port, proc, log = mock_server(self, "--script", "</think>\n\nHello world")
+        wait_ready(port, proc, "lamina", log)
+        for bad in (1, -2, "0", True, 0.5):
+            status, _, raw = self.post(port, chat(id_slot=bad))
+            self.assertEqual(status, 400, (bad, raw))
+        status, _, raw = self.post(port, chat(id_slot=0, stream=True))
+        self.assertEqual(status, 200, raw)
+        chunks = [json.loads(x[6:]) for x in raw.decode().splitlines() if x.startswith("data: {")]
+        self.assertTrue(len(chunks) >= 2)
+        for c in chunks[:-1]:
+            self.assertIn("timings", c, c)
+            self.assertIn("predicted_n", c["timings"])
+            self.assertIn("predicted_per_second", c["timings"])
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class TemplateFile(unittest.TestCase):
     def test_it_replaces_the_files_template(self):
         tpl = Path(os.environ.get("TEMP", "/tmp")) / "lamina_http_test_template.jinja"

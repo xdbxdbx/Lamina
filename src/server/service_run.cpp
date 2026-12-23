@@ -6,6 +6,8 @@
 #include "unicode.hpp"
 #include "vision.hpp"
 
+#include "lamina/program/serve_protocol.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -15,8 +17,9 @@
 namespace lamina {
 namespace {
 
-constexpr double kQueueBeatS = kBeatS;   // a request waiting for the single turn sends a keep-alive this often
-constexpr double kKeepaliveS = kBeatS;   // a held-back tool argument leaves the stream quiet: ping at least this often
+constexpr double kQueueBeatS = kBeatS;      // a request waiting for the single turn sends a keep-alive this often
+constexpr int64_t kLiveTimingsTokens = 32;   // while output is held back, emit live timings at least this often...
+constexpr double kLiveTimingsS = 0.1;        // ...or after this many seconds (never waiting for kBeatS)
 constexpr int64_t kAnswerRoomMinCap = 1024, kAnswerReserveMin = 512;
 constexpr int64_t kAnswerRoomSayMax = 32768;   // a thinking limit for the answer's room is said for caps up to this
 constexpr size_t kHistoryKeep = 500;           // /v1/history's finished requests, the newest
@@ -272,7 +275,13 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     if (!ids.empty())
         if (const std::optional<bool> thinks = tok.form.thinks_after(tok.token_bytes(ids.back())))
             thinking_off = !*thinks;
-    if (force && thinking_off) {
+    const Continuation cont = inspect_continuation(messages, tok.form);
+    if (cont.kind == ContinuationKind::kThinking) {
+        thinking_off = false;
+    } else if (cont.kind == ContinuationKind::kContent || cont.kind == ContinuationKind::kToolCall) {
+        thinking_off = true;
+    }
+    if (force && thinking_off && cont.kind == ContinuationKind::kNone) {
         const std::vector<int32_t> f = tok.encode(tok.form.to_model(*force, false), true);
         ids.insert(ids.end(), f.begin(), f.end());
     }
@@ -385,7 +394,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     if (req != nullptr && !jget(*req, "lamina_prefix").is_null())
         (*req)["lamina_prefix"] =
             resolve_prefix((*req)["lamina_prefix"], messages, tools, kwargs, ids, !encoded.empty());
-    return {ids, !thinking_off, max_new, media_files};
+    return {ids, !thinking_off, max_new, media_files, cont};
 }
 
 json Service::resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
@@ -620,6 +629,7 @@ private:
     std::string reasoning_text;
     double repeat_coverage = 0.0;
     bool looped = false;
+    bool pool_cut = false;   // a later pass the full K/V pool refused, after text went out: "length", truncated
     int64_t next_loop_check = kLoopCheckEvery;
     std::vector<int32_t> raw_ids;
     std::string emb;
@@ -650,7 +660,12 @@ private:
     std::vector<int32_t> seg;
     bool wrap = false, nonfinite = false, opens = false;
     double last_out = 0;
+    int64_t last_out_n = 0;
+    std::string primed_call_id;   // continuation inside a tool call: id assigned by OutputParser on prime
+    int64_t primed_call_index = 0;
 
+    json live_timings();
+    json event_meta(const Event* ev);
     std::string to_model(const std::string& text);
     std::vector<Event> cut(std::vector<Event> evs);
     void outer_finally();
@@ -723,7 +738,18 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     }
     const std::vector<std::string> stop_list = stop_strings(sampling);
     if (!stop_list.empty()) stops.emplace(stop_list);
-    if (force && !thinking) {
+    if (p.continuation.kind == ContinuationKind::kToolCall && !p.continuation.open_call_prefix.empty()) {
+        // Prime OutputParser with the open call prefix so subsequent tokens emit tool_call argument fragments without
+        // re-emitting the already-sent prefix; map the primed call id to the resumed call's index.
+        const std::vector<Event> primed = parser->feed(s.tok.form.to_parser(p.continuation.open_call_prefix));
+        for (const Event& ev : primed)
+            if (ev.kind == EventKind::kToolStart && ev.call != nullptr) {
+                primed_call_id = ev.call->id;
+                primed_call_index = p.continuation.whole_calls;
+                break;
+            }
+        force.reset();
+    } else if (force && !thinking) {
         opening = parser->feed(s.tok.form.to_parser(*force));
         force.reset();
     }
@@ -758,6 +784,18 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
                                        {"admitted_at", nullptr},
                                        {"prompt_tokens", ids.size()}};
     s.active_cancels.insert(&cancel);
+}
+
+json Service::Generation::live_timings() {
+    std::lock_guard<std::mutex> lk(s.status_mu);
+    return {{"predicted_n", n}, {"predicted_per_second", py_round(s.rate_of(st, rt), 1)}};
+}
+
+json Service::Generation::event_meta(const Event* ev) {
+    json meta = {{"timings", live_timings()}};
+    if (!primed_call_id.empty() && ev != nullptr && ev->call != nullptr && ev->call->id == primed_call_id)
+        meta["tool_call_index"] = primed_call_index;
+    return meta;
 }
 
 std::string Service::Generation::to_model(const std::string& text) {
@@ -994,16 +1032,18 @@ bool Service::Generation::on_token(int32_t t) {
         if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
         if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall)
             answered = true;
-        if (!sink(SinkKind::kEvent, nullptr, &ev)) {
+        if (!sink(SinkKind::kEvent, event_meta(&ev), &ev)) {
             leaving = true;
             return false;
         }
     }
     if (!evs.empty()) {
         last_out = mono_s();
-    } else if (mono_s() - last_out >= kKeepaliveS) {
+        last_out_n = n;
+    } else if (n - last_out_n >= kLiveTimingsTokens || mono_s() - last_out >= kLiveTimingsS) {
         last_out = mono_s();
-        if (!sink(SinkKind::kPing, nullptr, nullptr)) {
+        last_out_n = n;
+        if (!sink(SinkKind::kPing, json{{"timings", live_timings()}}, nullptr)) {
             leaving = true;
             return false;
         }
@@ -1091,7 +1131,7 @@ void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
                     ev.kind == EventKind::kToolCall)
                     answered = true;
             }
-            if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
+            if (!sink(SinkKind::kEvent, event_meta(&ev), &ev)) leaving = true;
         }
     }
 }
@@ -1104,6 +1144,7 @@ void Service::Generation::pass() {
     seg.clear();
     wrap = nonfinite = opens = false;
     last_out = mono_s();
+    last_out_n = n;
     try {
         s.engine->generate(
             prompt, max_new - n, sampling, cancel, emb, [this](int32_t t) { return on_token(t); },
@@ -1298,7 +1339,7 @@ void Service::Generation::end_note() {
 
 void Service::Generation::reply_end() {
     for (const Event& ev : cut(parser->finish(finish)))
-        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
+        if (!sink(SinkKind::kEvent, event_meta(&ev), &ev)) return;
     if (parser->rescued || parser->refused) {
         {
             std::lock_guard<std::mutex> lk(s.status_mu);
@@ -1309,11 +1350,14 @@ void Service::Generation::reply_end() {
     }
     if (stops && !stops->hit && !stops->held().empty()) {
         const Event ev{EventKind::kContent, stops->flush(), nullptr};   // the held tail was not a stop string after all
-        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
+        if (!sink(SinkKind::kEvent, event_meta(&ev), &ev)) return;
     }
     json done = {{"finish", finish},   {"completion_tokens", n},         {"reused", jint(jget(timings, "cache_n"))},
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
+    // a full K/V pool ended it (the engine's finish "pool"): "length", short of what was asked (llama.cpp's field)
+    if (pool_cut || (!segments.empty() && segments.back().finish == program::proto::kFinishPool))
+        done["truncated"] = true;
     if (stops && stops->hit) done["stop_sequence"] = *stops->hit;
     sink(SinkKind::kDone, done, nullptr);
 }
@@ -1324,12 +1368,23 @@ void Service::Generation::run() {
     try {
         start();
         for (const Event& ev : opening)
-            if (!sink(SinkKind::kEvent, nullptr, &ev)) {
+            if (!sink(SinkKind::kEvent, event_meta(&ev), &ev)) {
                 leaving = true;
                 break;
             }
         while (!leaving) {
-            pass();
+            try {
+                pass();
+            } catch (const GpuBusy& b) {
+                // a K/V pool refusal (kv_pool_full or kv_no_vram) of a later pass (a wrap-up, a marker's continuation)
+                // once text has gone out: the reply ends there, short of what was asked, never with an error after its output
+                if ((b.code != program::proto::kKvPoolFull && b.code != program::proto::kKvNoVram) || n == 0) throw;
+                log_line("the K/V pool refused the reply's next pass after " + std::to_string(n) +
+                         " tokens: it ends there, truncated");
+                finish = "length";
+                pool_cut = true;
+                break;
+            }
             if (leaving) break;
             Next next = after_nonfinite();
             if (next == Next::kOn) next = after_loop();

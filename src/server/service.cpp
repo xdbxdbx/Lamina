@@ -1402,8 +1402,130 @@ bool Service::short_opening(const json& messages) const {
     return (int64_t) tok.encode(text, false).size() <= opt.short_opening_tokens;
 }
 
+namespace {
+std::string message_text(const json& msg) {
+    const json& content = jget(msg, "content");
+    if (content.is_string()) return content.get<std::string>();
+    if (!content.is_array()) return "";
+    std::string out;
+    for (const auto& part : content)
+        if (part.is_object() && jstr(part, "type") == "text") out += jstr(part, "text");
+    return out;
+}
+
+/// Scans `text` for complete (`open`/`close`) call pairs and an optional trailing unmatched `open`. While outside an
+/// open call, markdown code fences and inline backticks are skipped so quoted tag examples do not open a call.
+std::pair<size_t, int64_t> find_open_call(std::string_view text, std::string_view open, std::string_view close) {
+    if (open.empty() || close.empty()) return {std::string::npos, 0};
+    std::string fence, line;
+    long ticks = 0;
+    int64_t whole = 0;
+    for (size_t i = 0; i < text.size();) {
+        const bool in_code = !fence.empty() || ticks > 0;
+        if (!in_code && text.compare(i, open.size(), open) == 0) {
+            const size_t end = text.find(close, i + open.size());
+            if (end == std::string_view::npos) return {i, whole};
+            ++whole;
+            i = end + close.size();
+            line.clear();
+            ticks = 0;
+            continue;
+        }
+        const char ch = text[i++];
+        if (ch == '\n') {
+            if (!fence.empty()) {
+                const std::string_view t = lstrip(line);
+                if (t.size() >= fence.size() && t.substr(0, fence.size()) == fence &&
+                    rstrip(t.substr(fence.size())).empty())
+                    fence.clear();
+            } else {
+                const std::string_view t = lstrip(line);
+                if (t.size() >= 3 && (t[0] == '`' || t[0] == '~')) {
+                    size_t k = 0;
+                    while (k < t.size() && t[k] == t[0]) ++k;
+                    if (k >= 3) fence = std::string(k, t[0]);
+                }
+            }
+            line.clear();
+            ticks = 0;
+        } else {
+            line += ch;
+            if (fence.empty() && ch == '`') {
+                size_t k = 1;
+                while (i < text.size() && text[i] == '`') {
+                    ++i;
+                    ++k;
+                }
+                if (ticks == 0) ticks = (long) k;
+                else if (ticks == (long) k) ticks = 0;
+            }
+        }
+    }
+    return {std::string::npos, whole};
+}
+}   // namespace
+
+Continuation inspect_continuation(const json& messages, const ChatForm& form) {
+    if (!messages.is_array() || messages.empty()) return {};
+    const json& last = messages.back();
+    if (!last.is_object() || jstr(last, "role") != "assistant") return {};
+    const std::string content = message_text(last);
+    const std::string reasoning = jstr(last, "reasoning_content");
+    const json& tc = jget(last, "tool_calls");
+    const bool has_tool_calls = tc.is_array() && !tc.empty();
+    const int64_t prior_calls = has_tool_calls ? (int64_t) tc.size() : 0;
+    if (!reasoning.empty() && content.empty() && !has_tool_calls) return {ContinuationKind::kThinking, {}, 0};
+    if (form.qwen()) {
+        const auto [open_at, whole] = find_open_call(content, kCallStart, kCallEnd);
+        if (open_at != std::string::npos)
+            return {ContinuationKind::kToolCall, content.substr(open_at), prior_calls + whole};
+    } else if (const BlockTags* blocks = form.blocks()) {
+        const auto [open_at, whole] = find_open_call(content, blocks->call_open, blocks->call_close);
+        if (open_at != std::string::npos)
+            return {ContinuationKind::kToolCall, content.substr(open_at), prior_calls + whole};
+    }
+    return {ContinuationKind::kContent, {}, 0};
+}
+
+std::string strip_continuation_tail(std::string prompt, ContinuationKind kind, const ChatForm& form) {
+    if (ends_with(prompt, "\n") && prompt.size() > kImEnd.size() &&
+        prompt.compare(prompt.size() - 1 - kImEnd.size(), kImEnd.size(), kImEnd) == 0) {
+        prompt.resize(prompt.size() - 1 - kImEnd.size());
+    } else if (ends_with(prompt, kImEnd)) {
+        prompt.resize(prompt.size() - kImEnd.size());
+    }
+    if (kind == ContinuationKind::kThinking) {
+        while (!prompt.empty() &&
+               (prompt.back() == '\n' || prompt.back() == '\r' || prompt.back() == ' ' || prompt.back() == '\t'))
+            prompt.pop_back();
+        if (ends_with(prompt, kThinkEnd)) {
+            prompt.resize(prompt.size() - kThinkEnd.size());
+            if (!form.compact_think() && !prompt.empty() && prompt.back() == '\n') prompt.pop_back();
+        }
+    }
+    return prompt;
+}
+
 std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
-    const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
+    const json kwargs = tok.form.kwargs(request_kwargs);   // the template's own effort levels
+    const Continuation cont = inspect_continuation(messages, tok.form);
+    if (cont.kind != ContinuationKind::kNone) {
+        // Continuing a trailing assistant turn omits add_generation_prompt and effort_end's trailing system turn.
+        json render_kw = kwargs;
+        if (tok.form.qwen() && opt.effort_end) {
+            const json& effort = jget(kwargs, "reasoning_effort");
+            const bool off = jget(kwargs, "enable_thinking").is_boolean() && !kwargs["enable_thinking"].get<bool>();
+            const std::string e = effort.is_string() ? effort.get<std::string>() : "";
+            const bool top = !off && (effort.is_null() || e.empty() || e == "xhigh" || e == "high");
+            if (!top) {
+                render_kw = json::object();
+                for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
+                    if (it.key() != "reasoning_effort" && it.key() != "enable_thinking")
+                        render_kw[it.key()] = it.value();
+            }
+        }
+        return strip_continuation_tail(tpl->render(messages, tools, false, render_kw), cont.kind, tok.form);
+    }
     if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // no workarounds
     // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
     // same prompt start, so the conversation cache keeps it) and its effort follows in a short system turn

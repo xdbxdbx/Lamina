@@ -62,13 +62,24 @@ struct Media {
     ~Media();
 };
 
+/// how a trailing assistant message continues instead of opening a new turn
+enum class ContinuationKind { kNone, kThinking, kContent, kToolCall };
+struct Continuation {
+    ContinuationKind kind = ContinuationKind::kNone;
+    std::string open_call_prefix;   ///< kToolCall: the last unmatched open call substring in trailing content
+    int64_t whole_calls = 0;        ///< kToolCall: complete calls preceding open_call_prefix in the trailing turn
+};
+Continuation inspect_continuation(const json& messages, const ChatForm& form);
+std::string strip_continuation_tail(std::string prompt, ContinuationKind kind, const ChatForm& form);
+
 /// a prepared request: its prompt's ids, thinking or not, its max_new, its pictures (shared: a streamed answer's
-/// lambdas copy it)
+/// lambdas copy it), and continuation state when messages end in an assistant turn
 struct Prepared {
     std::vector<int32_t> ids;
     bool thinking = true;
     int64_t max_new = 0;
     std::shared_ptr<Media> media;   ///< null: none
+    Continuation continuation;
 };
 
 /// A request's figures on the live status (/status, the Monitor's live card, /metrics): set as it starts and as it

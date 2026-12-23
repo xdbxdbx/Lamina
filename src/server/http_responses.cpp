@@ -21,12 +21,18 @@ std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
     const auto server = [](int status, const std::string& message, const char* code) {
         return ErrorAnswer{status, responses::error_body(message, "server_error", nullptr, code)};
     };
+    // a refusal worth retrying (a full K/V pool's with its code, kv_pool_full) and its wait
+    const auto busy = [&] {
+        ErrorAnswer a = server(503, f.what, f.code.empty() ? "server_error" : f.code.c_str());
+        if (f.retry_after) a.retry_after = f.retry_after;
+        return a;
+    };
     if (!collecting) {
         switch (f.kind) {
             case K::kGone: return ErrorAnswer{0, nullptr, std::nullopt, "", {{"outcome", "disconnected"}}};
             case K::kResponses: return ErrorAnswer{f.status, f.body};
             case K::kModelBusy: return server(409, f.what, "model_busy");
-            case K::kGpuBusy:
+            case K::kGpuBusy: return busy();
             case K::kStarting:
             case K::kDied: return server(503, f.what, "server_error");
             default: return std::nullopt;
@@ -34,6 +40,7 @@ std::optional<ErrorAnswer> answer_of(const Failure& f, bool collecting) {
     }
     switch (f.kind) {
         case K::kStructured: return server(502, f.what, "structured_output_failed");
+        case K::kGpuBusy: return busy();
         case K::kQueueWait: {
             ErrorAnswer a = server(429, f.what, "queue_wait_timeout");
             a.retry_after = 1;
@@ -55,6 +62,8 @@ std::optional<std::pair<std::string, std::string>> stream_error(const Failure& f
         case Failure::Kind::kDied: return std::pair<std::string, std::string>{f.told, "server_error"};
         case Failure::Kind::kQueueWait: return std::pair<std::string, std::string>{f.what, "queue_wait_timeout"};
         case Failure::Kind::kStructured: return std::pair<std::string, std::string>{f.what, "structured_output_failed"};
+        case Failure::Kind::kGpuBusy:   // a refusal worth retrying (a full K/V pool's, with its code)
+            return std::pair<std::string, std::string>{f.what, f.code.empty() ? "server_error" : f.code};
         default:   // the engine's ERR after the stream started
             if (f.invalid()) return std::pair<std::string, std::string>{f.what, "server_error"};
             return std::nullopt;

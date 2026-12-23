@@ -141,6 +141,7 @@ Failure current_failure() {
     } catch (const GpuBusy& e) {
         Failure f = of(K::kGpuBusy, e);
         f.retry_after = e.retry_after;
+        f.code = e.code;
         return f;
     } catch (const EngineStarting& e) {
         return of(K::kStarting, e);

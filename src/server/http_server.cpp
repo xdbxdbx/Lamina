@@ -7,6 +7,7 @@
 #include "images.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/platform/whole_file.hpp"
+#include "lamina/program/serve_protocol.hpp"
 #include "log.hpp"
 #include "mcp.hpp"
 #include "net.hpp"
@@ -229,7 +230,10 @@ void get_props(Exchange& x) {
                   {"models_autoload", svc.engine->auto_load()},
                   {"is_sleeping", !svc.loaded()}};
     if (!svc.engine->model_path.empty()) props["model_path"] = svc.engine->model_path;
-    const json version = jget(svc.engine->info(), "version");
+    const json info = svc.engine->info();
+    if (const json& kvt = jget(info, program::proto::kKvPoolTokens); kvt.is_number_integer())
+        props["kv_pool_tokens"] = kvt.get<int64_t>();
+    const json version = jget(info, "version");
     if (truthy(version)) props["build_info"] = "Lamina " + py_str(version);
     x.reply(200, props);
 }
@@ -783,8 +787,8 @@ ErrorAnswer server_error_answer(const Failure& f, const std::string& path) {
                     "", error};
         }
         case K::kStructured: return {502, error_json(f.what, "structured_output_failed", "structured_output_failed")};
-        case K::kGpuBusy:   // #1997: a refusal worth retrying
-            return {503, error_json(f.what, "server_error"),
+        case K::kGpuBusy:   // #1997: a refusal worth retrying (a full K/V pool's with its code, kv_pool_full)
+            return {503, error_json(f.what, "server_error", f.code),
                     f.retry_after ? std::optional<int>(f.retry_after) : std::nullopt};
         case K::kDied: return {503, error_json(f.told, "server_error")};   // before the answer started (not streamed)
         case K::kStarting:

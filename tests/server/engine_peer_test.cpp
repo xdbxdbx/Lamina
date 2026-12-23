@@ -25,8 +25,11 @@
 //      types in a slot's lines (its number, a released slot's token), malformed lines that end nothing; a BGEN the
 //      engine refuses (the slot parked, another tried); a request left alone in its slot back on the solo path.
 #include "check.hpp"
+#include "dialect.hpp"
 #include "engine.hpp"
+#include "frontend.hpp"
 #include "lamina/core/cuda_fault.hpp"
+#include "service.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "log.hpp"
 #include "service.hpp"
@@ -96,7 +99,7 @@ int g_slots = 2;
 bool g_slot_cache = false;
 
 int batch_peer(int, char**) {
-    P::serve_print("INFO engine=peer batch_slots=%d%s\nREADY 32768 stop eos=99 turn=98\n", g_slots,
+    P::serve_print("INFO engine=peer batch_slots=%d kv_pool_tokens=786432%s\nREADY 32768 stop eos=99 turn=98\n", g_slots,
                    g_slot_cache ? " slot_cache=1" : "");
     std::string line;
     while (P::serve_io().read_line(line)) {
@@ -154,11 +157,11 @@ struct Run {
     lamina::Cancel cancel;
     std::mutex mu;
 
-    void start(lamina::LaminaEngine& eng, std::vector<int32_t> ids, int64_t max_new) {
-        th = std::thread([this, &eng, ids, max_new] {
+    void start(lamina::LaminaEngine& eng, std::vector<int32_t> ids, int64_t max_new, json sampling = json::object()) {
+        th = std::thread([this, &eng, ids, max_new, sampling = std::move(sampling)] {
             try {
                 eng.generate(
-                    ids, max_new, json::object(), cancel, "",
+                    ids, max_new, sampling, cancel, "",
                     [this](int32_t t) {
                         const std::lock_guard<std::mutex> g(mu);
                         tokens.push_back(t);
@@ -316,6 +319,34 @@ int main() {
         refused = e.what();
     }
     CHECK(refused == "the prompt is too long");
+    //    a full K/V pool's: worth retrying, with its code and wait; the next request answered
+    script([](const std::string&) { P::serve_print("ERR kv_pool_full: the lanes' conversations hold the pool\n"); });
+    int retry = 0;
+    std::string code;
+    try {
+        eng.generate({1}, 1, json::object(), cancel, "", take, [] { return true; });
+    } catch (const lamina::GpuBusy& e) {
+        retry = e.retry_after;
+        code = e.code;
+        refused = e.what();
+    }
+    CHECK(retry == lamina::kKvPoolRetryS && code == "kv_pool_full" &&
+          refused == "kv_pool_full: the lanes' conversations hold the pool");
+    script([](const std::string&) { P::serve_print("ERR kv_no_vram: no VRAM for the K/V\n"); });
+    retry = 0;
+    code.clear();
+    try {
+        eng.generate({1}, 1, json::object(), cancel, "", take, [] { return true; });
+    } catch (const lamina::GpuBusy& e) {
+        retry = e.retry_after;
+        code = e.code;
+        refused = e.what();
+    }
+    CHECK(retry == lamina::kGpuBusyRetryS && code == "kv_no_vram" && refused == "kv_no_vram: no VRAM for the K/V");
+    script([](const std::string&) { P::serve_io().write("T 9\nDONE 1 1 1.0 1.0 pool 0 0 0 0 0\n"); });
+    tokens.clear();
+    eng.generate({1}, 4, json::object(), cancel, "", take, [] { return true; });
+    CHECK(tokens == std::vector<int32_t>({9}) && eng.last_figures().finish == "pool");
 
     // 5. a callback that ends the request: STOP, the rest read to its DONE, the next request answered
     script([](const std::string&) {
@@ -575,6 +606,218 @@ int main() {
         CHECK(r1.fig.reused == 0);   // the first read's
         slots.close();
         g_slot_cache = false;
+    }
+    {   //    a full K/V pool refuses R2's BGEN: a GpuBusy worth retrying, its slot free again, R1 decoding on
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        CHECK(slots.info().value("kv_pool_tokens", (int64_t) -1) == 786432);
+        Run r1, r2;
+        r1.start(slots, {1, 2, 3}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2,3");
+        say("T 10\n");
+        CHECK(wait_for([&] { return r1.got() == 1; }));
+        r2.start(slots, {4, 5}, 4);
+        CHECK(wait_for([&] { return slots.admission().first == 1; }));
+        say("T 11\n");
+        CHECK(wait_heard("STOP") == "STOP");
+        P::print_done({2, 3, 1.0, 2.0, "cancel", 0, 0, 0, 0, 0, 3});
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 6 1,2,3,10,11");
+        say("T 12\n");
+        P::print_done({1, 5, 0.5, 0.25, "length", 0, 0, 3, 0, 0, 2});
+        say("BADM 0 1\n");
+        CHECK(wait_heard("BGEN 1 ") == "BGEN 1 4 4,5");
+        say("ERR kv_pool_full: the lanes' conversations hold the pool\n");
+        r2.th.join();
+        CHECK(r2.error.find("GpuBusy") != std::string::npos && r2.error.find("kv_pool_full") != std::string::npos);
+        CHECK(r2.tokens.empty());
+        CHECK(wait_for([&] { return slot_of(slots, 1).first == lamina::kSlotIdle; }));
+        say("BT 0 13\nBDONE 0 2 stop 5.0\n");
+        r1.th.join();
+        CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11, 12, 13}) && slots.alive());
+        slots.close();
+    }
+    {   //    a promoted request the pool cannot back ends with the finish pool, never a refusal after its tokens
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        r1.start(slots, {1, 2, 3}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2,3");
+        say("T 10\n");
+        CHECK(wait_for([&] { return r1.got() == 1; }));
+        r2.start(slots, {4, 5}, 4);
+        CHECK(wait_for([&] { return slots.admission().first == 1; }));
+        say("T 11\n");
+        CHECK(wait_heard("STOP") == "STOP");
+        P::print_done({2, 3, 1.0, 2.0, "cancel", 0, 0, 0, 0, 0, 3});
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 6 1,2,3,10,11");
+        say("ERR kv_pool_full: the lanes' conversations hold the pool\n");
+        r1.th.join();
+        CHECK(r1.error.empty() && r1.tokens == std::vector<int32_t>({10, 11}) && r1.fig.finish == "pool");
+        CHECK(wait_heard("GEN 4 ") == "GEN 4 4,5");   // (alone now: the solo path)
+        say("T 20\n");
+        P::print_done({1, 2, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 2});
+        r2.th.join();
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20}) && slots.alive());
+        slots.close();
+    }
+    {   //    a solo leg the pool ended (finish pool) ends the request: never continued in a slot
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r;
+        r.start(slots, {1, 2}, 8);
+        CHECK(wait_heard("GEN ") == "GEN 8 1,2");
+        say("T 7\n");
+        P::print_done({1, 2, 1.0, 1.0, "pool", 0, 0, 0, 0, 0, 2});
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens == std::vector<int32_t>({7}) && r.fig.finish == "pool");
+        CHECK(!heard_from("BGEN"));
+        slots.close();
+    }
+    {   //    a slot the pool ended (BDONE pool): the request's finish, and the slot holds nothing after it
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        two_at_once(slots, r1, r2, 8);
+        say("BT 1 21\nBDONE 1 2 pool 3.0\nBDONE 0 1 stop 1.0\n");
+        r1.th.join();
+        r2.th.join();
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20, 21}) && r2.fig.finish == "pool");
+        CHECK(slot_of(slots, 1) == std::make_pair(std::string(lamina::kSlotIdle), (int64_t) 0));
+        slots.close();
+    }
+    {   //    explicit id_slot=1 bypasses solo_leg() and stays pinned even with slot_cache=1
+        g_heard.clear();
+        g_slot_cache = true;
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r;
+        r.start(slots, {1, 2, 3}, 100, json{{lamina::LaminaEngine::kSlotKey, 1}});
+        CHECK(wait_heard("BGEN 1 ") == "BGEN 1 100 1,2,3");
+        CHECK(!heard_from("GEN "));
+        say("T 10\n");
+        P::print_done({1, 3, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 3});
+        say("BADM 1 1\nBT 1 11\n");
+        CHECK(wait_for([&] { return r.got() == 2; }));
+        CHECK(!heard_from("BSTOP 1"));
+        say("BDONE 1 2 stop 2.0\n");
+        r.th.join();
+        CHECK(r.error.empty() && r.tokens == std::vector<int32_t>({10, 11}));
+        slots.close();
+        g_slot_cache = false;
+    }
+    {   //    explicit id_slot=0 waits for slot 0's releasing BDONE before sending BGEN 0
+        g_heard.clear();
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r1, r2;
+        r1.leave_at = 1;
+        r1.start(slots, {1, 2}, 8, json{{lamina::LaminaEngine::kSlotKey, 0}});
+        CHECK(wait_heard("BGEN 0 ") == "BGEN 0 8 1,2");
+        say("T 10\n");
+        P::print_done({1, 2, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 2});
+        say("BADM 0 1\n");
+        CHECK(wait_heard("BSTOP 0") == "BSTOP 0");
+        r1.th.join();
+        r2.start(slots, {3, 4}, 4, json{{lamina::LaminaEngine::kSlotKey, 0}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        {
+            const std::lock_guard<std::mutex> g(g_mu);
+            int bgens = 0;
+            for (const std::string& l : g_heard)
+                if (l.rfind("BGEN 0 ", 0) == 0) ++bgens;
+            CHECK(bgens == 1);
+        }
+        say("BDONE 0 1 cancel 1.0\n");
+        CHECK(wait_heard("BGEN 0 4 ") == "BGEN 0 4 3,4");
+        say("T 20\n");
+        P::print_done({1, 2, 0.5, 0.25, "length", 0, 0, 0, 0, 0, 2});
+        say("BADM 0 1\nBDONE 0 1 stop 1.0\n");
+        r2.th.join();
+        CHECK(r2.error.empty() && r2.tokens == std::vector<int32_t>({20}));
+        slots.close();
+    }
+    {   //    explicit id_slot=1 refused by the engine (#1994): throws GpuBusy instead of switching slots
+        g_heard.clear();
+        g_slots = 3;
+        lamina::LaminaEngine slots({"--max-context", "4096"}, "", false, batch_peer);
+        Run r;
+        r.start(slots, {1, 2}, 4, json{{lamina::LaminaEngine::kSlotKey, 1}});
+        CHECK(wait_heard("BGEN 1 ") == "BGEN 1 4 1,2");
+        say("ERR BGEN: slot 1 busy\n");
+        r.th.join();
+        CHECK(r.error.find("GpuBusy") != std::string::npos);
+        CHECK(!heard_from("BGEN 0 ") && !heard_from("BGEN 2 "));
+        CHECK(wait_for([&] { return slot_of(slots, 1).first == lamina::kSlotIdle; }));
+        slots.close();
+        g_slots = 2;
+    }
+
+    // Continuation classification, tail stripping, and open tool-call priming (R6)
+    {
+        const char* const kQwen4Tpl = R"({%- set effort = reasoning_effort | default('high') -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}
+{%- for m in messages -%}{{- '<|im_start|>' + m.role + '\n' + m.content + '<|im_end|>\n' -}}{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}
+{%- if enable_thinking is defined and enable_thinking is false -%}{{- '</think>' -}}{%- endif -%}{%- endif -%})";
+        const char* const kQwen35Tpl = R"({%- for m in messages -%}{{- m.role + ':' + m.content + '\n' -}}{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}
+{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' -}}
+{%- else -%}{{- '<think>\n' -}}{%- endif -%}{%- endif -%})";
+        const lamina::ChatForm q4 = lamina::ChatForm::of_template(kQwen4Tpl);
+        const lamina::ChatForm q35 = lamina::ChatForm::of_template(kQwen35Tpl);
+
+        const json think_msgs = json::array(
+            {{{"role", "user"}, {"content", "Hi"}},
+             {{"role", "assistant"}, {"content", ""}, {"reasoning_content", "step 1"}}});
+        CHECK(lamina::inspect_continuation(think_msgs, q4).kind == lamina::ContinuationKind::kThinking);
+        CHECK(lamina::strip_continuation_tail("<|im_start|>assistant\n<think>step 1</think><|im_end|>\n",
+                                              lamina::ContinuationKind::kThinking, q4) ==
+              "<|im_start|>assistant\n<think>step 1");
+        CHECK(lamina::strip_continuation_tail("<|im_start|>assistant\n<think>\nstep 1\n</think>\n\n<|im_end|>\n",
+                                              lamina::ContinuationKind::kThinking, q35) ==
+              "<|im_start|>assistant\n<think>\nstep 1");
+
+        const json text_msgs = json::array(
+            {{{"role", "user"}, {"content", "Hi"}}, {{"role", "assistant"}, {"content", "Hello world"}}});
+        CHECK(lamina::inspect_continuation(text_msgs, q4).kind == lamina::ContinuationKind::kContent);
+        CHECK(lamina::strip_continuation_tail("<|im_start|>assistant\nHello world<|im_end|>\n",
+                                              lamina::ContinuationKind::kContent, q4) ==
+              "<|im_start|>assistant\nHello world");
+
+        // Quoted <tool_call> in inline code is plain text, not an open call.
+        const json quoted_msgs = json::array(
+            {{{"role", "user"}, {"content", "Hi"}},
+             {{"role", "assistant"}, {"content", "Use `<tool_call>` syntax"}}});
+        CHECK(lamina::inspect_continuation(quoted_msgs, q4).kind == lamina::ContinuationKind::kContent);
+
+        // One whole call followed by one open call: whole_calls == 1 and only the open call prefix is primed.
+        const std::string whole_call =
+            "<tool_call>\n<function=edit>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>\n";
+        const std::string open_call = "<tool_call>\n<function=edit>\n<parameter=content>\nhel";
+        const json call_msgs = json::array(
+            {{{"role", "user"}, {"content", "Hi"}},
+             {{"role", "assistant"}, {"content", whole_call + open_call}}});
+        const lamina::Continuation cc = lamina::inspect_continuation(call_msgs, q4);
+        CHECK(cc.kind == lamina::ContinuationKind::kToolCall && cc.whole_calls == 1 &&
+              cc.open_call_prefix == open_call);
+
+        const json tools = json::parse(R"([{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}])");
+        const auto parser = lamina::make_output_parser(false, false, tools, true, false, true);
+        const auto primed = parser->feed(cc.open_call_prefix);
+        std::string primed_id;
+        for (const auto& ev : primed)
+            if (ev.kind == lamina::EventKind::kToolStart && ev.call != nullptr) primed_id = ev.call->id;
+        CHECK(!primed_id.empty());
+        std::string cont_args;
+        for (const auto& ev : parser->feed("lo\n</parameter>\n</function>\n</tool_call>"))
+            if (ev.kind == lamina::EventKind::kToolArgs && ev.call != nullptr && ev.call->id == primed_id)
+                cont_args += ev.text;
+        CHECK(cont_args == "lo\"}");
+
+        // MarkedTurn() shape appends a trailing dummy user message: normal rendering, not continuation.
+        const json marked_msgs = json::array(
+            {{{"role", "user"}, {"content", "Hi"}},
+             {{"role", "assistant"}, {"content", "relay-content-end-x"}},
+             {{"role", "user"}, {"content", ""}}});
+        CHECK(lamina::inspect_continuation(marked_msgs, q4).kind == lamina::ContinuationKind::kNone);
     }
 
     std::printf(fails ? "engine_peer_test: %d failed\n" : "engine_peer_test: all passed\n", fails);
