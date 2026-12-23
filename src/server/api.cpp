@@ -77,18 +77,25 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
                     {"choices", json::array({{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", finish}}})}};
     };
     {
-        const json first = chunk({{"role", "assistant"}, {"content", ""}});
+        json first = chunk({{"role", "assistant"}, {"content", ""}});
+        first["timings"] = {{"predicted_n", 0}, {"predicted_per_second", 0.0}};
         if (!out(&first)) return;
     }
     int64_t calls = 0;
     std::map<std::string, int64_t> streamed;   // a call sent piece by piece -> its index
     std::set<std::string> finished;            // ... and the ones whose final tool_call came (#211)
+    auto with_timings = [](json c, const json& x) {
+        if (x.is_object() && truthy(jget(x, "timings"))) c["timings"] = x["timings"];
+        return c;
+    };
     const Sink sink = [&](SinkKind kind, const json& x, const Event* ev) -> bool {
         if (kind == SinkKind::kPing) {
             const json pp = want_progress ? prompt_progress(svc) : json(nullptr);
-            if (pp.is_null()) return out(nullptr);
+            const bool has_t = x.is_object() && truthy(jget(x, "timings"));
+            if (pp.is_null() && !has_t) return out(nullptr);
             json c = chunk(json::object());
-            c["prompt_progress"] = pp;
+            if (!pp.is_null()) c["prompt_progress"] = pp;
+            if (has_t) c["timings"] = x["timings"];
             return out(&c);
         }
         if (kind == SinkKind::kMcp) {
@@ -98,25 +105,33 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
         }
         if (kind == SinkKind::kEvent) {
             if (ev->kind == EventKind::kReasoning && !ev->text.empty()) {
-                const json c = chunk({{"reasoning_content", ev->text}});
+                const json c = with_timings(chunk({{"reasoning_content", ev->text}}), x);
                 return out(&c);
             }
             if (ev->kind == EventKind::kContent && !ev->text.empty()) {
-                const json c = chunk({{"content", ev->text}});
+                const json c = with_timings(chunk({{"content", ev->text}}), x);
                 return out(&c);
             }
             if (ev->kind == EventKind::kToolStart) {
                 streamed[ev->call->id] = calls++;
-                const json c = chunk(
-                    {{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
-                                                  {"id", ev->call->id},
-                                                  {"type", "function"},
-                                                  {"function", {{"name", ev->call->name}, {"arguments", ""}}}}})}});
+                const json c = with_timings(
+                    chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
+                                                         {"id", ev->call->id},
+                                                         {"type", "function"},
+                                                         {"function", {{"name", ev->call->name}, {"arguments", ""}}}}})}}),
+                    x);
                 return out(&c);
             }
             if (ev->kind == EventKind::kToolArgs) {
-                const json c = chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
-                                                                   {"function", {{"arguments", ev->text}}}}})}});
+                if (!streamed.count(ev->call->id) && x.is_object() && jget(x, "tool_call_index").is_number_integer()) {
+                    const int64_t idx = x["tool_call_index"].get<int64_t>();
+                    streamed[ev->call->id] = idx;
+                    calls = std::max(calls, idx + 1);
+                }
+                const json c = with_timings(
+                    chunk({{"tool_calls", json::array({{{"index", streamed[ev->call->id]},
+                                                         {"function", {{"arguments", ev->text}}}}})}}),
+                    x);
                 return out(&c);
             }
             if (ev->kind == EventKind::kToolCall && streamed.count(ev->call->id)) {
@@ -124,14 +139,23 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
                 return true;
             }
             if (ev->kind == EventKind::kToolCall) {
-                const json c =
-                    chunk({{"tool_calls", json::array({{{"index", calls},
-                                                        {"id", ev->call->id},
-                                                        {"type", "function"},
-                                                        {"function",
-                                                         {{"name", ev->call->name},
-                                                          {"arguments", py_dumps(ev->call->arguments, false)}}}}})}});
-                ++calls;
+                int64_t idx = calls;
+                if (x.is_object() && jget(x, "tool_call_index").is_number_integer()) {
+                    idx = x["tool_call_index"].get<int64_t>();
+                    streamed[ev->call->id] = idx;
+                    finished.insert(ev->call->id);
+                    calls = std::max(calls, idx + 1);
+                } else {
+                    ++calls;
+                }
+                const json c = with_timings(
+                    chunk({{"tool_calls", json::array({{{"index", idx},
+                                                         {"id", ev->call->id},
+                                                         {"type", "function"},
+                                                         {"function",
+                                                          {{"name", ev->call->name},
+                                                           {"arguments", py_dumps(ev->call->arguments, false)}}}}})}}),
+                    x);
                 return out(&c);
             }
             return true;
@@ -153,6 +177,8 @@ void openai_chunks(Service& svc, const json& req, const Prepared& p, const json&
             {"prompt_tokens_details", {{"cached_tokens", truthy(jget(x, "reused")) ? x["reused"] : json(0)}}}};
         if (truthy(jget(x, "timings")))
             last["timings"] = x["timings"];   // llama.cpp's field: the speed its clients show
+        // llama.cpp's field too: an answer cut short (a full K/V pool ended it)
+        if (truthy(jget(x, "truncated"))) last["truncated"] = true;
         return out(&last);
     };
     if (run != nullptr) (*run)(sink);
@@ -205,6 +231,7 @@ json openai_collect(const std::vector<json>& chunks) {
          json::array({{{"index", 0}, {"message", msg}, {"finish_reason", (*last)["choices"][0]["finish_reason"]}}})},
         {"usage", jget(*last, "usage")}};
     if (truthy(jget(*last, "timings"))) result["timings"] = (*last)["timings"];
+    if (truthy(jget(*last, "truncated"))) result["truncated"] = true;
     return result;
 }
 
@@ -212,10 +239,14 @@ ChunkSink StructuredBuffer::sink() {
     heartbeat_ = mono();
     return [this](const json* c) -> bool {
         const bool progress = c != nullptr && c->contains("prompt_progress");
-        if (c != nullptr && !progress) buffered_.push_back(*c);   // a progress chunk has nothing to validate
-        if (c == nullptr || progress || mono() - heartbeat_ >= 1) {
+        const bool timing_only = c != nullptr && !progress && c->contains("timings") &&
+                                 c->contains("choices") && (*c)["choices"].is_array() && !(*c)["choices"].empty() &&
+                                 (*c)["choices"][0]["delta"].is_object() && (*c)["choices"][0]["delta"].empty() &&
+                                 (*c)["choices"][0]["finish_reason"].is_null();
+        if (c != nullptr && !progress && !timing_only) buffered_.push_back(*c);   // a progress or timing-only chunk has nothing to validate
+        if (c == nullptr || progress || timing_only || mono() - heartbeat_ >= 1) {
             heartbeat_ = mono();
-            return out_(progress ? c : nullptr);
+            return out_(progress || timing_only ? c : nullptr);
         }
         return true;
     };

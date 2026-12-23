@@ -113,6 +113,9 @@ const std::vector<Param> kParams = {
     {"--p2p", "", "p2p", K::Value, "auto|off|RULES",
      "GPU peer access: auto (default), off, or comma-separated CARD+CARD=MODE rules; lamina check shows the result"},
     {"--parallel", "", "parallel", K::Int, "N", "requests decoding together in the engine's batch slots"},
+    {"--parallel-read-share", "", "parallel_read_share", K::Num, "F",
+     "Qwen4-35B-A3B and Qwen3.8-Flash-Next: the decoding requests' share of the time while a prompt is read beside "
+     "them (default 0.33)"},
     {"--expert-profile-save", "", "expert_profile_save", K::Path, "FILE",
      "save learned expert usage for future starts (with -m: beside the program)"},
     {"--expert-profile-save-every", "", "expert_profile_save_every", K::Num, "MIN",

@@ -49,14 +49,16 @@ public:
     void give_back(int b) { free_slot(b); }
 
     /// one waiter's stay in the slot line: the slot it claimed, when, and the CPU its thread spent
-    bool get_slot(int& slot, double& cpu, double& at, size_t plen = 10, bool re_entry = false) {
+    bool get_slot(int& slot, double& cpu, double& at, size_t plen = 10, bool re_entry = false,
+                  std::optional<int> wanted_slot = std::nullopt) {
         Cancel cancel;
         cancel.queue_deadline = mono() + 120.0;   // (a wait that reaches it has failed already)
         Hold ctl;                                 // a promoted request's are given back by now
         const double c0 = thread_cpu_ms();
         std::optional<SlotClaim> claim;
         try {
-            claim = wait_for_slot(cancel, ctl, std::vector<int32_t>(plen, 1), re_entry, [] { return true; });
+            claim = wait_for_slot(cancel, ctl, std::vector<int32_t>(plen, 1), re_entry, [] { return true; },
+                                  wanted_slot);
         } catch (const std::exception& e) {
             std::printf("queue_slot_test: a waiter ended in an error: %s\n", e.what());
         }
@@ -187,6 +189,30 @@ int main() {
             threw = true;
         }
         CHECK(!threw && eng.generated() == 12);
+    }
+
+    {   // explicit id_slot waiter is not blocked behind auto waiter, and auto waiter does not steal its reserved slot
+        Slots eng(2);
+        int s0 = -1, s1 = -1;
+        double c = 0.0, at = 0.0;
+        CHECK(eng.get_slot(s0, c, at, 10, false, 0));
+        CHECK(eng.get_slot(s1, c, at, 10, false, 1));
+
+        std::atomic<bool> exp_claimed{false}, auto_claimed{false};
+        int exp_slot = -1, auto_slot = -1;
+        double ec = 0.0, eat = 0.0, ac = 0.0, aat = 0.0;
+        std::thread auto_w([&] { auto_claimed = eng.get_slot(auto_slot, ac, aat); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::thread exp_w([&] { exp_claimed = eng.get_slot(exp_slot, ec, eat, 10, false, 1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(eng.admission().second == 2);
+        eng.give_back(1);
+        exp_w.join();
+        CHECK(exp_claimed && exp_slot == 1 && !auto_claimed);
+        eng.give_back(0);
+        auto_w.join();
+        CHECK(auto_claimed && auto_slot == 0);
+        CHECK(eng.admission().second == 0);
     }
 
     if (fails) return 1;

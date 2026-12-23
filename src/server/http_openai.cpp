@@ -23,6 +23,11 @@ std::optional<json> stream_error(const Failure& f) {
         case Failure::Kind::kQueueWait: return error_json(f.what, "rate_limit_error", "queue_wait_timeout");
         case Failure::Kind::kStructured:
             return error_json(f.what, "structured_output_failed", "structured_output_failed");
+        case Failure::Kind::kGpuBusy: {   // a refusal worth retrying (a full K/V pool's): its code, and the wait
+            json e = error_json(f.what, "server_error", f.code);
+            if (f.retry_after) e["error"]["retry_after"] = f.retry_after;
+            return e;
+        }
         default:   // the engine's ERR after the stream started: no 400 now
             if (f.invalid()) return error_json(f.what, "server_error");
             return std::nullopt;
@@ -113,8 +118,23 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     const int64_t max_req =
         py_int(first_truthy({&jget(req, "max_completion_tokens"), &jget(req, "max_tokens")}));   // 0/-1: the rest
     int64_t max_new = max_req;
+    req.erase(LaminaEngine::kSlotKey);
+    const json& id_slot_v = jget(req, "id_slot");
+    std::optional<int64_t> id_slot;
+    if (!id_slot_v.is_null()) {
+        if (!is_int(id_slot_v)) throw RequestError("id_slot must be an integer");
+        id_slot = id_slot_v.get<int64_t>();
+        if (*id_slot < -1) throw RequestError("id_slot must be -1 or a non-negative slot index");
+    }
     check_fields(svc, req);   // a bad one is a 400 before the model loads
     svc.load();
+    if (id_slot && *id_slot >= 0) {
+        const int64_t total_slots = std::max(1, svc.engine->batch());
+        if (*id_slot >= total_slots)
+            throw RequestError("id_slot " + std::to_string(*id_slot) + " is out of range (total_slots=" +
+                               std::to_string(total_slots) + ")");
+        if (svc.engine->batch() > 0) req[LaminaEngine::kSlotKey] = (int) *id_slot;
+    }
     if (!bias.empty()) {   // the engine's to add; a window's batch slots share one sampler chain
         if (svc.engine->batch())
             throw RequestError("logit_bias: continuous batching is not supported; run without --batch");

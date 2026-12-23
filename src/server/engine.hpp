@@ -88,9 +88,12 @@ struct ClientGone : std::runtime_error {
 /// the GPU is in use by another program: a 503 with Retry-After
 inline constexpr int kGpuBusyRetryS = 15;    ///< a 503's Retry-After when the GPU is not ours (another program)
 inline constexpr int kSlotsBusyRetryS = 5;   ///< and when the engine's batch slots are not free
+inline constexpr int kKvPoolRetryS = 10;     ///< and when its K/V pool cannot back the prompt (kv_pool_full)
 struct GpuBusy : std::runtime_error {
-    GpuBusy(const std::string& m, int retry) : std::runtime_error(m), retry_after(retry) {}
+    GpuBusy(const std::string& m, int retry, std::string error_code = {})
+        : std::runtime_error(m), retry_after(retry), code(std::move(error_code)) {}
     int retry_after;
+    std::string code;   ///< the error's code in the answer, where it has one (kv_pool_full, kv_no_vram)
 };
 
 /// the engine did not end when it was asked to (an unload or a restart): it keeps its GPU and RAM
@@ -128,6 +131,10 @@ struct EngineNonFinite : std::invalid_argument {
 struct EngineError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
+/// An engine's ERR words, thrown: a full K/V pool's refusal (words that begin with kv_pool_full) as a GpuBusy worth
+/// retrying (its slot freed, nothing read), the driver out of VRAM for the K/V (kv_no_vram) as a GpuBusy with that
+/// code, any other as an EngineError
+[[noreturn]] void throw_engine_err(const std::string& words);
 
 /// what the engine held after the last text request: its prompt's length, and the prompt with every token it sent
 struct Held {
@@ -267,6 +274,8 @@ public:
     static constexpr const char* kImgKeysKey = "lamina_img_keys";
     static constexpr const char* kLoraKey = "lamina_lora";
     static constexpr const char* kBiasKey = "lamina_logit_bias";
+    /// an OpenAI request's validated target slot index (0..batch()-1); absent or < 0 means auto-pick
+    static constexpr const char* kSlotKey = "lamina_id_slot";
     /// logit_bias's range; its least bans the token (OpenAI's meaning), the engine's -inf
     static constexpr double kBiasMax = 100.0;
     /// the engine's start: READY within this many seconds (0: no limit)
@@ -290,11 +299,13 @@ protected:
     /// An engine restarting as the lines come keeps them, and the request its place, until it is up; EngineDied when
     /// nobody starts it, QueueWaitExpired at the request's queue deadline
     bool take_control(Cancel& cancel, size_t plen, Hold& ctl, bool re_admission, const std::function<bool()>& beat);
-    /// a free batch slot for `prompt`: the slot line's front claims the one pick_slot chooses. `ctl` is given back
-    /// while it waits (the requests in slots read and admit through it); `re_entry`: a request that had a slot before;
-    /// none: the client left; QueueWaitExpired at the request's queue deadline
+    /// a free batch slot for `prompt`: when `wanted_slot` is set, waits in FIFO order for that exact slot (including
+    /// its releasing BDONE); otherwise the slot line's front claims the one pick_slot chooses (skipping slots with
+    /// explicit waiters). `ctl` is given back while it waits (the requests in slots read and admit through it);
+    /// `re_entry`: a request that had a slot before; none: the client left; QueueWaitExpired at the queue deadline
     std::optional<SlotClaim> wait_for_slot(Cancel& cancel, Hold& ctl, const std::vector<int32_t>& prompt, bool re_entry,
-                                           const std::function<bool()>& beat);
+                                           const std::function<bool()>& beat,
+                                           std::optional<int> wanted_slot = std::nullopt);
     void free_slot(int b);
     DoneFigures& figures();   ///< where parse_done writes: `last`, or this thread's with batch slots
     void apply_bdone(const std::vector<std::string>& f);
@@ -352,6 +363,8 @@ private:
     std::shared_ptr<std::vector<bool>> slot_busy_;
     std::set<int> slot_claims_;
     std::shared_ptr<std::set<int>> slot_releasing_;
+    std::vector<std::deque<uint64_t>> slot_waiters_;   ///< explicit id_slot waiters queued per slot, FIFO
+    uint64_t next_explicit_seq_ = 1;
     std::map<int, double> orphan_seen_;
     std::shared_ptr<std::vector<std::vector<int32_t>>> slot_held_;
     std::vector<double> slot_used_;
@@ -389,7 +402,9 @@ private:
 };
 
 /// replays scripted completions as token ids, one per step, then the end-of-turn token (the tests' engine); with
-/// several scripts each request gets the next and the last repeats (or `cycle`: by position)
+/// several scripts each request gets the next and the last repeats (or `cycle`: by position).  A script that begins
+/// "ERR " is the engine's refusal of the request (its words: throw_engine_err); one that begins "POOL|" answers its
+/// text and ends with the finish "pool" (a full K/V pool cut it).
 class MockEngine : public Engine {
 public:
     static constexpr int64_t kDefaultContext = 32768;
@@ -402,7 +417,12 @@ public:
     std::string last_embeddings;
 
 private:
-    std::vector<std::vector<int32_t>> scripts_;
+    struct Script {
+        std::vector<int32_t> ids;
+        std::string err;     // "ERR ...": the refusal's words
+        bool pool = false;   // "POOL|...": the finish "pool"
+    };
+    std::vector<Script> scripts_;
     double delay_;
     bool cycle_;
     size_t turns_ = 0;
