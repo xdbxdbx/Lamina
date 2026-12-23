@@ -355,23 +355,28 @@ public:
         if (incoming > budget_ || incoming > ram_cap) return false;
         return bytes() + incoming <= budget_ && ram() + incoming <= ram_cap;
     }
-    /// Deferred room check for non-blocking parking (no synchronous disk I/O): requires `incoming` to fit alongside
-    /// all currently RAM-resident entries (including any `spill_pending`) within both `budget_` and `spare`.  If only
-    /// `slots_` overflows, marks the least recently used unpinned RAM entries `spill_pending` (indices in `to_spill`)
-    /// and returns true.  Returns false with nothing marked if budget, RAM, or pinned lenders block it.
+    /// Deferred room check for non-blocking parking (no synchronous disk I/O): requires `incoming` to fit in physical
+    /// RAM (`ram() + incoming <= ram_cap`) and marks the least recently used unpinned non-pending RAM entries
+    /// `spill_pending` (indices in `to_spill`) whenever active slots or active bytes exceed `slots_` or `budget_`.
+    /// Returns false with nothing marked if `incoming` exceeds `budget_`, physical RAM, or pinned lenders block it.
     bool make_room_defer(uint64_t incoming, std::vector<size_t>& to_spill, int64_t spare = kNoRamLimit) {
         to_spill.clear();
         const uint64_t ram_cap = ram_limit(spare);
-        if (incoming > budget_ || incoming > ram_cap) return false;
-        if (bytes() + incoming > budget_ || ram() + incoming > ram_cap) return false;
+        if (incoming > budget_ || incoming > ram_cap || ram() + incoming > ram_cap) return false;
         size_t active_slots = 0;
-        for (const Seq& s : entries_)
-            if (!s.on_disk() && !s.spill_pending) ++active_slots;
-        while (slots_ > 0 && active_slots >= slots_) {
+        uint64_t active_bytes = 0;
+        for (const Seq& s : entries_) {
+            if (!s.on_disk() && !s.spill_pending) {
+                ++active_slots;
+                active_bytes += bytes(s);
+            }
+        }
+        while ((slots_ > 0 && active_slots >= slots_) || active_bytes + incoming > budget_) {
             const size_t pick = oldest(to_spill, false, false, true);
             if (pick == entries_.size()) return false;
             to_spill.push_back(pick);
             --active_slots;
+            active_bytes -= bytes(entries_[pick]);
         }
         for (size_t i : to_spill) entries_[i].spill_pending = true;
         return true;

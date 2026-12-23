@@ -397,8 +397,8 @@ bool KvGrow::return_spare() {
 
 bool KvGrow::trim(int owner, int64_t want) {
     if (!on) return true;
-    const int64_t target = std::max<int64_t>(step, (want + step - 1) / step * step);
-    if (cells_of(owner) < target + 2 * step) return true;
+    const int64_t target = kv_pool_trim_target(want, step);
+    if (!kv_pool_should_trim(cells_of(owner), want, step)) return true;
     home_.quiesce();
     shrink(owner, target);
     int64_t back = 0, mapped = 0;
@@ -455,14 +455,12 @@ KvGrow::Grow KvGrow::fit(int owner, int64_t n, int64_t live, std::string& why, u
         if (g == Grow::Fault) why = "the K/V cannot grow to this prompt: moving the experts for it failed";
         return g;
     }
-    if (cur >= std::max<int64_t>(step, (n + kKvPoolLaneMarginTokens + step - 1) / step * step) + 2 * step) {
+    if (kv_pool_note_short(short_, owner, cur, n, step, kKvPoolLaneMarginTokens)) {
         // never below the live sequence: the prompt cache may stash all of its cells next
-        if (++short_[owner] >= 2 && !trim(owner, std::max<int64_t>(n, live) + kKvPoolLaneMarginTokens)) {
+        if (!trim(owner, std::max<int64_t>(n, live) + kKvPoolLaneMarginTokens)) {
             why = "the K/V could not give its VRAM back to the expert cache";
             return Grow::Fault;
         }
-    } else {
-        short_[owner] = 0;
     }
     return Grow::Grown;
 }

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <vector>
 
 using lamina::program::kKvPoolLaneMarginTokens;
@@ -23,6 +24,9 @@ using lamina::program::kKvPoolStepTokens;
 using lamina::program::kv_pool_bound;
 using lamina::program::kv_pool_cap;
 using lamina::program::kv_pool_default;
+using lamina::program::kv_pool_note_short;
+using lamina::program::kv_pool_should_trim;
+using lamina::program::kv_pool_trim_target;
 using lamina::program::kv_pool_effective_tokens;
 using lamina::program::kv_pool_give_way;
 using lamina::program::kv_pool_holders;
@@ -150,6 +154,25 @@ int main() {
           "default pool (requested=0) reports exact largest usable tokens up to max_tokens");
     check(kv_pool_usable_tokens(kPool768K, kPool768K, 0, 4, kStep, others_least, chunks_for) == 0,
           "zero bound returns 0 usable tokens");
+
+    // 7. pure KvGrow trim eligibility and per-owner short-request hysteresis (R9)
+    check(kv_pool_trim_target(0, kStep) == kStep && kv_pool_trim_target(kStep + 1, kStep) == 2 * kStep,
+          "trim target rounds up to step with a one-step floor");
+    check(kv_pool_should_trim(3 * kStep, kStep, kStep) && !kv_pool_should_trim(3 * kStep - 1, kStep, kStep),
+          "trim triggers at target + 2*step regardless of lo >= top");
+    {
+        std::map<int, int> shorts;
+        check(!kv_pool_note_short(shorts, -1, 4 * kStep, kStep, kStep), "owner -1 first short request does not trim");
+        check(!kv_pool_note_short(shorts, 0, 4 * kStep, kStep, kStep),
+              "owner 0 first short request does not disturb owner -1");
+        check(kv_pool_note_short(shorts, -1, 4 * kStep, kStep, kStep),
+              "owner -1 second consecutive short request triggers trim");
+        check(kv_pool_note_short(shorts, 0, 4 * kStep, kStep, kStep),
+              "owner 0 second consecutive short request triggers trim independently");
+        check(!kv_pool_note_short(shorts, -1, 2 * kStep, kStep, kStep) && shorts[-1] == 0,
+              "non-short request resets only that owner's counter");
+        check(shorts[0] == 2, "other owner's counter stays untouched");
+    }
 
     std::printf(g_fail == 0 ? "kv_pool_test: all passed\n" : "kv_pool_test: %d FAILED\n", g_fail);
     return g_fail == 0 ? 0 : 1;

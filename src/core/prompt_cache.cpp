@@ -877,8 +877,8 @@ bool SequenceCache::stash_session(int64_t keep_upto, bool allow_ensure, bool def
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return false;
     if (allow_ensure && !check_kv(cur_, L)) return false;
-    if (disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
-        return !defer_disk && park_on_disk(keep_upto);
+    if (!defer_disk && disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
+        return park_on_disk(keep_upto);
     }
     const uint64_t bytes = kv_bytes(L), incoming = park_bytes(live_, keep_upto);
     const bool has_end = live_.find(L) != nullptr;

@@ -151,6 +151,25 @@ inline int64_t kv_pool_bound(int64_t room, int64_t cap_chunks) {
     return cap_chunks > 0 ? std::min(room, cap_chunks) : room;
 }
 
+/// Target cell count rounded up to `step`, at least one `step`.
+inline int64_t kv_pool_trim_target(int64_t want, int64_t step) {
+    return std::max<int64_t>(step, (want + step - 1) / step * step);
+}
+
+/// Whether an owner holding `cur` cells is far enough over `want` to trim (independent of `lo >= top`).
+inline bool kv_pool_should_trim(int64_t cur, int64_t want, int64_t step) {
+    return cur >= kv_pool_trim_target(want, step) + 2 * step;
+}
+
+/// Tracks per-owner consecutive short requests: returns true once `owner` reaches 2 consecutive short requests.
+template <class Map>
+inline bool kv_pool_note_short(Map& short_counts, int owner, int64_t cur, int64_t n, int64_t step,
+                               int64_t lane_margin = kKvPoolLaneMarginTokens) {
+    if (kv_pool_should_trim(cur, n + lane_margin, step)) return ++short_counts[owner] >= 2;
+    short_counts[owner] = 0;
+    return false;
+}
+
 /// --kv-pool-tokens N against the served context: "" where it is taken (0: the default), else why not
 inline std::string kv_pool_tokens_refusal(int64_t tokens, int64_t max_context) {
     if (tokens < 0) return "--kv-pool-tokens must be 0 (the default) or more";

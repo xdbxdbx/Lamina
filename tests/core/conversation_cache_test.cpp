@@ -509,10 +509,19 @@ int main() {
         one.park(conv(1000, {1000}));   // 10,100 bytes beside spill_pending 10,100 bytes
         check(one.ram_size() == 2 && one.pending_spill_size() == 1 && one.bytes() == 20200,
               "bytes() and ram_size() still count the spill_pending entry while it stays in RAM");
-        check(!one.make_room_defer(40000, to_spill) && to_spill.empty() && !one.entries()[1].spill_pending,
-              "make_room_defer fails without marking when budget cannot hold both concurrently");
+        check(!one.make_room_defer(60000, to_spill) && to_spill.empty() && !one.entries()[1].spill_pending,
+              "make_room_defer fails without marking when incoming alone exceeds budget");
         check(!one.make_room_defer(10100, to_spill, 5000) && to_spill.empty() && !one.entries()[1].spill_pending,
               "make_room_defer fails without marking when spare RAM cannot hold both concurrently");
+        // Budget overflow (resident + incoming > budget_, incoming <= budget_, RAM fits): marks active LRU spill_pending
+        {
+            ConversationCache tight_b(15000, 0, 0, kCkpt);
+            tight_b.park(conv(1000, {1000}));   // 10,100 bytes
+            std::vector<size_t> spill_b;
+            check(tight_b.make_room_defer(10100, spill_b) && spill_b.size() == 1 && spill_b[0] == 0 &&
+                      tight_b.entries()[0].spill_pending,
+                  "make_room_defer marks LRU spill_pending when active_bytes + incoming > budget_ but physical RAM fits");
+        }
         std::vector<Seq> pending;
         one.take_pending_spills(pending);
         check(pending.size() == 1 && !pending[0].spill_pending && one.pending_spill_size() == 0 &&
