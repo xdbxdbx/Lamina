@@ -142,6 +142,8 @@ public:
     /// marked `spill_pending` for `flush_pending_spills()` / `write_ahead()`.  Returns true if parked (and clears
     /// session `s`); false leaves session `s` untouched so the caller can fall back to `drop(s)`.
     bool park_session(int s, bool defer_disk = false);
+    /// Number of RAM-resident parked conversations currently queued to spill to disk.
+    size_t pending_spill_size() const { return parked_.pending_spill_size(); }
     /// Flushes RAM entries marked `spill_pending` to the disk tier (call outside `lane_window()`).
     /// Returns true if at least one pending entry was processed.
     bool flush_pending_spills();

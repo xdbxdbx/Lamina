@@ -414,7 +414,7 @@ int main() {
         check(f.run(a2) == kA && f.bad_loads == 0, "   A restores whole from SSD");
         check(f.run(b2) == kB && f.bad_loads == 0, "   B restores whole from RAM");
     }
-    {   // 12. park_session fallback when RAM/budget cannot hold concurrent copies
+    {   // 12. park_session budget overflow marks spill_pending; ram_spare still blocks; SSD-restored defers cleanly
         const uint64_t tight_budget = (uint64_t) kA * kRow + kCkptBytes + 1000;   // fits A alone, not A + B
         Fake f(2, tight_budget, 1);
         std::string msg;
@@ -423,11 +423,11 @@ int main() {
         f.run(b);   // session 1
         check(f.park_session(0, /*defer_disk=*/true), "   first park fits in budget");
         const int packs_before = f.packs;
-        check(!f.park_session(1, /*defer_disk=*/true),
-              "   second deferred park returns false when budget cannot hold both");
-        check(f.packs == packs_before && f.cells_of(1) == kB,
-              "   zero disk I/O and session 1 untouched for caller drop+shrink fallback");
-        // Also verify ram_spare refusal
+        check(f.park_session(1, /*defer_disk=*/true),
+              "   second deferred park marks first spill_pending when budget holds each copy individually");
+        check(f.packs == packs_before && f.pending_spill_size() == 1,
+              "   zero synchronous disk I/O during deferred park");
+        // Verify ram_spare refusal still falls back without touching session
         Fake f2(2, uint64_t(1) << 20, 1);
         check(f2.open_disk(dir, uint64_t(1) << 30, msg), "   second tier opens for ram_spare check");
         f2.run(a);
@@ -436,6 +436,17 @@ int main() {
         f2.ram_spare = [] { return int64_t(100); };
         check(!f2.park_session(1, /*defer_disk=*/true) && f2.cells_of(1) == kB,
               "   deferred park returns false when ram_spare cannot hold incoming copy");
+        // Verify a conversation restored from SSD can park with defer_disk=true instead of dropping (BUG-2)
+        Fake f3(2, uint64_t(1) << 20, 1);
+        check(f3.open_disk(dir, uint64_t(1) << 30, msg), "   third tier opens for SSD-restored deferred park");
+        f3.run(a);
+        f3.run(b);
+        check(f3.park_session(0, /*defer_disk=*/false), "   A parked in RAM");
+        check(f3.park_session(1, /*defer_disk=*/false), "   B parked in RAM, A spilled to SSD");
+        check(f3.run(a2) == kA && f3.bad_loads == 0, "   A restored from SSD (holds live_.file)");
+        const int packs_ssd = f3.packs;
+        check(f3.park_session(0, /*defer_disk=*/true) && f3.packs == packs_ssd,
+              "   restored-from-SSD session parks with defer_disk=true without dropping or sync disk I/O");
     }
     {   // 13. opportunistic SSD -> RAM promotion respecting park_slots, budget, ram_spare
         Fake f(2, uint64_t(1) << 20, 1);

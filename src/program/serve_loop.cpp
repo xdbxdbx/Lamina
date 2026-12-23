@@ -1395,6 +1395,7 @@ bool ServeLoop::lane_end(int lane, const char* finish) {
     pcache->touch(lane);
     ln.active = false;
     ln.slot = -1;
+    if (pcache && pcache->pending_spill_size() > 0) pcache->flush_pending_spills();
     if (!lanes_active()) clocks.release_after(o.clocks_hold);
     return ok;
 }
@@ -1416,7 +1417,7 @@ bool ServeLoop::give_way(int self, int64_t need, uint64_t keep) {
     for (const lamina::program::KvGive& st : steps) {
         const int64_t held = pcache->cells_of(st.id);
         if (st.whole) {
-            if (pcache->park_session(st.id, /*defer_disk=*/true)) {
+            if (pcache->park_session(st.id, /*defer_disk=*/lanes_active())) {
                 std::fprintf(stderr,
                              "lamina serve: the K/V pool is full: session %d's conversation (%lld cells) parked\n",
                              st.id, (long long) held);
