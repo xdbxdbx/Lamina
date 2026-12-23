@@ -70,8 +70,8 @@ public:
     /// --kv-pool-tokens N sizes it for N usable tokens across `n_lanes` active lanes (adding `(n_lanes - 1)` extra
     /// rounding steps and margins).  A growth past `bound` asks `make_room` first.
     int64_t bound = 0;
-    /// The pool's give-way (the serve loop's): `need` chunks more from holders other than `owner` and those in
-    /// `keep` (bit owner + 1 each), after a quiesce; false, with nothing given: they cannot cover it.
+    /// Requests `need` more chunks from idle holders other than `owner` and those flagged in `keep` (bit `owner + 1`
+    /// each) after quiescing the device. Returns false without evicting anything if they cannot cover `need`.
     std::function<bool(int owner, int64_t need, uint64_t keep)> make_room;
 
     /// The start's sizing, once the prompt path is set up: the slots below `bound_slot` (below every loan the prompt
@@ -107,12 +107,11 @@ public:
     /// the hottest experts the GPU does not hold (and excess chunks outside `[lo, top)` are released back to CUDA).
     /// False: a CUDA failure left the tier half-changed.
     bool trim(int owner, int64_t want);
-    /// Before a request of `n` prompt tokens in `owner`'s session, `live` the cells of its conversation (the prompt
-    /// cache may stash all of them next): room for its prompt before the prompt cache restores or the prompt path
-    /// writes a cell (the decode grows it further).  A K/V far longer than the request is given back only after two
-    /// such requests in a row for that owner (per-owner hysteresis).  Short: the pool cannot back the prompt (the
-    /// request is refused, the engine goes on); Fault, its words in `why`: the tier may be half-changed (the engine
-    /// stops, as for a CUDA failure).
+    /// Ensures room for `n` prompt tokens in `owner`'s session (keeping `live` cells if the prompt cache may stash
+    /// them next) before restoring from cache or writing cells; decoding grows it further. Applies per-owner
+    /// hysteresis so a K/V pool far longer than the request trims only after two consecutive short requests. Returns
+    /// Short when the pool cannot back the prompt (caller refuses the request); returns Fault with `why` when a CUDA
+    /// failure may have left the tier half-changed (caller stops the engine).
     Grow fit(int owner, int64_t n, int64_t live, std::string& why, uint64_t keep = 0);
     /// Whether the loan `l` of the main GPU's cache reaches the slots the K/V may take.
     bool reaches(const SlotLoan& l) const { return on && l.cache == home_.cache && l.first >= 0 && l.first < top; }
@@ -134,12 +133,13 @@ private:
     int64_t unmapped() const;
     /// Each expert's heat, by its residency index: the adaptive tiers' routing counts, then the profile's rank.
     std::vector<float> heats() const;
-    /// Slots below `lo` given up until the pool and freeable() make `want` chunks, or to the floor: a hotter expert
-    /// in one moves to the loan region's coldest one's slot.  Then every whole chunk in [lo, top) is unmapped into
-    /// `spare_`.  `gave` the slots given up, `moved` the experts moved; false: a CUDA failure.
+    /// Gives up cache slots below `lo` until the pool plus freeable() reaches `want` chunks (or hits the floor),
+    /// moving hotter experts into the loan region's coldest slot. Then unmaps every whole chunk in [lo, top) into
+    /// `spare_`. Sets `gave` (slots released) and `moved` (experts moved). Returns false on CUDA failure.
     bool give_slots(int64_t want, int64_t& gave, int64_t& moved);
-    /// `n` chunks mapped from `lo` up, each `take()`'s or new; the slots now wholly mapped refill with the hottest
-    /// experts the GPU does not hold (heats()).  `back` those slots, `mapped` the chunks mapped; false: a CUDA failure.
+    /// Maps `n` chunks starting at `lo` using `take()` (or new allocations), then refills newly mapped slots with the
+    /// hottest experts not currently on the GPU (from heats()). Sets `back` (slots refilled) and `mapped` (chunks
+    /// mapped). Returns false on CUDA failure.
     bool take_slots(int64_t n, const std::function<lamina::core::VmmChunk()>& take, int64_t& back, int64_t& mapped);
 
     Home home_;

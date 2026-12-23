@@ -859,8 +859,8 @@ bool LaminaEngine::BatchRequest::claim_slot() {
 }
 
 bool LaminaEngine::BatchRequest::pool_ends(const GpuBusy& b) {
-    // a request that has answered already (a promoted leg: back to the solo path, or into a slot) is not refused: it
-    // ends there, as a lane the pool cannot back does (finish "pool": "length", truncated)
+    // Do not refuse a request that has already emitted output (a promoted leg returning to solo or entering a slot);
+    // end it with finish "pool" ("length", truncated) like a lane that the pool cannot back.
     if ((b.code != proto::kKvPoolFull && b.code != proto::kKvNoVram) || out.empty()) return false;
     phase = Phase::kNone;
     eng.ctl_erred_ = false;

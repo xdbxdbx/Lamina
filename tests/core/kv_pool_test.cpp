@@ -155,7 +155,7 @@ int main() {
     check(kv_pool_usable_tokens(kPool768K, kPool768K, 0, 4, kStep, others_least, chunks_for) == 0,
           "zero bound returns 0 usable tokens");
 
-    // 7. pure KvGrow trim eligibility and per-owner short-request hysteresis (R9)
+    // 7. pure KvGrow trim eligibility and per-owner short-request hysteresis
     check(kv_pool_trim_target(0, kStep) == kStep && kv_pool_trim_target(kStep + 1, kStep) == 2 * kStep,
           "trim target rounds up to step with a one-step floor");
     check(kv_pool_should_trim(3 * kStep, kStep, kStep) && !kv_pool_should_trim(3 * kStep - 1, kStep, kStep),

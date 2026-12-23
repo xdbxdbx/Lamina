@@ -24,7 +24,7 @@ bool KvGrow::init(const Home& home, int64_t bound_slot, int64_t pins, int64_t ma
     lamina::core::ExpertCache& xcache = *home.cache;
     int64_t room_chunks = 0;
     if (const char* v = std::getenv("LAMINA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) step = std::atoll(v);
-    // tests: the cache keeps this many slots (at or above `bound_slot`: the K/V grows into new VRAM only)
+    // Tests: keep this many cache slots (at or above `bound_slot`, K/V grows into new VRAM only).
     if (const char* v = std::getenv("LAMINA_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0)
         floor = std::min<int64_t>(std::atoll(v), bound_slot);
     floor = std::max<int64_t>(floor, pins);   // the pinned slots stay with their experts

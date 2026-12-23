@@ -196,9 +196,9 @@ public:
         profile_ = on;
     }
     void print_profile() const;
-    /// Every row of a window as alone (--window-exact, tests): each query's attention a launch of its own, so its
-    /// split of the cells does not depend on how many queries the window holds, and the projections, the shared
-    /// expert's and the head's on the dp4a kernels (native_mmvq_il's `tensor_cores` off).  Set before capture_all.
+    /// Runs every window row as if alone (--window-exact, tests): each query's attention launches separately so its
+    /// cell split ignores window size, and projections, shared experts, and the head use dp4a kernels
+    /// (native_mmvq_il's `tensor_cores` off). Call before capture_all().
     void set_exact_rows(bool on) {
         before_capture("set_exact_rows");
         exact_rows_ = on;
@@ -273,14 +273,14 @@ public:
     // commit graphs are captured at their first use and kept (the
     // most recently used kLaneGraphs).  The single-session windows above are untouched by any of it.
 
-    /// Every session, init's first, the others carved as it is (same geometry, same cells), and with the vision path
-    /// each one's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after
-    /// capture_all.  A lane is a session: LaneRows::lane its index here.
+    /// Registers every session (init's first, others carved with identical geometry and cell count) and, for vision,
+    /// each session's mrope positions table (empty or null uses the process table). Call after capture_all(). A
+    /// lane's index in LaneRows::lane indexes this vector.
     bool init_sessions(const std::vector<SessionState*>& sessions, const std::vector<const int32_t*>& positions,
                        std::string& err);
     int sessions() const { return (int) sess_.size(); }
-    /// The session the single-session windows and commits run in from here (`ple_ahead`, `run`, `commit`); its
-    /// commit waited for first.
+    /// Selects the session for subsequent single-session windows and commits (`ple_ahead`, `run`, `commit`), waiting
+    /// for any pending commit first.
     bool select(int session, std::string& err) {
         if (session < 0 || session >= (int) sess_.size()) {
             err = "verify: no such session";
@@ -292,17 +292,18 @@ public:
         return true;
     }
     int selected() const { return cur_; }
-    /// Lane `lane`'s sampling (as set_sampling's; no logit_bias), and its penalty history's length (0: none): its rows
-    /// of a window are `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride, written by the
-    /// caller before each window.
+    /// Sets lane `lane`'s sampling parameters (same as set_sampling(), without logit_bias) and penalty history length
+    /// (0 disables). The caller writes `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride
+    /// before each window.
     void set_lane_sampling(int lane, const lamina::kernels::SamplerParams& sp, int history_len);
     void set_lane_history(const int32_t* rows, int32_t* device, int stride) {
         lane_hist_rows_ = rows;
         lane_hist_d_ = device;
         lane_hist_stride_ = stride;
     }
-    /// One lane window: `groups[0..G)` in row order (each lane once), `tokens` every row's, `pos0[g]` group g's first
-    /// position; `out[t]` the pick after row t (a sampled lane's draw).  The PLE rows follow each lane's ple_prev.
+    /// Runs one lane window: `groups[0..G)` lists each participating lane once in row order, `tokens` holds every
+    /// row's token, and `pos0[g]` holds group g's first position. Writes the pick after row t to `out[t]` and takes
+    /// PLE rows from each lane's ple_prev.
     bool run_lanes(const LaneRows* groups, int G, const int32_t* tokens, const int64_t* pos0, PoolMultiFn pool,
                    void* user, int32_t* out, std::string& err);
     /// Keeps the first keep[g] (1..n) rows of each group of the last lane window: each lane's state advances by them

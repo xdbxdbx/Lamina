@@ -19,10 +19,10 @@ struct LaneShare {
     int rows = 0;
 };
 
-/// The window's rows among `wants` (ascending lanes) for a window of `width` rows, `turn` the window's count: every
-/// lane a row where they fit, else `width` of them in turn from `turn`; the rows left go to their drafts one at a time,
-/// the lanes in turn from `turn`, a lane's drafts in order (the first ones first: a later draft is verified only after
-/// the ones before it).  In ascending lanes, their rows one after the other.
+/// Assigns `width` window rows among `wants` (ascending lane indices) starting from round-robin offset `turn`. Gives
+/// each lane one row when all fit, or gives one row each to `width` lanes in turn from `turn`. Distributes remaining
+/// rows to drafts one at a time in turn from `turn`, keeping each lane's drafts in order. Returns shares in ascending
+/// lane order with contiguous row ranges.
 inline std::vector<LaneShare> plan_lanes(const std::vector<LaneWant>& wants, int width, long long turn) {
     std::vector<LaneShare> out;
     const int S = (int) wants.size();

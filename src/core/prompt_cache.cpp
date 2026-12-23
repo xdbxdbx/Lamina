@@ -296,7 +296,7 @@ bool SequenceCache::promote_from_disk() {
         return false;
     }
     s.kv = std::move(kv);
-    s.disk_bytes = 0;   // now in RAM; s.file remains attached as a written-ahead image
+    s.disk_bytes = 0;   // conversation is in RAM; s.file remains attached as a written-ahead image
     std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation of %lld cells promoted from the disk to RAM\n",
                  (long long) s.kv_cells);
     return true;
@@ -880,7 +880,7 @@ bool SequenceCache::stash_session(int64_t keep_upto, bool allow_ensure, bool def
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return false;
     if (allow_ensure && !check_kv(cur_, L)) return false;
-    if (!defer_disk && disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
+    if (!defer_disk && disk && live_.file && !live_.ahead) {   // restored from disk: its file already holds most of it, so append the rest there
         return park_on_disk(keep_upto);
     }
     const uint64_t bytes = kv_bytes(L), incoming = park_bytes(live_, keep_upto);

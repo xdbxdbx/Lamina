@@ -166,7 +166,7 @@ public:
         /// the engine's own table holds only while that conversation's request is read
         lamina::core::DeviceBuffer positions;
     };
-    std::vector<std::unique_ptr<Lane>> lanes;   // (after the drafter: theirs borrow its weights, and go first)
+    std::vector<std::unique_ptr<Lane>> lanes;   // declare after the drafter so lane drafters (which borrow its weights) are destroyed first
     /// --batch with the draft layer: `mtp`'s own copy of a window's final rows (MtpDrafter::own_rows), as a lane's
     lamina::core::DeviceBuffer mtp_rows;
     /// The drafter loaded: the MTP draft layer, a DFlash2 block drafter, or none (null)

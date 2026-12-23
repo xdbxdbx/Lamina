@@ -164,16 +164,15 @@ public:
     /// A catch-up reading `rows` (device, row 0 on) instead of the bound residuals (`own_rows` copies them in).
     bool catch_up_from(const int32_t* tokens, int64_t p, int T, const float* rows, std::string& err);
 
-    /// Another session's drafter: the draft layer `from` has loaded, its weights, experts and draft head borrowed
-    /// (`from` outlives this), and of its own the K/V state for `ss`'s cells (its elastic K/V `owner`'s), the buffers,
-    /// the streams and the graphs, which rotate its cells by `positions` (the session's table, mrope.hpp; null: the
-    /// process's).  Then, once `from` is bound, bind_lane: the session's copy of a window's final residuals it drafts
-    /// from (own_rows).
+    /// Initializes another session's drafter sharing `from`'s loaded weights, experts, and draft head (`from` must
+    /// outlive this). Allocates its own K/V state for `ss` (elastic owner `owner`), buffers, streams, and graphs,
+    /// rotating cells by `positions` (the session's mrope table, or null for the process table). After binding `from`,
+    /// call bind_lane() to attach this session's copy of the window's final residuals.
     bool load_lane(const MtpDrafter& from, SessionState& ss, KvOwner owner, const int32_t* positions, std::string& err);
     bool bind_lane(float* rows, std::string& err);
-    /// The drafter's own copy of a window's final residuals (max_t rows), which a round's or catch-up's rows are copied
-    /// into (draft_from / catch_up_from, or src_rows_), in place of the window's own: before capture_all.  An engine
-    /// whose sessions decode together gives each drafter one, its first session's too.
+    /// Sets the drafter's own buffer for a window's final residuals (max_t rows). draft_from(), catch_up_from(), and
+    /// src_rows_ copy rows into it instead of reading the window's buffer directly. Call before capture_all(). Engines
+    /// with concurrent sessions give every drafter its own buffer, including session 0.
     void own_rows(float* rows) {
         own_rows_ = rows;
         window_R_ = rows;
@@ -267,8 +266,8 @@ private:
     const void* q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
-    const MtpDrafter* wsrc_ = this;   // whose weights, experts and draft head the graphs read: a lane's, the loaded
-                                      // one's
+    const MtpDrafter* wsrc_ = this;   // owner of the weights, experts, and draft head read by the graphs (the loaded
+                                      // drafter for lanes)
     SessionState* ss_ = nullptr;
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
@@ -276,7 +275,7 @@ private:
     float* own_rows_ = nullptr;            // own_rows: window_R_ is it
     const float* src_rows_ = nullptr;      // set_rows_source: default source copied into own_rows_ by draft/catch_up
     const int32_t* positions_ = nullptr;   // load_lane's table (null: the process's)
-    /// `rows` into own_rows_, T rows of them; false with `err`
+    /// Copies T rows from `rows` into `own_rows_`; returns false and sets `err` on failure.
     bool take_rows(const float* rows, int T, std::string& err);
     int max_t_ = 0;
     bool pass_ = false;   // a sampled request: the drafts' chances to pass (set_sampling)
