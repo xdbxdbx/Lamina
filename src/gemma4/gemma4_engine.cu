@@ -144,11 +144,7 @@ void Engine::attention(const Layer& L, int li, int T) {
     const LayerCells& c = cells[(size_t) li];
     const bool own = own_cells((size_t) li);   // (else a shared layer: its queries over the cells it reads)
     quant(h, (int) g.n_embd, T);
-    mm(L.wq, qp, T);
-    if (own) {
-        mm(L.wk, kp, T);
-        if (L.wv.d) mm(L.wv, vp, T);
-    }
+    mm_group({{L.wq, qp}, {L.wk, kp}, {L.wv, vp}}, T);   // (a shared layer has no K and V matrices)
     // a prompt chunk's window layer keeps its own K and V apart until the last attention over its cells is done (its
     // ring holds a window's rows past the window, fewer than the chunk's); a forward with a picture's rows is one too
     // (its window layers' rows may see later ones)
@@ -182,45 +178,83 @@ void Engine::attention(const Layer& L, int li, int T) {
                                                 L.router_scale, routed ? ri : nullptr, (int) g.n_embd, g.eps);
 }
 
-void Engine::experts(const Layer& L, int T) {
+void Engine::experts(const Layer& L, int li, int T) {
     if (T > kMaxT && use_mmq) {   // (use_mmq: the sorted entries' buffers)
-        if (L.gl.gu_type == lamina::GgmlType::BF16) experts_gemm(L, T);
-        else experts_mmq(L, T);
+        if (L.gl.gu_type == lamina::GgmlType::BF16) experts_gemm(L, li, T);
+        else experts_mmq(L, li, T);
         return;
     }
-    for (int r0 = 0; r0 < T; r0 += kMaxT) experts_rows(L, r0, std::min(kMaxT, T - r0));
+    if (T <= kMaxT) {   // (routed before the MLP: ffn)
+        experts_rows(L, li, 0, T);
+        return;
+    }
+    for (int r0 = 0; r0 < T; r0 += kMaxT) {
+        const int n = std::min(kMaxT, T - r0);
+        route_rows(L, li, r0, n);
+        experts_rows(L, li, r0, n);
+    }
 }
 
-void Engine::experts_rows(const Layer& L, int r0, int T) {
+void Engine::route_rows(const Layer& L, int li, int r0, int T) {
+    const Geometry& g = m->g;
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k;
+    const size_t at = (size_t) r0 * N;
+    g4k::k_router_logits<<<grid1(E, kThreads / 32), kThreads, 0, st>>>(L.router, ri + at, N, E, T, lg_r);
+    g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
+    if (ram.split(li)) ram.publish(li, ids, h2 + at, T);
+}
+
+void Engine::experts_rows(const Layer& L, int li, int r0, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, Kp = (int) g.top_k, n_ent = T * Kp;
     const size_t at = (size_t) r0 * N;
-    const int E = (int) g.n_expert;
-    g4k::k_router_logits<<<grid1(E, kThreads / 32), kThreads, 0, st>>>(L.router, ri + at, N, E, T, lg_r);
-    g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
-    if (L.gl.gu_type == lamina::GgmlType::BF16) {   // float activations, as llama.cpp's MMVF reads BF16 experts
-        const int FE = (int) g.n_ff_exp;
-        K::bf16_expert_mmvf(L.experts, L.stride, 0, ids, h2 + at, Kp, mq_gu, N, 2 * FE, n_ent, st);
-        g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-        K::bf16_expert_mmvf(L.experts, L.stride, L.gl.down_off, ids, mq_h, 1, erows, FE, N, n_ent, st);
-    } else {
-        K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.experts, L.stride, grp_ptr,
-                                                                 grp_start, n_groups, ent_dst, ent_tok);
-        const unsigned long long* blobs = grp_ptr;
-        if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
-            K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
-                grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
-            blobs = staged;
-        }
+    const bool split = ram.split(li);
+    if (L.gl.gu_type == lamina::GgmlType::BF16) bf16_rows(L, li, r0, T);
+    else {
         quant(h2 + at, N, T);
-        K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
-                                 (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
+        const auto grouped = [&](const unsigned long long* blobs) {
+            K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
+                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
+                                     (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
+        };
+        if (split)
+            K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(
+                ids, n_ent, Kp, ram.slots(li), L.ex.card, L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+        else
+            K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.ex.card, L.ex.stride,
+                                                                     grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
+        grouped(grp_ptr);
+        if (split && !ram.cpu()) {   // those in RAM on the card too, their blobs into VRAM first
+            K::group_rank<true><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, ram.ram_cells(li), L.ex.ram,
+                                                                    L.ex.stride, grp_ptr, grp_start, n_groups, ent_dst,
+                                                                    ent_tok);
+            grouped(ram.stage(li, grp_ptr, n_groups));
+        }
     }
+    if (split && ram.cpu()) ram.merge(li, ids, erows, T);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
 }
 
-void Engine::route_sorted(const Layer& L, int T, bool to_host) {
+void Engine::bf16_rows(const Layer& L, int li, int r0, int T) {   // float activations, as llama.cpp's MMVF reads them
+    const Geometry& g = m->g;
+    const int N = (int) g.n_embd, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
+    const auto pass = [&](const uint8_t* blobs, const int32_t* cell) {   // (an entry's cell -1: another pass's)
+        K::bf16_expert_mmvf(blobs, L.ex.stride, 0, cell, h2 + (size_t) r0 * N, Kp, mq_gu, N, 2 * FE, n_ent, st);
+        g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
+        K::bf16_expert_mmvf(blobs, L.ex.stride, L.gl.down_off, cell, mq_h, 1, erows, FE, N, n_ent, st);
+    };
+    if (!ram.split(li)) {
+        pass(L.ex.card, ids);
+        return;
+    }
+    K::ram_lookup(ids, n_ent, ram.slots(li), ent_dst, st);
+    pass(L.ex.card, ent_dst);
+    if (ram.cpu()) return;
+    K::ram_lookup(ids, n_ent, ram.ram_cells(li), ent_dst, st);
+    pass(L.ex.ram, ent_dst);
+}
+
+Engine::Sorted Engine::route_sorted(const Layer& L, int li, int T, bool to_host) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, n_ent = T * Kp;
     // the router's logits as one product, each row's picks
@@ -233,83 +267,108 @@ void Engine::route_sorted(const Layer& L, int T, bool to_host) {
     r.K = N;
     K::gemm32(r, pr.gscr, st);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
-    CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
-    if (!to_host) return;
+    const auto sort = [&] {
+        CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
+    };
+    if (ram.split(li)) {
+        const lamina::core::ChunkOrder* const c = ram.plan_chunk(li, ids, n_ent);
+        sort();
+        return c != nullptr ? Sorted{c->max_rows, c->bounds.data()} : Sorted{T, nullptr};
+    }
+    sort();
+    if (!to_host) return {T, nullptr};   // (a token picks an expert once)
     CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
+    return {hroute[0], hroute + 1};
 }
 
-void Engine::experts_mmq(const Layer& L, int T) {
+void Engine::experts_mmq(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
     // on one card MMQ's tiles come from the bounds on the host, none empty; a split lays them out on the device, so
     // that the host waits for no layer and the cards run a prompt's chunks at once
-    const bool one = cards.empty();
-    route_sorted(L, T, one);
+    const Sorted sorted = route_sorted(L, li, T, cards.empty());
     // gate+up of each expert's rows, GEGLU, down into the sorted rows; the combine reads them through rinv
     MMQ::quantize(h2, ent_tok, pr.mq_x, L.gl.gu_type, N, N, n_ent, st);
     MMQ::Product gu;
-    gu.w = L.experts;
+    gu.w = L.ex.card;
     gu.type = L.gl.gu_type;
     gu.w_rows = 2 * FE;
     gu.w_cols = N;
-    gu.expert_bytes = L.stride;
+    gu.expert_bytes = L.ex.stride;
     gu.n = E;
     gu.xq = pr.mq_x;
     gu.bounds = rbounds;
-    gu.bounds_h = one ? hroute + 1 : nullptr;
+    gu.bounds_h = sorted.bounds_h;
     gu.ids = ident;
     gu.ids_rows = ident_rows;
     gu.total_rows = n_ent;
-    gu.max_rows = one ? hroute[0] : T;             // (a token picks an expert once)
-    gu.opt_rows = one ? 0 : (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
+    gu.max_rows = sorted.max_rows;
+    // (without the host's bounds the tile width for an expert's mean rows, as llama.cpp's launches)
+    gu.opt_rows = sorted.bounds_h ? 0 : (n_ent + E - 1) / E;
     gu.dst = mq_gu;
     gu.ld_dst = 2 * FE;
-    pr.mctx->run(gu, st);
-    g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-    pr.mctx->run_down(gu, L.gl.down_off, L.gl.d_type, mq_h, mq_hq, erows, st);
+    const auto geglu = [&](int64_t row, int64_t rows) {
+        g4k::k_geglu_rows<<<grid1(rows * FE), kThreads, 0, st>>>(mq_gu + row * 2 * FE, mq_h + row * FE, (int) rows, FE);
+    };
+    const MMQ::Context::Down down{L.gl.down_off, L.gl.d_type, mq_h, mq_hq, erows, true};
+    if (!ram.split(li)) pr.mctx->run_all(gu, E, nullptr, down, geglu, st);
+    else if (ram.streams(li))
+        ram.run_streamed(li, [&](const uint8_t* rest) { pr.mctx->run_all(gu, L.ex.on_card, rest, down, geglu, st); });
+    else
+        ram.run_chunk(li, h2, ent_tok, erows, [&](const uint8_t* w, int first, int n) {
+            pr.mctx->run_part(gu, w, first, n, down, rrel, geglu, st);
+        });
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }
 
-void Engine::experts_gemm(const Layer& L, int T) {
+void Engine::experts_gemm(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
-    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    route_sorted(L, T, true);
-    // a product per expert over its sorted rows: X its rows (BF16), W its matrix, the rows of Y at its bound
-    auto each = [&](const uint16_t* rows, int n_in, size_t off, float* y, int n_out) {
-        for (int e = 0; e < E; ++e) {
-            const int b = hroute[1 + e], n = hroute[2 + e] - b;
-            if (n == 0) continue;
-            K::Gemm16 p;
-            p.x = rows + (size_t) b * n_in;
-            p.w = reinterpret_cast<const uint16_t*>(L.experts + (size_t) e * L.stride + off);
-            p.y = y + (size_t) b * n_out;
-            p.T = n;
-            p.N = n_out;
-            p.K = n_in;
-            p.bf16 = true;
-            K::gemm16(p, pr.gscr, st);
-        }
+    const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp;
+    const int32_t* const bounds = route_sorted(L, li, T, true).bounds_h;
+    // the experts at the places [first, first + n), the first one's blob at w: a product each over its rows - X its
+    // rows (BF16), W its matrix, the rows of Y at its bound
+    const auto part = [&](const uint8_t* w, int first, int n) {
+        const int row = bounds[first], rows = bounds[first + n] - row;
+        if (rows == 0) return;
+        const auto each = [&](int n_in, size_t off, float* y, int n_out) {   // (ex16: these rows)
+            for (int e = first; e < first + n; ++e) {
+                K::Gemm16 p;
+                p.T = bounds[e + 1] - bounds[e];
+                if (p.T == 0) continue;
+                p.x = ex16 + (size_t) (bounds[e] - row) * n_in;
+                p.w = reinterpret_cast<const uint16_t*>(w + (size_t) (e - first) * L.ex.stride + off);
+                p.y = y + (size_t) bounds[e] * n_out;
+                p.N = n_out;
+                p.K = n_in;
+                p.bf16 = true;
+                K::gemm16(p, pr.gscr, st);
+            }
+        };
+        g4k::k_gather_bf16<<<grid1((int64_t) rows * N), kThreads, 0, st>>>(h2, ent_tok + row, ex16, rows, N);
+        each(N, 0, mq_gu, 2 * FE);
+        float* const hidden = mq_h + (size_t) row * FE;
+        g4k::k_geglu_rows<<<grid1((int64_t) rows * FE), kThreads, 0, st>>>(mq_gu + (size_t) row * 2 * FE, hidden, rows,
+                                                                           FE);
+        lamina::prefill::round16(hidden, ex16, (int64_t) rows * FE, true, st);
+        each(FE, L.gl.down_off, erows, N);
     };
-    g4k::k_gather_bf16<<<grid1((int64_t) n_ent * N), kThreads, 0, st>>>(h2, ent_tok, ex16, n_ent, N);
-    each(ex16, N, 0, mq_gu, 2 * FE);
-    g4k::k_geglu_rows<<<grid1((int64_t) n_ent * FE), kThreads, 0, st>>>(mq_gu, mq_h, n_ent, FE);
-    lamina::prefill::round16(mq_h, ex16, (int64_t) n_ent * FE, true, st);
-    each(ex16, FE, L.gl.down_off, erows, N);
+    if (ram.split(li)) ram.run_chunk(li, h2, ent_tok, erows, part);
+    else part(L.ex.card, 0, E);
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, rinv, Kp, moe, N);
 }
 
 void Engine::ffn(const Layer& L, int li, int T) {
     const Geometry& g = m->g;
+    if (L.router && T <= kMaxT) route_rows(L, li, 0, T);   // (the CPU's experts beside the MLP)
     quant(h, (int) g.n_embd, T);
-    mm(L.gate, fg, T);
-    mm(L.up, fu, T);
+    mm_group({{L.gate, fg}, {L.up, fu}}, T);
     const int64_t nf = (int64_t) L.gate.n_out * T;
     g4k::k_geglu<<<grid1(nf), kThreads, 0, st>>>(fg, fu, fg, nf);
     quant(fg, L.gate.n_out, T);
     mm(L.down, mlp, T);
-    if (L.router) experts(L, T);
+    if (L.router) experts(L, li, T);
     const bool last = li + 1 == (int) m->layers.size();
     // the next layer's input norm: the next card's own after a split's hand-off (part_body)
     const bool edge = !last && li + 1 == m->stage_end[(size_t) cur];
@@ -387,6 +446,7 @@ void Engine::forward_part(int T, int heads) {
     // graphs for the decode and verify windows (every row's logits), eagerly otherwise
     if (use_graphs && !map_on && heads == T) {
         lamina::core::graph_launch(st, gx[T], [&] { part_body(T, heads); });
+        ram.serve(cur, T);
         return;
     }
     part_body(T, heads);
@@ -472,8 +532,7 @@ void Engine::draft_step() {
         g4k::k_post_attn<<<1, kRowThreads, 0, st>>>(d_x, o, L.post_attn, L.ffn_norm, h, /*w_h2=*/nullptr,
                                                     /*h2=*/nullptr, /*w_ri=*/nullptr, /*ri=*/nullptr, N, dg.eps);
         quant(h, N, 1);
-        mm(L.gate, fg, 1);
-        mm(L.up, fu, 1);
+        mm_group({{L.gate, fg}, {L.up, fu}}, 1);
         g4k::k_geglu<<<grid1(L.gate.n_out), kThreads, 0, st>>>(fg, fu, fg, L.gate.n_out);
         quant(fg, L.gate.n_out, 1);
         mm(L.down, mlp, 1);

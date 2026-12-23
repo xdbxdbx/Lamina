@@ -20,6 +20,7 @@
 //   - `sampler_kernel` (`LAMINA_OLD_SAMPLER=1`), the reference.
 // The first two share `sampled_tail_warp` (top_p / min_p / temperature / draw on one warp).
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/warp.cuh"
@@ -32,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace lamina::kernels {
 namespace {
@@ -570,8 +572,9 @@ constexpr int kSplitPerLane = 32;                    // logits per lane, in regi
 constexpr int kSplitWarpSpan = 32 * kSplitPerLane;   // 1,024 logits per warp
 constexpr int kSplitWarps = 4;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
-constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
-constexpr int kSplitMaxRows = 64;                               // rows per split launch
+static_assert(kSplitBlockSpan == kTopKListSpan);
+constexpr int kSplitMaxBlocks = 64;   // lists the merge holds: n_vocab <= 262,144
+constexpr int kSplitMaxRows = 64;     // rows per split launch
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -622,10 +625,13 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
 /// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
 /// and no block barrier per round.  Warp 0 then merges the four warp lists into the block's list in `cand`
-/// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
+/// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).  The logits may be the
+/// vocabulary's part from block `block0` on (`n_vocab` ids a row of `vocab`): its lists in the whole row's places,
+/// their ids the vocabulary's.
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
+                          int history_len, const SamplerParams p, int k, int n_blocks, int block0, int vocab,
+                          int2* __restrict__ cand) {
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
@@ -707,9 +713,10 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
     __syncthreads();
     if (warp == 0) {
-        int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
+        int2* dst = cand + ((size_t) t * n_blocks + block0 + blockIdx.x) * k;
+        const int id0 = block0 * kSplitBlockSpan;
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
-            if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
+            if (lane == 0) dst[r] = make_int2(id < n_vocab ? id0 + id : vocab, __float_as_int(v));
         });
     }
 }
@@ -785,8 +792,71 @@ template <auto Kernel> void fit_window_smem(size_t bytes, int n_vocab, int windo
 
 }   // namespace
 
+namespace {
+
+int split_blocks(int n_ids) { return (n_ids + kSplitBlockSpan - 1) / kSplitBlockSpan; }
+
+// a temperature under 1e-30 (or NaN) is greedy: from ~1e-37 on, logit / T overflows and the softmax turns NaN, which
+// drew the last kept candidate; down to 1e-30 the softmax is already greedy but for exact ties
+bool draws(const SamplerParams& p) { return !p.greedy && p.temperature >= 1e-30f; }
+
+// the penalty window sample_tokens counts in, in ids
+int penalty_window(const SamplerParams& p, const int* history, int history_len) {
+    if (history == nullptr || history_len <= 0 || p.penalty_last_n <= 0) return 0;
+    return p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+}
+
+void launched(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) cuda_failed((std::string(what) + ": %s").c_str(), cudaGetErrorString(e));
+}
+
+}   // namespace
+
+bool samples_by_lists(const SamplerParams& p, const int* history, int n_tokens, int n_vocab) {
+    return draws(p) && history == nullptr && p.logit_bias == nullptr && sampled_path() == SampledPath::Split &&
+           split_blocks(n_vocab) <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows;
+}
+
+void top_k_lists(const float* logits, int n_tokens, int first, int n_rows, int n_vocab, const int* history,
+                 int history_len, const SamplerParams& p, void* lists, void* stream) {
+    if (n_tokens <= 0 || n_rows <= 0) return;
+    if (first % kSplitBlockSpan != 0 || first + n_rows > n_vocab)
+        refuse("top_k_lists: ids %d to %d of %d (a part starts at a multiple of %d)", first, first + n_rows, n_vocab,
+               kSplitBlockSpan);
+    const size_t counts = penalty_window(p, history, history_len) > 0 ? kSplitBlockSpan * sizeof(int) : 0;
+    sampler_split_part_kernel<<<dim3((unsigned) split_blocks(n_rows), (unsigned) n_tokens), kSplitWarps * 32, counts,
+                                (cudaStream_t) stream>>>(logits, n_rows, history, history_len, p,
+                                                         sampled_k(p.top_k, n_vocab), split_blocks(n_vocab),
+                                                         first / kSplitBlockSpan, n_vocab, static_cast<int2*>(lists));
+    launched("top_k_lists launch");
+}
+
+void copy_top_k_lists(void* dst, const void* src, int n_tokens, int first, int n_vocab, const SamplerParams& p,
+                      void* stream) {
+    const int64_t k = sampled_k(p.top_k, n_vocab), row = split_blocks(n_vocab) * k, at = first / kSplitBlockSpan * k;
+    constexpr int kCopies = 8;   // a launch's at most
+    MappedCopy c[kCopies];
+    for (int t0 = 0; t0 < n_tokens; t0 += kCopies) {
+        const int n = n_tokens - t0 < kCopies ? n_tokens - t0 : kCopies;
+        for (int i = 0; i < n; ++i) {
+            const int64_t o = (t0 + i) * row + at;
+            c[i] = {static_cast<int2*>(dst) + o, static_cast<const int2*>(src) + o,
+                    (row - at) * (int64_t) (sizeof(int2) / sizeof(int32_t))};
+        }
+        copy_from_mapped_multi(c, n, stream);
+    }
+}
+
+void sample_from_lists(const void* lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out, void* stream) {
+    if (n_tokens <= 0) return;
+    sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(
+        static_cast<const int2*>(lists), split_blocks(n_vocab), n_vocab, p, sampled_k(p.top_k, n_vocab), out);
+    launched("sample_from_lists launch");
+}
+
 size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab) {
-    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    const int n_blocks = split_blocks(n_vocab);
     return n_tokens > 0 && n_vocab > 0 && n_blocks <= kSplitMaxBlocks
                ? (size_t) n_tokens * (size_t) n_blocks * kSelMax * sizeof(int2)
                : 0;
@@ -801,14 +871,10 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                (const void*) history, history_len);
     }
     // the one-block kernels' penalty_window: the bitmap, then the sorted window
-    const int window = history != nullptr && history_len > 0 && p.penalty_last_n > 0
-                           ? (p.penalty_last_n < history_len ? p.penalty_last_n : history_len)
-                           : 0;
+    const int window = penalty_window(p, history, history_len);
     const size_t shmem =
         window > 0 ? ((size_t) window_bits(n_vocab) + (size_t) window_words(window)) * sizeof(unsigned) : 0;
-    // a temperature under 1e-30 (or NaN) is greedy: from ~1e-37 on, logit / T overflows and the softmax turns NaN,
-    // which drew the last kept candidate; down to 1e-30 the softmax is already greedy but for exact ties
-    if (p.greedy || !(p.temperature >= 1e-30f)) {
+    if (!draws(p)) {
         // One block per token over the vocabulary.  See `sampler_greedy_kernel`.
         fit_window_smem<sampler_greedy_kernel>(shmem, n_vocab, window);
         sampler_greedy_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
@@ -823,28 +889,17 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
         // holds, more than `kSplitMaxRows` rows (the engine samples at most a verify window), no scratch.
-        const int k = sampled_k(p.top_k, n_vocab);
-        const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-        int2* lists = nullptr;
-        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows)
-            lists = static_cast<int2*>(scratch);
-        if (lists != nullptr) {
-            const size_t counts = window > 0 ? kSplitBlockSpan * sizeof(int) : 0;   // the hits' counts
-            sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, counts,
-                                        (cudaStream_t) stream>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
-                                                                 lists);
-            sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(lists, n_blocks, n_vocab,
-                                                                                              p, k, out);
+        if (scratch != nullptr && sampled_path() == SampledPath::Split && split_blocks(n_vocab) <= kSplitMaxBlocks &&
+            n_tokens <= kSplitMaxRows) {
+            top_k_lists(logits, n_tokens, 0, n_vocab, n_vocab, history, history_len, p, scratch, stream);
+            sample_from_lists(scratch, n_tokens, n_vocab, p, out, stream);
         } else {
             fit_window_smem<sampler_one_block_kernel>(shmem, n_vocab, window);
             sampler_one_block_kernel<<<(unsigned) n_tokens, kRowThreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, out);
         }
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        cuda_failed("sample_tokens launch: %s", cudaGetErrorString(e));
-    }
+    launched("sample_tokens launch");
 }
 
 namespace {
@@ -867,10 +922,7 @@ void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void
     if (n_rows <= 0) return;
     cudaMemsetAsync(flags, 0, (size_t) n_rows * sizeof(int32_t), (cudaStream_t) stream);
     rows_nonfinite_kernel<<<dim3(kFlagParts, (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(logits, n, flags);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        cuda_failed("rows_nonfinite launch: %s", cudaGetErrorString(e));
-    }
+    launched("rows_nonfinite launch");
 }
 
 }   // namespace lamina::kernels

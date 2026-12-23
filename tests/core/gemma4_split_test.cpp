@@ -146,39 +146,65 @@ int main() {
         check(lamina::core::most_cells(4, 1000, [](int64_t) { return false; }) == 0, "most cells: none held");
         check(lamina::core::most_cells(4, 1000, [](int64_t) { return true; }) == 1000, "most cells: all of them");
     }
-    {   // experts in RAM: 6 layers of 10 bytes and a byte a cell, the MoE layers 1-5's 6 bytes of experts among them
-        // (3 blobs of 2), a window's stage of 2 blobs (4 bytes) on a card whose layers keep theirs in RAM; 10 cells
+    {   // experts in RAM: 6 layers of 1,000,000 bytes and a byte a cell, the MoE layers 1-5's 800,000 bytes of experts
+        // among them (80 blobs of 10,000), a card with some in RAM its stage besides; 10 cells
+        static constexpr uint64_t kLayer = 1000000, kBlob = 10000, kAll = 6 * kLayer + 60;
+        const uint64_t stage = lamina::core::stage_bytes(kBlob);
+        const auto streamed = [](int64_t in_ram) { return lamina::core::stage_bytes(kBlob, in_ram); };
         const auto ram_split = [](Bytes room) {
             lamina::core::RamSplit b;
-            b.weights = Bytes(6, 10);
+            b.weights = Bytes(6, kLayer);
             b.per_cell = Bytes(6, 1);
-            b.experts = {0, 6, 6, 6, 6, 6};
+            b.experts = Bytes(6, 80 * kBlob);
+            b.experts[0] = 0;
             b.room = std::move(room);
-            b.ram.assign(6, 0);
-            b.n_expert = 3;
-            b.window = 2;
+            b.n_expert = 80;
             b.last_from = 5;
             b.buffers = [](int64_t) { return (uint64_t) 0; };
             return b;
         };
-        const std::vector<char> none(6, 0), last3 = {0, 0, 0, 1, 1, 1}, moe = {0, 1, 1, 1, 1, 1};
-        lamina::core::RamSplit b = ram_split({200});
+        using InRam = std::vector<int64_t>;   // (by layer)
+        const auto in_ram = [](const lamina::core::RamSplit& b) {
+            InRam n;
+            for (size_t l = 0; l < b.weights.size(); ++l) n.push_back(b.in_ram(l));
+            return n;
+        };
+        lamina::core::RamSplit b = ram_split({kAll});
         b.fill_ram({}, 10);
-        check(b.ram == none && b.split_at(10) == Ends{6}, "ram: a card that holds the layers keeps their experts");
-        b = ram_split({110});   // (120 bytes: layer 5 out leaves 114 and the stage, 4 out 112, 3 out 106)
+        check(b.held.empty() && in_ram(b) == InRam(6, 0) && b.ends_at({}, 10) == Ends{6},
+              "ram: a card that holds the layers keeps their experts");
+        b = ram_split({kAll - 5 * 30 * kBlob + stage});
         b.fill_ram({}, 10);
-        check(b.ram == last3 && b.split_at(10) == Ends{6},
-              "ram: the last layers' experts until the card holds the rest");
-        b = ram_split({80});
+        check(in_ram(b) == InRam({0, 30, 30, 30, 30, 30}) && b.ends_at({}, 10) == Ends{6} &&
+                  b.ram_bytes(1) == 30 * kBlob,
+              "ram: as many experts of every MoE layer");
+        b = ram_split({kAll - 5 * 30 * kBlob + stage - 1});
         b.fill_ram({}, 10);
-        check(b.ram == moe && b.split_at(10).empty(), "ram: every MoE layer's, the card still short: none");
-        b = ram_split({100, 50});   // (--layer-split 3,3: the second card's 60 bytes past its 50)
+        check(in_ram(b) == InRam({0, 31, 31, 31, 31, 31}), "ram: a byte less, one more each");
+        b = ram_split({kAll - 5 * 80 * kBlob + stage - 1});
+        b.fill_ram({}, 10);
+        check(in_ram(b) == InRam({0, 80, 80, 80, 80, 80}) && b.ends_at({}, 10).empty(),
+              "ram: every expert in RAM, the card still short: none");
+        b = ram_split({kAll / 2, kAll / 2 - 3 * 20 * kBlob + streamed(20)});   // (--layer-split 3,3)
         b.fill_ram({3, 6}, 10);
-        check(b.ram == last3 && b.ends_at({3, 6}, 10) == Ends({3, 6}), "ram: --layer-split, the card that overflows");
-        b = ram_split({50, 100});   // (the first card's 60: its layers 1-2 out, layer 0 has none)
+        check(in_ram(b) == InRam({0, 0, 0, 20, 20, 20}) && b.ends_at({3, 6}, 10) == Ends({3, 6}),
+              "ram: --layer-split, the experts of the card that overflows alone");
+        check(b.stage(0, 3) == 0 && b.stage(3, 6) == streamed(20),
+              "ram: a stage of its layers' experts there, on that card");
+        b.stream = false;
+        check(b.stage(3, 6) == stage, "ram: no streaming: the small stage");
+        b = ram_split({kAll / 2, kAll / 2 - 3 * 40 * kBlob + stage});
         b.fill_ram({3, 6}, 10);
-        check(b.ram == std::vector<char>({0, 1, 1, 0, 0, 0}) && b.ends_at({3, 6}, 10).empty(),
-              "ram: --layer-split, the first card's layers alone, short with them out");
+        check(in_ram(b) == InRam({0, 0, 0, 40, 40, 40}) && b.stage(3, 6) == stage,
+              "ram: more than a quarter of a layer's experts: the small stage");
+        b = ram_split({kLayer, 9 * kLayer});   // (the first card's layers without their experts: 1,400,030)
+        b.fill_ram({3, 6}, 10);
+        check(b.ends_at({3, 6}, 10).empty(), "ram: --layer-split, a card short with its experts out");
+        b = ram_split({3 * kLayer, 2 * kLayer});   // (no counts: the stages stay where the plan found them)
+        b.fill_ram({}, 10);
+        const Ends ends = b.ends_at({}, 10);
+        check(ends.size() == 2 && ends == b.placed && b.overflow(ends, 10) < 0 && b.ends_at({}, kLayer).empty(),
+              "ram: two cards, their stages kept");
     }
     std::printf(failed ? "%d FAILED\n" : "all passed\n", failed);
     return failed ? 1 : 0;

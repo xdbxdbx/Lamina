@@ -2,17 +2,13 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/cpuid.hpp"
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#if LAMINA_X86 && defined(_MSC_VER)
-#include <intrin.h>
-#elif LAMINA_X86
-#include <cpuid.h>
-#endif
 
 namespace lamina::kernels::cpu {
 
@@ -48,6 +44,8 @@ IsaLevels isa_levels_of(const CpuidWords& w) {
 
 #if LAMINA_X86
 namespace {
+using platform::cpuid_regs;
+
 // LAMINA_FORCE_ISA=avx2 (tests): the engine's own dispatch acts as if this CPU stopped at AVX2 - no AVX-512 kernels,
 // no AVX-VNNI forms, no gathered decode.  ggml-cpu is not affected: it runs what the build compiled it for.
 bool isa_capped_at_avx2() {
@@ -59,16 +57,6 @@ bool isa_capped_at_avx2() {
         return false;
     }();
     return capped;
-}
-
-void cpuid_regs(unsigned leaf, unsigned sub, unsigned r[4]) {
-#if defined(_MSC_VER)
-    int x[4];
-    __cpuidex(x, (int) leaf, (int) sub);
-    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
-#else
-    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-#endif
 }
 
 // XCR0, the register state the OS saves; XGETBV runs only where CPUID 1 reports OSXSAVE
@@ -183,30 +171,6 @@ bool cpu_avxvnni_ok() {
     return ok;
 }
 
-bool cpu_mwaitx_ok() {
-    static const bool ok = [] {
-        if (const char* v = std::getenv("LAMINA_NO_MWAITX"); v != nullptr && std::atoi(v) != 0) return false;
-        unsigned r[4];
-        cpuid_regs(0x80000000u, 0, r);
-        if (r[0] < 0x80000001u) return false;
-        cpuid_regs(0x80000001u, 0, r);
-        return bit(r[2], 29);   // MONITORX; a bit Intel's CPUs leave zero
-    }();
-    return ok;
-}
-
-bool cpu_waitpkg_ok() {
-    static const bool ok = [] {
-        if (const char* v = std::getenv("LAMINA_NO_UMWAIT"); v != nullptr && std::atoi(v) != 0) return false;
-        unsigned r[4];
-        cpuid_regs(0, 0, r);
-        if (r[0] < 7u) return false;
-        cpuid_regs(7, 0, r);
-        return bit(r[2], 5);   // WAITPKG
-    }();
-    return ok;
-}
-
 std::string cpu_name() {
     unsigned r[12] = {};
     cpuid_regs(0x80000000u, 0, r);
@@ -239,8 +203,6 @@ const char* cpu_floor_missing() { return nullptr; }
 bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }
 bool cpu_avxvnni_ok() { return false; }
-bool cpu_mwaitx_ok() { return false; }
-bool cpu_waitpkg_ok() { return false; }
 std::string cpu_name() { return "unknown"; }
 // q2_native_kernels() is false here: a Q2_0 layer runs on ggml-cpu's Q2_0 dot
 void q2_rows_any(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) { std::abort(); }

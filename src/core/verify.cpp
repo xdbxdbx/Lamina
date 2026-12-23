@@ -69,6 +69,16 @@ enum : int {                // (prvalues: a duration's constructor binds them, a
 // tier share's flag, a DMA's host function, the head's handoff count) would mislead the next window
 constexpr const char* kReleased = "verify: a window failed before, and the sequence state is lost";
 const bool g_dbg = std::getenv("LAMINA_VERIFY_DEBUG") != nullptr;
+
+// LAMINA_HEAD_LISTS=0 (an A/B): a split head's sampled windows draw from its whole rows, not from its top_k lists
+bool head_lists() {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_HEAD_LISTS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 /// The counts of a comma-separated list ("3,9"), as far as they parse
 std::vector<uint64_t> counts_of(const char* list) {
     std::vector<uint64_t> out;
@@ -1237,7 +1247,6 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         NativeExpertLayout L =
             native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.gpu_gu_act(), f.gpu_d_act());
         L.q5k_fma = f.q5k_fma;
-        L.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
         if (f.had_d) {
             L.had_block = f.had_block;
             L.d_signs = ver.had_sh_;
@@ -1479,6 +1488,10 @@ private:
     void serve_ring(int64_t l, int grp, uint32_t want, PoolMultiFn pool, void* user);
     void take_prediction(int64_t l);
     bool drain();
+    SplitHead::Take head_take(bool sampled, const SamplerParams& p) const;
+    bool start_head_part(SplitHead::Take take, const SamplerParams& p);
+    bool join_head_part(SplitHead::Take take, const SamplerParams& p);
+    bool draw(SplitHead::Take take, const SamplerParams& p);
     bool finish_head(int32_t* out);
     bool release();
     bool tiers_in(uint32_t want) const;   // every GPU tier's rows of ring `want`
@@ -1751,52 +1764,86 @@ bool Verifier::WindowRun::drain() {
     return true;
 }
 
-// the head: the second GPU's part of a split head (its input handed over after the last layer), each token's pick,
-// a sampled, penalized or biased request's draw again after the graph (see set_sampling)
+// what the window takes of a split head's part beside its picks: a drawn token's top_k lists, or the whole rows where
+// the draw or the caller needs them
+SplitHead::Take Verifier::WindowRun::head_take(bool sampled, const SamplerParams& p) const {
+    using Take = SplitHead::Take;
+    if (v.logits_wanted_) return Take::Rows;
+    if (!sampled) return Take::Picks;
+    const bool lists =
+        head_lists() && v.sample_scratch_ != nullptr && samples_by_lists(p, v.hist_d_, T, (int) v.n_vocab_);
+    return lists ? Take::Lists : Take::Rows;
+}
+
+// the second GPU's part of a split head, once this GPU has handed its input over (after the last layer)
+bool Verifier::WindowRun::start_head_part(SplitHead::Take take, const SamplerParams& p) {
+    ++v.hand_n_;
+    const volatile uint32_t* const hand = (volatile uint32_t*) v.shead_->handoff();
+    if (spin_until([&] { return *hand >= v.hand_n_; }, std::chrono::milliseconds(kTailWaitMs), no_poll) !=
+        Spun::Ready) {
+        err = std::string("verify: the head's input never came (") + cudaGetErrorString(cudaStreamQuery(v.cs_)) + ")";
+        return release();
+    }
+    if (!v.shead_->submit(T, take, p, err)) return false;
+    ++v.done_n_;
+    return true;
+}
+
+// each token's larger logit (on equality this GPU's, the lower index), and what the draw reads of both parts joined
+// here: this GPU's lists are made while the other's part runs
+bool Verifier::WindowRun::join_head_part(SplitHead::Take take, const SamplerParams& p) {
+    const int own = (int) v.head_rows_, vocab = (int) v.n_vocab_;
+    const bool lists = take == SplitHead::Take::Lists;
+    if (lists) top_k_lists(v.head_logits_, T, 0, own, vocab, nullptr, 0, p, v.sample_scratch_, v.cs_);
+    if (!v.shead_->wait(v.done_n_, err)) return false;
+    for (int t = 0; t < T; ++t) {
+        const float v1 = ((volatile float*) v.io_.val.h)[t], v2 = ((volatile const float*) v.shead_->val())[t];
+        if (v2 > v1) ((volatile int32_t*) v.io_.out.h)[t] = (int32_t) (v.shead_->split() + v.shead_->idx()[t]);
+    }
+    if (lists) copy_top_k_lists(v.sample_scratch_, v.shead_->lists(), T, own, vocab, p, v.cs_);
+    if (take == SplitHead::Take::Rows)
+        join_rows(v.head_full_, v.n_vocab_, v.head_logits_, v.head_rows_, v.shead_->logits(), T, v.cs_);
+    return true;
+}
+
+// a sampled, penalized or biased request's tokens, drawn after the graph (see set_sampling) in place of the picks
+bool Verifier::WindowRun::draw(SplitHead::Take take, const SamplerParams& p) {
+    if (take == SplitHead::Take::Lists) {
+        sample_from_lists(v.sample_scratch_, T, (int) v.n_vocab_, p, v.io_.out.d, v.cs_);
+    } else {
+        if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
+        sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
+                      p, v.io_.out.d, v.cs_, v.sample_scratch_);
+    }
+    if (cudaStreamSynchronize(v.cs_) == cudaSuccess) return true;
+    err = "verify: the head sampling failed";
+    return false;
+}
+
+// the head: each token's pick over the whole vocabulary, or its draw
 bool Verifier::WindowRun::finish_head(int32_t* out) {
     const bool sampled = lanes_ != nullptr
                              ? lanes_sampled()
                              : v.head_sampling_ && ((!v.sampling_.greedy && v.sampling_.temperature > 0.0f) ||
                                                     v.hist_d_ != nullptr || v.sampling_.logit_bias != nullptr);
-    const bool whole = v.shead_ != nullptr && (v.logits_wanted_ || sampled);
-    if (v.shead_ != nullptr) {
-        ++v.hand_n_;
-        const volatile uint32_t* const hand = (volatile uint32_t*) v.shead_->handoff();
-        if (spin_until([&] { return *hand >= v.hand_n_; }, std::chrono::milliseconds(kTailWaitMs), no_poll) !=
-            Spun::Ready) {
-            err =
-                std::string("verify: the head's input never came (") + cudaGetErrorString(cudaStreamQuery(v.cs_)) + ")";
-            return release();
-        }
-        if (!v.shead_->submit(T, whole, err)) return false;
-        ++v.done_n_;
-    }
+    const bool split = v.shead_ != nullptr;
+    SamplerParams p = v.sampling_;
+    p.counter = (uint64_t) pos0;
+    const SplitHead::Take take = !split                      ? SplitHead::Take::Picks
+                                 : lanes_ != nullptr && sampled ? SplitHead::Take::Rows
+                                                                : head_take(sampled, p);
+    if (split && !start_head_part(take, p)) return false;
     const cudaError_t se = cudaStreamSynchronize(v.cs_);
     if (se != cudaSuccess) {
         err = std::string("verify: ") + cudaGetErrorString(se);
         return false;
     }
     cudaStreamSynchronize(v.copy_);   // no host function of this window may raise flag B in the next one
-    if (v.shead_ != nullptr) {        // each token's larger logit; on equality this GPU's, the lower index
-        if (!v.shead_->wait(v.done_n_, err)) return false;
-        for (int t = 0; t < T; ++t) {
-            const float v1 = ((volatile float*) v.io_.val.h)[t], v2 = ((volatile const float*) v.shead_->val())[t];
-            if (v2 > v1) ((volatile int32_t*) v.io_.out.h)[t] = (int32_t) (v.shead_->split() + v.shead_->idx()[t]);
-        }
-        if (whole) join_rows(v.head_full_, v.n_vocab_, v.head_logits_, v.head_rows_, v.shead_->logits(), T, v.cs_);
-    }
+    if (split && !join_head_part(take, p)) return false;
     if (sampled && lanes_ != nullptr) {
         if (!sample_lanes()) return false;
     } else if (sampled) {
-        SamplerParams sp = v.sampling_;
-        sp.counter = (uint64_t) pos0;
-        if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
-        sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
-                      sp, v.io_.out.d, v.cs_, v.sample_scratch_);
-        if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
-            err = "verify: the head sampling failed";
-            return false;
-        }
+        if (!draw(take, p)) return false;
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) v.io_.out.h)[t];
     if (v.prof_ != nullptr && tg.n == 1 && lanes_ == nullptr) v.prof_->add(T, g, v.n_tiers_);

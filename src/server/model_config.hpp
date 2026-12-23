@@ -61,11 +61,11 @@ struct ModelFacts {
     /// keeps FP16 alone), and a cell's of every layer
     std::vector<uint64_t> layer_cell_bytes_q8;
     uint64_t cell_bytes_q8 = 0;
-    /// NemoChonk: a layer's routed experts' bytes (in layer_bytes too), which the engine keeps in pinned RAM where its
-    /// cards do not hold the model, and a window's stage of them on a card where any does (a window's routed blobs:
-    /// nemochonk::ram_stage_bytes over a layer's blob of the experts' bytes / n_expert)
+    /// Gemma 4, NemoChonk: a layer's routed experts' bytes (in layer_bytes too), some of which the engine keeps in
+    /// pinned RAM where its cards do not hold the model, and their count
     std::vector<uint64_t> layer_expert_bytes;
-    int64_t n_expert = 0, expert_window = 0;
+    int64_t n_expert = 0;
+    bool bf16_experts = false;   ///< (Gemma 4's never stream: RamSplit::stream)
     int64_t draft_from = -1;
     bool one_card = false;
     int loop_first = -1, loop_last = -1;

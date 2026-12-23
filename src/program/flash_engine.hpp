@@ -255,7 +255,8 @@ private:
     int size_cache();      ///< the main GPU's expert cache
     int fill_cache();      ///< the cache's fill from the profile
     int make_drive();      ///< the drive, the routing trace, the generate mode's counters
-    int upload_residency();   ///< the residency table, the hits, the main GPU's adaptive tier
+    int upload_residency();        ///< the residency table, the hits, the main GPU's adaptive tier
+    void place_prompt_experts();   ///< a prompt's experts the main GPU lacks: on the first tier, or streamed to it
     int make_tiers();   ///< the GPU tiers, the fitted prompt chunk, --arena-place, the tiers' adaptation and what the
                         ///< drive reads of them
 };

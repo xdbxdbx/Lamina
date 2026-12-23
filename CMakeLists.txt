@@ -260,6 +260,8 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/qsa.cu
                           src/kernels/cuda/mapped_copy.cu
+                          src/kernels/cuda/ram_experts.cu
+                          src/kernels/cuda/expert_exchange.cu
                           src/kernels/cuda/native_mmvq.cu
                           src/kernels/cuda/native_mma.cu
                           src/kernels/cuda/native_bf16.cu
@@ -315,8 +317,8 @@ if(LAMINA_ENABLE_CUDA)
                profile_file "Embedding the expert profiles")
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
-    src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
-    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
+    src/core/ram_experts.cpp src/core/expert_places.cpp src/core/expert_exchange.cpp src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
+    src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/poll_wait.cpp src/core/boot_cache.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
@@ -366,6 +368,12 @@ if(LAMINA_ENABLE_CUDA)
   # Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp; CPU only)
   add_executable(gemma4_split_test tests/core/gemma4_split_test.cpp)
   target_include_directories(gemma4_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # which experts lie on the card, a prompt chunk's between the link and the CPU (lamina/core/expert_places.hpp; CPU only)
+  add_executable(expert_places_test tests/core/expert_places_test.cpp src/core/expert_places.cpp)
+  target_include_directories(expert_places_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # a model over several GPUs by its experts: the cards' shares (lamina/core/expert_split.hpp; CPU only)
+  add_executable(expert_split_test tests/core/expert_split_test.cpp)
+  target_include_directories(expert_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # a Gemma 4 prompt chunk's pictures (lamina/gemma4/pictures.hpp; CPU only)
   add_executable(gemma4_pictures_test tests/core/gemma4_pictures_test.cpp)
   target_include_directories(gemma4_pictures_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -536,6 +544,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME split_stages_test COMMAND split_stages_test)
     add_test(NAME gemma4_split_test COMMAND gemma4_split_test)
+    add_test(NAME expert_places_test COMMAND expert_places_test)
+    add_test(NAME expert_split_test COMMAND expert_split_test)
     add_test(NAME gemma4_pictures_test COMMAND gemma4_pictures_test)
     add_test(NAME peer_pick_test COMMAND peer_pick_test)
     add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
@@ -636,6 +646,12 @@ if(LAMINA_ENABLE_CUDA)
   # the warm-up after a pause: which requests it warms, a sync under its Pause not waiting for it
   lamina_kernel_test(warm_up_test tests/core/warm_up_test.cpp LIBS lamina_engine)
   set_tests_properties(warm_up_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the experts between a card and RAM (RamExperts): a chunk's and a window's products, every blob whole after the moves
+  lamina_kernel_test(ram_experts_test tests/core/ram_experts_test.cpp LIBS lamina_engine lamina_kernels_cpu)
+  set_tests_properties(ram_experts_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # an expert split's cards passing each other a layer's rows and sums: a window's in graphs, a chunk's halves
+  lamina_kernel_test(expert_exchange_test tests/core/expert_exchange_test.cpp LIBS lamina_engine)
+  set_tests_properties(expert_exchange_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a request's logit_bias: the GEN key parsed and checked (gen_fits), BiasRow's device row request after request
   lamina_kernel_test(logit_bias_test tests/core/logit_bias_test.cpp LIBS lamina_serve_io lamina_core)
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
@@ -647,8 +663,13 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
+  lamina_kernel_test(expert_sort_test tests/kernels/expert_sort_test.cu)
+  set_tests_properties(expert_sort_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   lamina_kernel_test(nemochonk_indexer_parity tests/kernels/nemochonk_indexer_parity.cu)
   set_tests_properties(nemochonk_indexer_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # NemoChonk's hyper-connection writes and reads against FP64 (synthetic rows).
+  lamina_kernel_test(nemochonk_hc_parity tests/kernels/nemochonk_hc_parity.cu)
+  set_tests_properties(nemochonk_hc_parity PROPERTIES SKIP_RETURN_CODE 77)
   # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
   # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
@@ -672,6 +693,9 @@ if(LAMINA_ENABLE_CUDA)
   lamina_kernel_test(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
   # Several Q8_0 products in one launch (native_mmvq_jobs) against a launch each: bitwise.
   lamina_kernel_test(mmvq_jobs_parity tests/kernels/mmvq_jobs_parity.cpp)
+  # A forward's products of one input in a group (Products::mm_group) against a call each: bitwise.
+  lamina_kernel_test(products_group_parity tests/prefill/products_group_parity.cpp LIBS lamina_mmq)
+  set_tests_properties(products_group_parity PROPERTIES SKIP_RETURN_CODE 77)
   # A checkpoint inside an Inkling 2 prompt chunk (its window ring and convolution states at a row) against the state
   # a chunk that ends at that row leaves: bitwise (synthetic cells and rows).
   lamina_kernel_test(ink_marks_parity tests/inkling2/marks_parity.cu)
@@ -754,7 +778,7 @@ endif()
 #     worse opt-out.
 # The x86 kernels exist on x86-64 only (LAMINA_CPU_X86); the pool and the probes build everywhere.
 add_library(lamina_kernels_cpu STATIC src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
-            src/kernels/cpu/hadamard.cpp src/kernels/cpu/q8_0_rows.cpp)
+            src/kernels/cpu/hadamard.cpp src/kernels/cpu/q8_0_rows.cpp src/platform/cpu_wait.cpp)
 target_include_directories(lamina_kernels_cpu PUBLIC include)
 if(LAMINA_CPU_X86)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp)
@@ -1054,7 +1078,8 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(mmq_expert_bench PRIVATE ${_lamina_gg}/include)
   target_link_libraries(mmq_expert_bench PRIVATE lamina_mmq lamina_kernels CUDA::cudart_static)
   # the prompt experts' q8_1 inputs in one kernel each, byte for byte the pairs they replace (--bench: both forms)
-  add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu)
+  add_executable(mmq_quant_parity tests/prefill/mmq_quant_parity.cu tests/prefill/relu2_rows_fm.cu)
+  set_source_files_properties(tests/prefill/relu2_rows_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
   target_include_directories(mmq_quant_parity PRIVATE ${_lamina_gg}/include)
   target_link_libraries(mmq_quant_parity PRIVATE lamina_prefill lamina_mmq CUDA::cudart_static)
   add_test(NAME mmq_quant_parity COMMAND mmq_quant_parity)
@@ -1395,7 +1420,7 @@ endif()
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test chat_marks_test tool_args_test block_form_test
  qwen_form_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
+             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test expert_places_test expert_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test lane_plan_test kv_pool_test vision_records_test deterministic_adapt_help platform_memory_test

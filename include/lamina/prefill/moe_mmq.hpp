@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace lamina::prefill::mmq {
 
@@ -44,6 +45,10 @@ size_t q8_bytes(int64_t rows, int64_t cols);
 /// launch reads them past its rows as it reads its row map).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
               void* stream, float* scale = nullptr);
+/// The same where `tokens` rows of x are each taken `per` times: token t's i-th copy is row inv[t * per + i], each row
+/// rounded once.
+void quantize_scatter(const float* x, const int32_t* inv, void* xq, int ggml_type, int64_t cols, int64_t ld,
+                      int64_t tokens, int per, void* stream, float* scale = nullptr);
 /// The same from FP16 rows (`ld` halves apart, cols a multiple of 4): llama.cpp's quantizer reading FP16, the bytes
 /// of quantize() over those rows in FP32.  q8_1 alone: not for a native_fp4 type (the process ends).
 /// `signs` (`cols` floats on this device, Hadamard-folded experts:
@@ -116,12 +121,29 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
-    /// The down product after `up`, a gate+up product (`gated`; else an up product alone) reading its matrices at `w`
-    /// (not through `tab`): `h` ([total_rows, n_ff]: n_ff = w_rows / 2 gated, else w_rows; the activation of up's
-    /// rows) quantized into `hq` for `down_type`, times each expert's down matrix ([w_cols, n_ff], `down_off` bytes
-    /// into its blob) into `dst` ([total_rows, w_cols]); the experts, their rows and the row map up's.
-    void run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst, void* stream,
-                  bool gated = true);
+    /// The down product after a gate+up product `up` (an up product alone where not `gated`) that reads its matrices at
+    /// `w` (not through `tab`): the experts, their rows and the row map are up's
+    struct Down {
+        size_t off = 0;   ///< the down matrix [w_cols, n_ff] in a blob
+        int type = -1;
+        const float* h = nullptr;   ///< the activation of up's rows [total_rows, n_ff]: w_rows / 2 gated, else w_rows
+        void* hq = nullptr;         ///< ... quantized for `type`
+        float* dst = nullptr;       ///< [total_rows, w_cols]
+        bool gated = true;
+        bool quantized = false;   ///< the activation's function writes hq (h null), run_part's rows from hq's first
+    };
+    void run_down(const Product& up, const Down& down, void* stream);
+    /// The activation of up.dst's rows [row, row + rows) into Down::h's
+    using Act = std::function<void(int64_t row, int64_t rows)>;
+    /// A chunk's experts [first, first + n) of `up` (a gate+up product, `gated`, or an up product over all of them,
+    /// with its bounds on the host), expert `first`'s blob at `w` and the next ones expert_bytes apart: their gate+up
+    /// rows, `act` over those rows, then down.  `rel`: n + 1 ints on the device, its own.  h, hq and dst
+    /// are the chunk's: each part writes its experts' rows.
+    void run_part(const Product& up, const uint8_t* w, int first, int n, const Down& down, int32_t* rel, const Act& act,
+                  void* stream);
+    /// The whole chunk, its first `held` experts' blobs at up.w, the others' at `rest` (held = up.n: none): gate+up,
+    /// `act`, down.  Its bounds may lie on the device alone.
+    void run_all(const Product& up, int held, const uint8_t* rest, const Down& down, const Act& act, void* stream);
     /// A dense product: dst[t, r] (`ld_dst` floats a row) = row r of `w` ([rows, cols] of `ggml_type`) . row t of `xq`
     /// (quantize / quantize_f16 of `T` rows of `cols`).
     void run_dense(const void* w, int ggml_type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
@@ -151,6 +173,12 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
 /// product without the FP32 rows between.  Not for a native_fp4 type (the process ends).
 void swiglu_quantize(const float* gu, void* xq, int ggml_type, int64_t rows, int64_t n_ff, bool interleaved,
                      void* stream, const float* signs = nullptr);
+
+/// relu2_soft(u, clamp) (activation.cuh) and quantize() of it (n_ff a multiple of 4) in one kernel, their bytes; with
+/// `used` (on this device) the rows before *used alone.  relu2_quantizes: for this type on the current card.
+bool relu2_quantizes(int ggml_type);
+void relu2_quantize(const float* u, void* xq, int ggml_type, int64_t rows, int64_t n_ff, float clamp,
+                    const int32_t* used, void* stream);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

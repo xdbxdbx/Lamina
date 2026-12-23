@@ -31,6 +31,18 @@ int main() {
     check(TransferPolicy{1e300}.piece_bytes() == (64ull << 20), "piece upper bound");
     check(TransferPolicy{1e-100}.piece_bytes() == (256ull << 10), "piece lower bound");
     check(TransferPolicy{1e300}.area_cap(INT64_MAX, 5) == UINT64_MAX / 2, "area overflow bound");
+    // the experts the main GPU lacks, in MB a layer: all of them over its link, or the tier's own misses over the
+    // tier's
+    const auto streams = [](double main, double tier, uint64_t main_lacks, uint64_t both_lack) {
+        return ExpertCopies{{main}, {tier}, main_lacks * 1000000, both_lack * 1000000}.streaming_pays();
+    };
+    check(streams(50, 6, 800, 300), "a main GPU on the faster link streams its experts");
+    check(!streams(6, 50, 800, 300), "a tier on the faster link computes them");
+    check(!streams(25, 25, 800, 800) && !streams(6, 6, 800, 300), "equal links: the tier");
+    check(streams(50, 5, 800, 160) && !streams(50, 5, 800, 159), "half the copies' time is the bound");
+    check(!streams(50, 6, 200, 0), "a tier that holds them all computes them");
+    check(!streams(50, 6, 0, 0), "nothing to stream");
+    check(!streams(0, 6, 800, 300) && !streams(50, 0, 800, 300), "an unmeasured link: the tier");
     const int64_t full = 2048;   // a sub-chunk's tokens
     TransferWindow window;
     window.observe(10, 256, full);

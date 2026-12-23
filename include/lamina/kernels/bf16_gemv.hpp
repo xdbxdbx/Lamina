@@ -22,7 +22,7 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, const uint16_t* w, float* y, int6
                                void* stream, const uint16_t* w2 = nullptr, float* y2 = nullptr, int64_t n_out2 = 0);
 /// Each of n_ent entries' product with its routed expert's BF16 matrix, FP32 activations and sums (the one-row MMVF's
 /// order): entry e reads row e / per_row of x (n_in floats a row) and the n_out rows of n_in at w + ids[e] * stride +
-/// off (bytes, 4-byte aligned), writing y[e][n_out]
+/// off (bytes, 4-byte aligned), writing y[e][n_out]; an entry of ids[e] < 0 is skipped
 void bf16_expert_mmvf(const uint8_t* w, size_t stride, size_t off, const int32_t* ids, const float* x, int per_row,
                       float* y, int64_t n_in, int64_t n_out, int n_ent, void* stream);
 /// `bf16_gemv_fp32_mmvf_multi` for an F16 weight (`w` its halves' bits): each pair converted to floats, the same sums

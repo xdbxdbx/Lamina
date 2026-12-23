@@ -4,6 +4,8 @@
 //   mmq::quantize_rows_f16 (each token's row once) + mmq::gather_q8_rows (the routed rows) against quantize_f16 by row
 //   id, the tokens' rows also between two GPUs where the process sees them (a prompt's input rounded on one GPU for
 //   the experts of another),
+//   mmq::relu2_quantize against relu^2 + mmq::quantize, every row or the first ones alone, and mmq::quantize_scatter
+//   (each token's row once) against mmq::quantize by row id, both for MXFP4's image too where the card has one,
 //   and the first two with a Hadamard rotation in them (`signs`; H's from either gate/up layout) against hadamard_rows
 //   between the pair,
 // for every q8_1 layout MMQ reads (D4: Q8_0 IQ4_NL Q2_0 IQ3_S, DS4: Q5_1 Q4_K, D2S6: Q2_K), on rows routed as the
@@ -12,6 +14,7 @@
 // And the engine's own q8_1 rows (quantize_q8_1_rows, the GPU experts' activations) against ggml's
 // quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks byte for byte, but a sum ggml
 // rounds to inf, which the engine keeps finite.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -25,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -33,6 +37,9 @@
 // ggml-cuda's quantize.cuh (its common.cuh's internals stay out of this file)
 void quantize_row_q8_1_cuda(const void* x, ggml_type type_src1, void* vy, int64_t ne00, int64_t s01, int64_t s02,
                             int64_t s03, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
+
+// relu2_rows_fm.cu: relu^2 alone, in the engine's fast math
+void relu2_rows_fm(const float* u, float* h, size_t n, float clamp, cudaStream_t s);
 
 namespace {
 namespace mmq = lamina::prefill::mmq;
@@ -85,6 +92,24 @@ size_t diff_bytes(const Dev& a, const Dev& b, size_t n) {
     ck(cudaMemcpy(y.data(), b.p, n, cudaMemcpyDeviceToHost), "download");
     size_t d = 0;
     for (size_t i = 0; i < n; ++i) d += x[i] != y[i];
+    return d;
+}
+
+constexpr size_t kBlock = 144;   // MMQ's block of a row's activations: every row's first, then every row's second ...
+constexpr uint8_t kUnwritten = 0xA5;
+
+// The blocks of `b` that are not `a`'s in the rows before `used`, or not left unwritten in the others
+size_t diff_rows(const Dev& a, const Dev& b, int64_t rows, int64_t used) {
+    const size_t n = mmq::q8_bytes(rows, FF);
+    std::vector<uint8_t> x(n), y(n);
+    ck(cudaMemcpy(x.data(), a.p, n, cudaMemcpyDeviceToHost), "download");
+    ck(cudaMemcpy(y.data(), b.p, n, cudaMemcpyDeviceToHost), "download");
+    const std::vector<uint8_t> none(kBlock, kUnwritten);
+    size_t d = 0;
+    for (size_t i = 0; (i + 1) * kBlock <= n; ++i) {
+        const bool written = (int64_t) (i % (size_t) rows) < used;
+        d += std::memcmp(written ? &x[i * kBlock] : none.data(), &y[i * kBlock], kBlock) != 0;
+    }
     return d;
 }
 
@@ -210,6 +235,64 @@ void h_case(int64_t rows, bool interleaved, std::mt19937& rng, cudaStream_t s) {
         report(d == 0, std::string("H ") + l.name + (interleaved ? ", interleaved" : ", split") + ", " +
                            std::to_string(rows) + " rows: " + std::to_string(d) + " of " + std::to_string(qb) +
                            " bytes differ");
+    }
+}
+
+// relu^2 of `rows` up rows and its image in one kernel against the two apart, and (`used` < rows) those rows alone
+void relu2_case(int64_t rows, int64_t used, std::mt19937& rng, cudaStream_t s) {
+    constexpr float kClamp = 8.0f;
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    std::vector<float> u((size_t) (rows * FF));
+    for (size_t i = 0; i < u.size(); ++i) u[i] = i < (size_t) FF ? 0.0f : nd(rng) * (i % 811 == 0 ? 40.0f : 1.0f);
+    std::vector<float> h(u.size());
+    const int32_t n = (int32_t) used;
+    Dev ud(u.size() * 4), hd(u.size() * 4), nd4(4);
+    ck(cudaMemcpy(ud.p, u.data(), u.size() * 4, cudaMemcpyHostToDevice), "u");
+    ck(cudaMemcpy(nd4.p, &n, 4, cudaMemcpyHostToDevice), "used");
+    relu2_rows_fm(ud.as<float>(), hd.as<float>(), u.size(), kClamp, s);
+    const size_t qb = mmq::q8_bytes(rows, FF);
+    Dev qa(qb), qf(qb);
+    std::vector<int> types;
+    for (const Layout& l : kTypes) types.push_back((int) l.type);
+    types.push_back((int) GGML_TYPE_MXFP4);   // (FP4's image where the card has its tensor cores)
+    for (const int t : types) {
+        if (!mmq::relu2_quantizes(t)) continue;
+        ck(cudaMemset(qa.p, 0xA5, qb), "fill");
+        ck(cudaMemset(qf.p, 0xA5, qb), "fill");
+        mmq::quantize(hd.as<float>(), nullptr, qa.p, t, FF, FF, rows, s);
+        mmq::relu2_quantize(ud.as<float>(), qf.p, t, rows, FF, kClamp, used < rows ? nd4.as<int32_t>() : nullptr, s);
+        ck(cudaStreamSynchronize(s), "sync");
+        const size_t d = diff_rows(qa, qf, rows, used);
+        report(d == 0, "relu2 " + std::string(lamina::ggml_type_name((uint32_t) t)) + ", " + std::to_string(used) +
+                           " of " + std::to_string(rows) + " rows: " + std::to_string(d) + " blocks differ");
+    }
+}
+
+// A token's row quantized once and written to each of its routed rows, against each routed row quantized
+void scatter_case(int64_t T, int per, std::mt19937& rng, cudaStream_t s) {
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) (T * N));
+    for (float& v : x) v = nd(rng);
+    std::vector<int32_t> inv((size_t) (T * per)), src(inv.size());
+    std::iota(inv.begin(), inv.end(), 0);
+    std::shuffle(inv.begin(), inv.end(), rng);
+    for (size_t e = 0; e < inv.size(); ++e) src[(size_t) inv[e]] = (int32_t) (e / (size_t) per);
+    Dev xd(x.size() * 4), id(inv.size() * 4), sd(src.size() * 4);
+    ck(cudaMemcpy(xd.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(id.p, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice), "inv");
+    ck(cudaMemcpy(sd.p, src.data(), src.size() * 4, cudaMemcpyHostToDevice), "src");
+    const int64_t rows = T * per;
+    const size_t qb = mmq::q8_bytes(rows, N);
+    Dev qa(qb), qf(qb);
+    for (const int t : {(int) GGML_TYPE_IQ3_S, (int) GGML_TYPE_MXFP4}) {
+        ck(cudaMemset(qa.p, 0xA5, qb), "fill");
+        ck(cudaMemset(qf.p, 0xA5, qb), "fill");
+        mmq::quantize(xd.as<float>(), sd.as<int32_t>(), qa.p, t, N, N, rows, s);
+        mmq::quantize_scatter(xd.as<float>(), id.as<int32_t>(), qf.p, t, N, N, T, per, s);
+        ck(cudaStreamSynchronize(s), "sync");
+        const size_t d = diff_bytes(qa, qf, qb);
+        report(d == 0, "scatter " + std::string(lamina::ggml_type_name((uint32_t) t)) + ", " + std::to_string(T) +
+                           " tokens: " + std::to_string(d) + " of " + std::to_string(qb) + " bytes differ");
     }
 }
 
@@ -384,6 +467,9 @@ int main(int argc, char** argv) {
         for (bool rotated : {false, true}) devices_case(2048, rotated, rng);
         for (int64_t rows : {1, 3, 31, 1000, 8190})
             for (bool il : {false, true}) h_case(rows, il, rng, s);
+        for (int64_t rows : {1, 31, 1000})
+            for (int64_t used : {rows, rows / 3}) relu2_case(rows, used, rng, s);
+        for (int64_t T : {1, 7, 333}) scatter_case(T, kUsed, rng, s);
         for (float scale : {0.001f, 1.0f, 40.0f}) plain_case(8192, N, scale, rng, s);
         std::printf(g_fail ? "FAIL\n" : "PASS\n");
         return g_fail ? 1 : 0;

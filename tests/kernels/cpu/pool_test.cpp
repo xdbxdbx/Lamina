@@ -15,7 +15,7 @@
 //      mode the park protocol exists to prevent, so a layer is run many times in a row.
 //   4. LAYERS SMALLER AND BIGGER THAN THE WORKER COUNT, because the tasks are cut by the threads and the experts
 //      (one expert, the threads give or take one), and past `kMaxSplitMulti`, which runs in batches of it.
-//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as native_fmt takes, its jobs carrying the Q2_0 kernels' activations
+//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as those kernels take, its jobs carrying the Q2_0 kernels' activations
 //      (expert_source's, for a Q2_0 pack): each token's output the same in an eight-token job as in a job of its
 //      own, every value written - a token's rows never land in another's.
 //   5. (--stress) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`; a phase opened while they
@@ -25,11 +25,14 @@
 //   6. (--placement) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
 //      spared; the host on a core of the fastest class, every other core a worker's, none twice.
+//   (--rate) THE POOL'S READS.  A layer's time on experts that fill no cache, Gemma 4's and Mistral 5 Nano's shapes,
+//      by the experts a layer and the tokens an expert.
 #include "ggml.h"
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/nemochonk/geometry.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 #include <algorithm>
@@ -70,6 +73,13 @@ std::vector<float> gauss_vec(std::mt19937& rng, size_t n, float sd) {
     return v;
 }
 
+/// A layer's formats, widths and activation: Flash-Next's widths by default
+struct Shape {
+    ggml_type gu, dn;
+    int n_embd = cpu::H, n_ff = cpu::FF;
+    lamina::kernels::ExpertAct act = lamina::kernels::ExpertAct::swiglu;
+};
+
 /// A native layer's synthetic experts and the activations of `kTokens` random tokens in its formats; for a Q2_0
 /// gate/up on the Q2_0 kernels, also in theirs (`q2acts`).
 struct Layer {
@@ -80,35 +90,39 @@ struct Layer {
 
 /// `n_blobs` experts `n_ff` wide of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant
 /// ones are slow.
-bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err,
-                int n_ff = cpu::FF) {
-    if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, n_ff, L.f, err)) return false;
+bool make_layer(const Shape& sh, int n_blobs, std::mt19937& rng, Layer& L, std::string& err) {
+    const int n_embd = sh.n_embd, n_ff = sh.n_ff;
+    const ggml_type gu = sh.gu, dn = sh.dn;
+    if (!cpu::native_fmt((int) gu, (int) dn, n_embd, n_ff, L.f, err)) return false;
+    const bool gate = sh.act != lamina::kernels::ExpertAct::relu2;
+    if (!gate) L.f = cpu::ungated_fmt(L.f);
+    L.f.act = sh.act;
+    L.f.act_beta = gate ? 0.f : lamina::nemochonk::kReluClamp;
     L.blobs.assign((size_t) n_blobs, std::vector<uint8_t>(L.f.bytes));
     std::vector<std::thread> th;
     for (int b = 0; b < n_blobs; ++b)
-        th.emplace_back([&L, gu, dn, b, n_ff, seed = rng()] {
+        th.emplace_back([&L, gu, dn, b, n_ff, n_embd, gate, seed = rng()] {
             std::mt19937 r(seed);
             uint8_t* p = L.blobs[(size_t) b].data();
-            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p, 0, n_ff, cpu::H, nullptr);
-            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p + L.f.up_off, 0, n_ff, cpu::H,
-                                nullptr);
-            ggml_quantize_chunk(dn, gauss_vec(r, (size_t) cpu::H * n_ff, 0.02f).data(), p + L.f.down_off, 0, cpu::H,
-                                n_ff, nullptr);
+            const std::vector<float> w = gauss_vec(r, (size_t) n_ff * n_embd, 0.02f);
+            if (gate) ggml_quantize_chunk(gu, w.data(), p, 0, n_ff, n_embd, nullptr);
+            ggml_quantize_chunk(gu, gauss_vec(r, w.size(), 0.02f).data(), p + L.f.up_off, 0, n_ff, n_embd, nullptr);
+            ggml_quantize_chunk(dn, gauss_vec(r, w.size(), 0.02f).data(), p + L.f.down_off, 0, n_embd, n_ff, nullptr);
         });
     for (auto& t : th) t.join();
     L.acts.assign((size_t) kTokens, std::vector<uint8_t>(cpu::kNativeActBytes));
-    const bool q2 = cpu::q2_native_kernels((int) gu, cpu::H);
+    const bool q2 = cpu::q2_native_kernels((int) gu, n_embd);
     L.q2acts.resize(q2 ? (size_t) kTokens : 0);
     for (size_t t = 0; t < L.acts.size(); ++t) {
-        const std::vector<float> x = gauss_vec(rng, cpu::H, 1.0f);
+        const std::vector<float> x = gauss_vec(rng, (size_t) n_embd, 1.0f);
         cpu::native_quant_act(L.f, x.data(), L.acts[t].data());
-        if (q2) cpu::act_quant_any(x.data(), cpu::H, L.q2acts[t]);
+        if (q2) cpu::act_quant_any(x.data(), n_embd, L.q2acts[t]);
     }
     return true;
 }
 
-/// A job's outputs: `kMaxTokens` rows of H floats each.
-constexpr size_t kJobFloats = (size_t) kMaxTokens * cpu::H;
+/// A job's outputs: `kMaxTokens` rows of the widest layer's floats each.
+constexpr size_t kRowFloats = cpu::kNativeEmbd, kJobFloats = (size_t) kMaxTokens * kRowFloats;
 
 /// Job `j`: expert `b`'s blob for `nt` distinct tokens in random order, its outputs at `out` set to the sentinel.  It
 /// carries the layer's native activations alone, as the qwen35 path's and Hy4-flash's jobs do (MissJobs).
@@ -121,14 +135,14 @@ void set_job(cpu::ExpertJobMulti& j, const Layer& L, int b, int nt, std::mt19937
     std::shuffle(tok, tok + kTokens, rng);
     for (int t = 0; t < nt; ++t) {
         j.nact[t] = L.acts[(size_t) tok[t]].data();
-        j.out[t] = out + (size_t) t * cpu::H;
+        j.out[t] = out + (size_t) t * kRowFloats;
     }
     std::fill(out, out + kJobFloats, kSentinel);
 }
 
 void clear_outputs(const cpu::ExpertJobMulti* jobs, int n) {
     for (int e = 0; e < n; ++e)
-        for (int t = 0; t < jobs[e].nt; ++t) std::fill(jobs[e].out[t], jobs[e].out[t] + cpu::H, kSentinel);
+        for (int t = 0; t < jobs[e].nt; ++t) std::fill(jobs[e].out[t], jobs[e].out[t] + kRowFloats, kSentinel);
 }
 
 /// Job `j`'s outputs as the pool computes them (pool.cpp: native_gu_part, native_quant_part, native_down_part), on
@@ -144,7 +158,7 @@ void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float*
     const cpu::ActQ* a2p[cpu::MAXT];
     for (int t = 0; t < j.nt; ++t) {
         ffp[t] = ff.data() + (size_t) t * (size_t) f.n_ff;
-        rp[t] = ref + (size_t) t * cpu::H;
+        rp[t] = ref + (size_t) t * kRowFloats;
         hqp[t] = hq.data() + (size_t) t * cpu::kNativeHBytes;
         a2p[t] = &a2[(size_t) t];
     }
@@ -158,7 +172,7 @@ void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float*
 }
 
 void serial_refs(const cpu::NativeFmt& f, const cpu::ExpertJobMulti* jobs, int n, std::vector<float>& refs) {
-    refs.resize((size_t) n * kJobFloats);
+    refs.assign((size_t) n * kJobFloats, kSentinel);
     for (int e = 0; e < n; ++e) serial_expert(f, jobs[e], refs.data() + (size_t) e * kJobFloats);
 }
 
@@ -167,15 +181,18 @@ struct Tally {
     long long outputs = 0, differ = 0, untouched = 0;
 };
 
-void compare(const cpu::ExpertJobMulti* jobs, int n, const std::vector<float>& refs, Tally& t) {
+void compare(const cpu::NativeFmt& f, const cpu::ExpertJobMulti* jobs, int n, const std::vector<float>& refs,
+             Tally& t) {
+    const size_t width = (size_t) f.n_embd;
     for (int e = 0; e < n; ++e)
         for (int k = 0; k < jobs[e].nt; ++k) {
             const float* o = jobs[e].out[k];
-            const float* r = refs.data() + (size_t) e * kJobFloats + (size_t) k * cpu::H;
+            const float* r = refs.data() + (size_t) e * kJobFloats + (size_t) k * kRowFloats;
             ++t.outputs;
-            if (std::memcmp(o, r, sizeof(float) * cpu::H) == 0) continue;
+            // (the row alone written: the floats past a narrower layer's stay the sentinel)
+            if (std::memcmp(o, r, sizeof(float) * kRowFloats) == 0) continue;
             ++t.differ;
-            t.untouched += std::find(o, o + cpu::H, kSentinel) != o + cpu::H;
+            t.untouched += std::find(o, o + width, kSentinel) != o + width;
         }
 }
 
@@ -191,9 +208,12 @@ const char* run_name(bool fused) { return fused ? "run_fused_native" : "run_spli
 /// The selftest's layers, a token's ten routed experts each: an i-quant gate/up with Q2_0 down rows, a pair of the
 /// IQ model files (the pool's Q2_0 down branch where the CPU runs the Q2_0 kernels, ggml-cpu's dot elsewhere); and a
 /// Q2_0 gate/up, which the pool takes to ggml-cpu's dot here: the jobs carry no Q2_0 activations.
-const struct {
-    ggml_type gu, dn;
-} kSelfLayers[] = {{GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}, {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0}};
+/// Then Gemma 4's experts (its QAT files' Q4_0, GELU) and Mistral 5 Nano's (MXFP4, ungated).
+using lamina::kernels::ExpertAct;
+constexpr Shape kGemma4{GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 2816, 704, ExpertAct::gelu};
+constexpr Shape kNemoChonk{GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, 768, 4096, ExpertAct::relu2};
+constexpr Shape kSelfLayers[] = {
+    {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}, {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0}, kGemma4, kNemoChonk};
 constexpr int kLayerExperts = 10;
 constexpr int kRepeats = 200, kTimed = 20;
 /// A median this many times the best: the machine was busy with something else.
@@ -239,14 +259,14 @@ int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, boo
     setup(kLayerExperts);
     run_layer(pool, L.f, jobs.data(), kLayerExperts, fused);
     Tally once;
-    compare(jobs.data(), kLayerExperts, refs, once);
+    compare(L.f, jobs.data(), kLayerExperts, refs, once);
     bad += report("identical to the serial run", once, "");
     // 3
     Tally rep;
     for (int r = 0; r < kRepeats; ++r) {
         clear_outputs(jobs.data(), kLayerExperts);
         run_layer(pool, L.f, jobs.data(), kLayerExperts, fused);
-        compare(jobs.data(), kLayerExperts, refs, rep);
+        compare(L.f, jobs.data(), kLayerExperts, refs, rep);
     }
     bad += report("repeated layers stay identical", rep, ("; " + std::to_string(kRepeats) + " in a row").c_str());
     // 4
@@ -260,24 +280,24 @@ int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, boo
         if (n < 1) continue;
         setup(n);
         run_layer(pool, L.f, jobs.data(), n, fused);
-        compare(jobs.data(), n, refs, sz);
+        compare(L.f, jobs.data(), n, refs, sz);
         list += (list.empty() ? "; " : ", ") + std::to_string(n);
     }
     bad += report("layers of other sizes", sz, (list + " experts").c_str());
     return bad;
 }
 
-/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as native_fmt takes, its one expert for every token
+/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as they take, its one expert for every token
 /// in one job, then for each token in a job of its own, through both runs.
 int q2_kernel_rows(cpu::ExpertPool& pool, std::mt19937& rng) {
-    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::kNativeFF);
+    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::H);
     if (!cpu::q2_native_kernels(GGML_TYPE_Q2_0, cpu::H)) {
         std::printf("  %-44s skipped: this CPU runs ggml-cpu's Q2_0 dot\n", "each token as alone");
         return 0;
     }
     Layer L;
     std::string err;
-    if (!make_layer(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1, rng, L, err, cpu::kNativeFF)) {
+    if (!make_layer({GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, cpu::H, cpu::H}, 1, rng, L, err)) {
         std::printf("  the layer: %s\n", err.c_str());
         return 1;
     }
@@ -331,7 +351,7 @@ int selftest() {
         std::string err;
         std::printf("\n  %s / %s, %d experts, 1-%d tokens each\n", ggml_type_name(sl.gu), ggml_type_name(sl.dn),
                     kLayerExperts, kMaxTokens);
-        if (!make_layer(sl.gu, sl.dn, kLayerExperts, rng, layers[i], err)) {
+        if (!make_layer(sl, kLayerExperts, rng, layers[i], err)) {
             std::printf("  the layer: %s\n", err.c_str());
             ++bad;
             continue;
@@ -352,6 +372,44 @@ int selftest() {
     for (const bool fused : {false, true}) time_layer(pool, L, jobs.data(), fused);
     std::printf("\npool: %d failures\n", bad);
     return bad;
+}
+
+// ---- --rate
+
+/// Layers of `experts` experts, `nt` tokens each, over `kRateBlobs` blobs in turn: more bytes than any cache holds
+int rate() {
+    constexpr int kMade = 8, kRateBlobs = 160, kLayers = 200;
+    std::mt19937 rng(5);
+    cpu::ExpertPool pool;
+    std::printf("  %d threads\n", pool.threads());
+    for (const Shape& sh : {kGemma4, kNemoChonk}) {
+        Layer L;
+        std::string err;
+        if (!make_layer(sh, kMade, rng, L, err)) {
+            std::printf("  the layer: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("\n  %s, %d x %d, %.2f MB an expert\n", ggml_type_name(sh.gu), sh.n_embd, sh.n_ff,
+                    (double) L.f.bytes / 1e6);
+        for (int b = kMade; b < kRateBlobs; ++b) L.blobs.push_back(L.blobs[(size_t) (b % kMade)]);
+        for (const int nt : {1, 2, 4})
+            for (const int experts : {1, 2, 4, 8, 16}) {
+                std::vector<cpu::ExpertJobMulti> jobs((size_t) experts);
+                std::vector<float> out((size_t) experts * kJobFloats);
+                std::vector<double> t;
+                for (int l = 0, b = 0; l < kLayers; ++l) {
+                    for (int e = 0; e < experts; ++e, b = (b + 1) % kRateBlobs)
+                        set_job(jobs[(size_t) e], L, b, nt, rng, out.data() + (size_t) e * kJobFloats);
+                    const double t0 = now_ms();
+                    pool.run_native(L.f, jobs.data(), experts);
+                    t.push_back(now_ms() - t0);
+                }
+                const double ms = median(t);
+                std::printf("    %2d experts, %d tokens each: %6.3f ms (%5.1f GB/s)\n", experts, nt, ms,
+                            (double) experts * (double) L.f.bytes / ms / 1e6);
+            }
+    }
+    return 0;
 }
 
 // ---- 5: --stress
@@ -409,7 +467,7 @@ StressStats stress_native(cpu::ExpertPool& pool, std::mt19937& rng, int iters, c
         const double ms = now_ms() - t0;
         if (tiny) (slept ? s.ms_after_sleep : s.ms_spinning).push_back(ms);
         serial_refs(L.f, jobs.data(), n, refs);
-        compare(jobs.data(), n, refs, s.t);
+        compare(L.f, jobs.data(), n, refs, s.t);
         ++s.batches;
     }
     return s;
@@ -433,7 +491,7 @@ int stress(int iters) {
     for (const auto& ft : fmts) {
         Layer L;
         std::string err;
-        if (!make_layer(ft.gu, ft.dn, kStressBlobs, rng, L, err)) {
+        if (!make_layer({ft.gu, ft.dn}, kStressBlobs, rng, L, err)) {
             std::printf("  %s: %s\n", ft.name, err.c_str());
             ++bad;
             continue;
@@ -507,11 +565,13 @@ int main(int argc, char** argv) {
         if (a == "--selftest") ok_line = true;
         else if (a == "--stress") stress_iters = 500;
         else if (a == "--placement") return placement();
+        else if (a == "--rate") return rate();
         else if (a == "--iters" && i + 1 < argc) stress_iters = std::atoi(argv[++i]);
         else {
             std::fprintf(stderr, "usage: pool_test [--selftest]\n"
                                  "       pool_test --stress [--iters N]\n"
-                                 "       pool_test --placement            (the threads' places on other CPUs)\n");
+                                 "       pool_test --placement            (the threads' places on other CPUs)\n"
+                                 "       pool_test --rate                 (a layer's time, its experts in RAM)\n");
             return 2;
         }
     }

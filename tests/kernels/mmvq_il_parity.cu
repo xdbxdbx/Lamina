@@ -1,11 +1,12 @@
 // tests/kernels/mmvq_il_parity.cu - native_mmvq_il (1 column from its q8_1 blocks, 2..8 from the interleaved copy)
 // against native_mmvq, bitwise, on synthetic matrices of the model files' dense formats and shapes, with every rows a
-// warp; the interleaving quantizer's q8_1 blocks against native_quantize_q8_1's, and native_q8_1_il_from's copy against
-// its interleaved one. Where the tensor-core kernels take a shape (native_mma), native_mmvq_il's table path is theirs:
-// within kMmaTol of native_mmvq (float rounding), and each column bitwise the same at every column count they take;
-// native_mma_q8_0's jobs (Q8_0, which native_mma leaves to the dp4a kernels) the same, each alone as in a launch of
-// several.  --bench times both inside CUDA graphs (weights cycled past the L2); --bench27 Qwen3.8-27B's dense shapes at
-// 1-8 columns: native_mmvq, native_mmvq_il without the tensor cores and with them.
+// warp, and native_mmvq_steady; the interleaving quantizer's q8_1 blocks against native_quantize_q8_1's, and
+// native_q8_1_il_from's copy against its interleaved one. Where the tensor-core kernels take a shape (native_mma),
+// native_mmvq_il's table path is theirs: within kMmaTol of native_mmvq (float rounding), and each column bitwise the
+// same at every column count they take; native_mma_q8_0's jobs (Q8_0, which native_mma leaves to the dp4a kernels) the
+// same, each alone as in a launch of several.  --bench times both inside CUDA graphs (weights cycled past the L2);
+// --bench27 Qwen3.8-27B's dense shapes at 1-8 columns: native_mmvq, native_mmvq_il without the tensor cores and with
+// them.
 #include "lamina/kernels/native_mma.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
@@ -167,6 +168,15 @@ int check_shape(const Fmt& f, const Act& a, int n_out) {
             ++bad;
             std::printf("  %s %d->%d: the tensor-core path took %d columns, not %d\n", f.name, n_in, n_out, mma_from,
                         nc);
+        }
+        if (nc == 1) {
+            CK(cudaMemsetAsync(y1, 0xee, (size_t) 8 * n_out * 4, g_s));
+            native_mmvq_steady(f.type, w, a.q, y1, n_in, n_out, g_s);
+            CK(cudaStreamSynchronize(g_s));
+            if (fetch<uint32_t>(y1, (size_t) n_out) != r0) {
+                ++bad;
+                std::printf("  %s %d->%d: native_mmvq_steady differs\n", f.name, n_in, n_out);
+            }
         }
         for (int rows : {0, 1, 2, 4}) {
             CK(cudaMemsetAsync(y1, 0xee, (size_t) 8 * n_out * 4, g_s));

@@ -5,6 +5,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/inkling2/prefill_budget.hpp"
 
 namespace lamina::inkling2 {
@@ -1371,8 +1372,8 @@ void Engine::mm(const Mat& W, const K::BlockQ8_1* xq, const float* xf, float* y,
         if (!K::native_mma_q8_0(&j, 1, (int) W.n_in, T, st))
             K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
     } else if (il_on && T >= (W.n_out >= 16384 ? 2 : 4) && W.n_in <= kIlIn &&
-               K::native_mmvq_il_takes(W.type, (int) W.n_out, T)) {   // (the copy is a launch: a small
-                                                                      // product pays it from 4 rows)
+               K::native_mmvq_il_takes(W.type, (int) W.n_in, (int) W.n_out, T)) {   // (the copy is a launch: a small
+                                                                                    // product pays it from 4 rows)
         K::native_q8_1_il_from(xq, il_buf, (int) W.n_in, T, st);
         K::native_mmvq_il(W.type, W.d, xq, il_buf, y, (int) W.n_in, (int) W.n_out, T, st, false);
     } else if (K::native_mmvq_supported(W.type)) {
@@ -1684,14 +1685,14 @@ int Engine::carry_most() const {
 
 void Engine::event_wait(cudaEvent_t ev) {
     if (!staging) {
-        CK(cudaEventSynchronize(ev));
+        CK(lamina::core::wait_event(ev));
         return;
     }
     const bool mine = at_sat;
     cudaError_t r;
     {
         const HostTurn turn(stage_mu);
-        r = cudaEventSynchronize(ev);
+        r = lamina::core::wait_event(ev);
     }
     use_card(mine);
     CK(r);
@@ -1699,7 +1700,7 @@ void Engine::event_wait(cudaEvent_t ev) {
 
 void Engine::stream_wait() {
     if (!staging) {
-        CK(cudaStreamSynchronize(st));
+        CK(lamina::core::wait_stream(st));
         return;
     }
     const bool mine = at_sat;
@@ -1707,7 +1708,7 @@ void Engine::stream_wait() {
     cudaError_t e;
     {
         const HostTurn turn(stage_mu);
-        e = cudaStreamSynchronize(s);
+        e = lamina::core::wait_stream(s);
     }
     use_card(mine);
     CK(e);
@@ -1828,7 +1829,7 @@ int Engine::stage_run(const int32_t* tok, int64_t n, int64_t at0, int64_t total,
             sat->P.marks = P.marks;
             if (!chunk(tok + (int64_t) k * rows, size(k), end_of(k) == total)) return -2;
             done = end_of(k) - at0;
-            CK(cudaStreamSynchronize(st));
+            CK(lamina::core::wait_stream(st));
             if (progress && !progress(end_of(k))) return -1;
         }
         return 0;
@@ -2173,7 +2174,7 @@ int Engine::feed(const int32_t* tok, int64_t n, const std::function<bool(int64_t
         if (!ok) return end(-2);
         at += T;
         if (progress) {
-            CK(cudaStreamSynchronize(st));
+            CK(lamina::core::wait_stream(st));
             if (!progress(at)) return end(-1);
         }
     }

@@ -1640,6 +1640,58 @@ int main(int argc, char** argv) try {
         bad += wrong;
     }
 
+    // ---- the rows in parts (a head split over GPUs): each part's lists taken from its own rows, the later parts' in
+    // mapped memory, against the pick from the whole rows; logits on a coarse grid (ties across the parts), widths of
+    // whole and broken blocks, k from 1 to the widest
+    {
+        int wrong = 0, picks = 0;
+        const int T = 9;
+        for (int nv : {248320, 12288, 9000}) {
+            std::mt19937 rng((unsigned) (2000 + nv));
+            std::normal_distribution<float> g(0.0f, 1.5f);
+            std::vector<float> l((size_t) nv * T);
+            for (auto& v : l) v = std::floor(g(rng) * 8.0f) / 8.0f;
+            for (int k : {1, 20, 64}) {
+                lamina::kernels::SamplerParams p;
+                p.top_k = k;
+                p.top_p = 0.95f;
+                p.temperature = 1.5f;
+                p.seed = (uint64_t) nv;
+                p.counter = (uint64_t) k;
+                if (!lamina::kernels::samples_by_lists(p, nullptr, T, nv)) continue;   // (another path is selected)
+                DeviceRows rows(l, T, {}, 0);
+                const std::vector<int> want = rows.sample(p, nullptr);
+                const size_t bytes = lamina::kernels::sample_tokens_scratch_bytes(T, nv);
+                void *near = nullptr, *far = nullptr;
+                check(cudaMalloc(&near, bytes), "the parts' lists");
+                check(cudaHostAlloc(&far, bytes, cudaHostAllocMapped), "the parts' mapped lists");
+                std::memset(far, 0xFF, bytes);
+                const int span = lamina::kernels::kTopKListSpan;
+                const int cuts[] = {0, span, 2 * span, nv};
+                for (int c = 0; c < 3; ++c) {
+                    const int first = cuts[c], n = cuts[c + 1] - first;
+                    std::vector<float> part((size_t) n * T);
+                    for (int t = 0; t < T; ++t)
+                        std::copy_n(l.data() + (size_t) t * nv + first, n, part.data() + (size_t) t * n);
+                    DeviceRows own(part, T, {}, 0);
+                    lamina::kernels::top_k_lists(own.l, T, first, n, nv, nullptr, 0, p, c == 0 ? near : far, nullptr);
+                    check(cudaDeviceSynchronize(), "a part's lists");
+                }
+                lamina::kernels::copy_top_k_lists(near, far, T, span, nv, p, nullptr);
+                lamina::kernels::sample_from_lists(near, T, nv, p, rows.o, nullptr);
+                check(cudaDeviceSynchronize(), "the pick from the lists");
+                std::vector<int> got((size_t) T);
+                check(cudaMemcpy(got.data(), rows.o, got.size() * sizeof(int), cudaMemcpyDeviceToHost), "back");
+                for (int t = 0; t < T; ++t, ++picks) wrong += got[(size_t) t] != want[(size_t) t] ? 1 : 0;
+                cudaFree(near);
+                cudaFreeHost(far);
+            }
+        }
+        std::printf("  %-34s %s (%d of %d picks differ)\n", "the rows in parts", wrong ? "*** WRONG ***" : "matches",
+                    wrong, picks);
+        bad += wrong;
+    }
+
     // ---- fixture 19: THE COUNTS OVER LONG WINDOWS.  The frequency penalty takes an id's count in the window: windows
     // of 3 to 4,096 entries (none a power of two but the last) drawn from 300 ids, ~14 occurrences each at 4,096, at
     // the engine's vocabulary, a small one, one at 48 KB exactly (262,144 ids at 4,096: past what a launch takes

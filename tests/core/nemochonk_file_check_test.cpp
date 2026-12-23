@@ -168,9 +168,10 @@ int main() {
         check(nc::layer_context_bytes(g, 1, 1000, false) == 1000 * nc::cell_bytes(g, false) &&
                   nc::layer_context_bytes(g, 2, 1000, false) == nc::layer_state_bytes(g),
               "a layer's context bytes: an attention layer's cells, a DeltaProduct layer's state");
-        check(nc::held_score_rows(8) == 8 && nc::held_score_rows(1024) == nc::kScoreRowsMax &&
-                  nc::card_cell_bytes(1024) == (uint64_t) nc::kScoreRowsMax * 4,
-              "the indexer's score rows: a forward's, at most kScoreRowsMax");
+        check(nc::held_score_rows(8) == 8 && nc::held_score_rows(1024) == nc::kScoreRowsMin &&
+                  nc::held_score_rows(4096) == 4096 / nc::kScoreParts &&
+                  nc::card_cell_bytes(1024) == (uint64_t) nc::kScoreRowsMin * 4,
+              "the indexer's score rows: a forward's, a part of a large chunk's");
     }
     check(problem(dir.path, "mxfp4", Dims{}).empty(), "MXFP4 experts, Q8_0 matrices: taken");
     Formats q8;

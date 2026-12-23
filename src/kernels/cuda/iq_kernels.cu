@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <type_traits>
 
 // The q8 blocks' sizes (ggml_type.hpp) are ggml-common.h's
 static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == lamina::kQ8_1Bytes &&
@@ -113,123 +114,20 @@ __global__ void __launch_bounds__(128) mmvq_il_iq3_s_kernel(const uint8_t* __res
 
 // ---------------------------------------------------------------- grouped native experts
 // Two kernels a call.  The first computes a group's gate and up rows for one chunk of 32 rows of n_ff - one q8_1 block
-// of h - SwiGLU and that block for each entry; the second the down rows.  A warp takes several rows at once, one
-// lane-strided accumulator each, so every value's sums and their order are `row_dot`'s.
-constexpr int GUS_ROWS = 2, GUS_WARPS = 16;   // gate and up rows per warp; 16 warps x 2 rows = one q8_1 block
-constexpr int GUS_BATCH = 8;                  // entries whose block of h is staged at once
-constexpr int DOWN_ROWS = 4, DOWN_WARPS = 8;
+// of h - the activation and that block for each entry; the second the down rows.
+constexpr int GUS_BATCH = 8;   // entries whose block of h is staged at once
+constexpr int DOWN_WARPS = 8;
+constexpr int kDownRows = 64;   // the most down rows a block takes (4 lanes each)
 
-// The K-quants' gate/up rows need more registers than the i-quants': with one block per SM they do not spill (Q4_K,
-// Q5_K 15-17% faster at 2-4 tokens), while the i-quants run best at the occupancy the compiler picks (0: no bound).
-template <int T> constexpr int gus_min_blocks() {
-    return T == GgmlType::Q4_K || T == GgmlType::Q5_K || T == GgmlType::Q6_K ? 1 : 0;
-}
-
-template <int TG>
-__global__ void __launch_bounds__(GUS_WARPS * 32, gus_min_blocks<TG>())
-native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                  const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
-    using F = Fmt<TG>;
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    __shared__ float sh[GUS_BATCH][32];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = blockIdx.x;
-    const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) (32 * c + GUS_ROWS * warp) * L.gu_row;
-    __builtin_assume(__isGlobal(wg));
-    const uint8_t* wu = wg + L.up_off;
-    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const float sc = blob_scale(grp_ptr[g], L, 0);
-    const bool gate = L.act != ExpertAct::relu2;   // (an ungated blob: its up rows alone, wu == wg)
-    for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
-        const int b1 = min(e1, b0 + GUS_BATCH);
-        for (int e = b0; e < b1; ++e) {
-            const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
-            float sg[GUS_ROWS], su[GUS_ROWS];
-#pragma unroll
-            for (int i = 0; i < GUS_ROWS; ++i) sg[i] = su[i] = 0.0f;
-            if (gate)
-                for (int k = lane; k < nb * F::ipb; k += 32) {
-                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    const block_q8_1* xk = x + kbx * (F::qk / 32);
-#pragma unroll
-                    for (int i = 0; i < GUS_ROWS; ++i) {
-                        sg[i] += F::dot(wg + (size_t) i * L.gu_row, xk, kbx, iqs);
-                        su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
-                    }
-                }
-            else
-                for (int k = lane; k < nb * F::ipb; k += 32) {
-                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                    const block_q8_1* xk = x + kbx * (F::qk / 32);
-#pragma unroll
-                    for (int i = 0; i < GUS_ROWS; ++i) su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
-                }
-#pragma unroll
-            for (int i = 0; i < GUS_ROWS; ++i) {
-                const float gv = warp_sum(sg[i]) * sc, uv = warp_sum(su[i]) * sc;
-                if (lane == 0) sh[e - b0][GUS_ROWS * warp + i] = expert_act(gv, uv, L);
-            }
-        }
-        __syncthreads();
-        for (int e = b0 + warp; e < b1; e += GUS_WARPS)   // an entry's block of h, as quantize_q8_1_kernel
-            q8_1_warp_block(sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, lane, lane == 0);
-        __syncthreads();
-    }
-}
-
-template <int TD>
-__global__ void __launch_bounds__(DOWN_WARPS * 32)
-native_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                   const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                   const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-    using F = Fmt<TD>;
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.x * DOWN_WARPS + warp) * DOWN_ROWS;
-    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r0 * L.d_row;
-    __builtin_assume(__isGlobal(wr));
-    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const float sc = blob_scale(grp_ptr[g], L, 1);
-    for (int e = e0; e < e1; ++e) {
-        const block_q8_1* x = hq + (size_t) e * hb;
-        float sd[DOWN_ROWS];
-#pragma unroll
-        for (int i = 0; i < DOWN_ROWS; ++i) sd[i] = 0.0f;
-        for (int k = lane; k < nb * F::ipb; k += 32) {
-            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-            const block_q8_1* xk = x + kbx * (F::qk / 32);
-#pragma unroll
-            for (int i = 0; i < DOWN_ROWS; ++i) sd[i] += F::dot(wr + (size_t) i * L.d_row, xk, kbx, iqs);
-        }
-        float v[DOWN_ROWS];
-#pragma unroll
-        for (int i = 0; i < DOWN_ROWS; ++i) v[i] = warp_sum(sd[i]) * sc;
-        if (lane == 0) {
-            float* o = out + (size_t) ent_dst[e] * L.n_embd + r0;
-            if constexpr (DOWN_ROWS == 4) *(float4*) o = make_float4(v[0], v[1], v[2], v[3]);
-            else if constexpr (DOWN_ROWS == 2) *(float2*) o = make_float2(v[0], v[1]);
-            else
-#pragma unroll
-                for (int i = 0; i < DOWN_ROWS; ++i) o[i] = v[i];
-        }
-    }
-}
-
-// ---------------------------------------------------------------- the same, decoded once
-// The two kernels above for the formats with a Split (iq_dot.cuh) and rows of NS calls: a row takes G lanes instead of
-// the warp, with the same values bitwise.  Lane t of a G-lane group stands for the warp's lanes t + G j: it sums each
-// one's calls t + G j, t + G j + 32, ... in row_dot's order and folds those sums in warp_sum's order (its xor 16 .. G
-// steps in registers, the rest by shuffles within the group).  A call's weights are decoded once for NE entries x[c],
-// and an entry's activation block is fetched once for the R rows w[r]; `lut` is the format's codebook.
-template <int TY, int G, int NS, int R, int NE>
+// Rows of `calls` calls, G lanes a row, every value row_dot's to the bit: lane t of a G-lane group stands for the
+// warp's lanes t + G j, sums each one's calls t + G j, t + G j + 32, ... in row_dot's order and folds those sums in
+// warp_sum's (its xor 16 .. G steps in registers, the rest by shuffles within the group).  A call's weights are decoded
+// once (S: Split) for the NE entries x[c], and an entry's activation block is fetched once for the R rows w[r]; `lut`
+// is the format's codebook.  NS: the calls where they are compiled in (3-20% faster), or 0; LATE: their loop unrolled
+// after the other passes, which leaves another allocation of registers (native_gus_kernel).
+template <class S, class F, int G, int NS, bool LATE, int R, int NE>
 __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const block_q8_1* const (&x)[NE], int t,
-                                         const void* lut, float (&out)[R][NE]) {
-    using F = Fmt<TY>;
-    using S = Split<TY>;
+                                         const void* lut, float (&out)[R][NE], int calls = NS) {
     constexpr int J = 32 / G;
     float acc[J][R][NE];
 #pragma unroll
@@ -238,26 +136,32 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
         for (int r = 0; r < R; ++r)
 #pragma unroll
             for (int c = 0; c < NE; ++c) acc[j][r][c] = 0.0f;
+    const auto call = [&](int j, int k0) {
+        const int k = k0 + t;
+        if ((NS == 0 || NS % G != 0) && k >= calls) return;
+        // k0 a multiple of the block's calls: the thread's lane alone picks the slice, its block a constant away (not
+        // for IQ3_S: see native_gus_kernel)
+        constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && !std::is_same_v<F, Fmt<GgmlType::IQ3_S>>;
+        const int kbx = aligned ? k0 / F::ipb + t / F::ipb : k / F::ipb;
+        const int iqs = F::step * ((aligned ? t : k) % F::ipb);
+        typename S::W wv[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) wv[r] = S::load(w[r], kbx, iqs, lut);
+#pragma unroll
+        for (int c = 0; c < NE; ++c) {
+            const typename S::A a = S::fetch(x[c] + kbx * (F::qk / 32), iqs);
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[j][r][c] += S::apply(wv[r], a);
+        }
+    };
 #pragma unroll
     for (int j = 0; j < J; ++j)
+        if constexpr (LATE) {
+#pragma unroll(NS)
+            for (int k0 = G * j; k0 < calls; k0 += 32) call(j, k0);
+        } else {
 #pragma unroll
-        for (int k0 = G * j; k0 < NS; k0 += 32) {
-            const int k = k0 + t;
-            if (NS % G != 0 && k >= NS) continue;
-            // k0 a multiple of the block's calls: the thread's lane alone picks the slice, its block a constant away
-            // (not for IQ3_S: see native_gus_sub_kernel)
-            constexpr bool aligned = G % F::ipb == 0 && 32 % F::ipb == 0 && TY != GgmlType::IQ3_S;
-            const int kbx = aligned ? k0 / F::ipb + t / F::ipb : k / F::ipb;
-            const int iqs = F::step * ((aligned ? t : k) % F::ipb);
-            typename S::W wv[R];
-#pragma unroll
-            for (int r = 0; r < R; ++r) wv[r] = S::load(w[r], kbx, iqs, lut);
-#pragma unroll
-            for (int c = 0; c < NE; ++c) {
-                const typename S::A a = S::fetch(x[c] + kbx * (F::qk / 32), iqs);
-#pragma unroll
-                for (int r = 0; r < R; ++r) acc[j][r][c] += S::apply(wv[r], a);
-            }
+            for (int k0 = G * j; k0 < calls; k0 += 32) call(j, k0);
         }
 #pragma unroll
     for (int h = J / 2; h >= 1; h /= 2)
@@ -278,250 +182,171 @@ __device__ __forceinline__ void rows_sub(const uint8_t* const (&w)[R], const blo
         }
 }
 
-// The gate and up rows of h's column `col` for the NE entries from `tok` on, SwiGLU into sh[c][col]; a row's NS
-// calls a q8_1 block each (n_embd / 32 of them)
-template <int TG, int NS, int NE>
-__device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* wu, const block_q8_1* __restrict__ xq,
-                                             const int32_t* __restrict__ tok, int t, const void* lut, float (*sh)[32],
-                                             int col, float lim) {
-    const uint8_t* const w[2] = {wg, wu};
-    const block_q8_1* x[NE];
-#pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * NS;
-    float v[2][NE];
-    rows_sub<TG, 16, NS, 2, NE>(w, x, t, lut, v);
-    if (t == 0)
-#pragma unroll
-        for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_clamped(v[0][c], v[1][c], lim);
+/// The grouped kernels' decode of a format; IL: against interleaved activations (NativeExpertLayout::x_il)
+template <int TY, bool IL> struct GroupedSplit : Split<TY> {};
+template <> struct GroupedSplit<GgmlType::NVFP4, true> : SplitNvfp4Il {};
+
+/// A row's calls over 256 values: 8, 16 or 32
+template <int TY> constexpr int kCalls256 = Fmt<TY>::ipb * 256 / Fmt<TY>::qk;
+/// The formats whose rows take fewer lanes than a warp: a call's decode, table lookups, costs more than its loads
+template <int TY> constexpr bool kNarrowRows = kCalls256<TY> == 8 || TY == GgmlType::IQ4_NL;
+
+/// A row's calls: NS, or the layout's
+template <int TY, int NS> __device__ __forceinline__ int row_calls(int64_t width) {
+    return NS > 0 ? NS : (int) (width / Fmt<TY>::qk) * Fmt<TY>::ipb;
 }
 
-// native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
-// and up rows), two entries a pass at MINB blocks an SM, the codebook copied to shared memory (its scattered lookups
-// 5-15% faster there).  Two blocks (64 registers at 80 calls; four entries took 128, one block an SM, 2-17% slower at
-// 1-2 tokens), but IQ3_S at 80 calls on an RTX 50 at one: its two-block code keeps a 104-byte frame in the entry loop,
-// 7-8% slower there.  The other framed instances (the 3090's IQ2_XXS at 80 calls and IQ3_S at 64, the RTX 50's IQ2_S
-// at 80, 8 bytes) keep two: one block an SM is later at a token (IQ3_S 2.8%, IQ2_XXS 4-12% at 1-4 tokens), sooner at
-// 2-8 for IQ3_S (2-16%) and at 8 for IQ2_XXS (12.5%); the other instances 2-19% later at one.
-template <int TG, int NS, int MINB = 2>
-__global__ void __launch_bounds__(GUS_WARPS * 32, MINB)
-native_gus_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                      const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
-    using S = Split<TG>;
+/// Whether a compiled width is Flash-Next's or Qwen4's (a gate/up row's 2560 or 2048 values, a down row's 640 or 512),
+/// whose instances take SwiGLU without per-expert scales alone (Grouped::plain)
+template <int TY, int NS, int W = NS * Fmt<TY>::qk / Fmt<TY>::ipb>
+constexpr bool kPlainWidth = W == 2560 || W == 2048 || W == 640 || W == 512;
+
+/// f(std::integral_constant<int, n>) for the n entries of a pass, 1 to P
+template <int P, class Fn> __device__ __forceinline__ void for_entries(int n, Fn f) {
+    if constexpr (P > 1)
+        if (n < P) return for_entries<P - 1>(n, f);
+    f(std::integral_constant<int, P>{});
+}
+
+/// The codebook in shared memory (its scattered lookups 5-15% faster there), or null for a format without one
+template <class S, int BYTES> __device__ __forceinline__ const void* stage_grid(uint32_t (&s_grid)[BYTES]) {
+    if constexpr (S::grid_bytes > 0) {
+        for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
+        __syncthreads();
+        return s_grid;
+    }
+    return nullptr;
+}
+template <class S> constexpr int kGridWords = S::grid_bytes > 0 ? S::grid_bytes / 4 : 1;
+
+// The gate and up rows (ungated: the up rows alone) of h's columns `col` .. col + C - 1 for the NE entries from `tok`
+// on, their activation into sh[c]
+template <class S, int TG, int G, int NS, int C, bool LATE, bool GATE, int NE>
+__device__ __forceinline__ void gus_pass(const uint8_t* wg, const NativeExpertLayout& L,
+                                         const block_q8_1* __restrict__ xq, const int32_t* __restrict__ tok, int t,
+                                         const void* lut, float (*sh)[32], int col, float sc) {
+    constexpr int R = GATE ? 2 * C : C;
+    const uint8_t* w[R];
+#pragma unroll
+    for (int i = 0; i < C; ++i) {
+        w[i] = wg + (size_t) i * L.gu_row;
+        if constexpr (GATE) w[C + i] = w[i] + L.up_off;
+    }
+    const block_q8_1* x[NE];
+    const int xb = NS > 0 ? NS / Fmt<TG>::ipb * (Fmt<TG>::qk / 32) : (int) (L.n_embd / 32);
+#pragma unroll
+    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * xb;
+    float v[R][NE];
+    rows_sub<S, Fmt<TG>, G, NS, LATE>(w, x, t, lut, v, row_calls<TG, NS>(L.n_embd));
+    if (t == 0)
+#pragma unroll
+        for (int c = 0; c < NE; ++c)
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                const float up = v[R - C + i][c];
+                if constexpr (kPlainWidth<TG, NS>) sh[c][col + i] = swiglu_clamped(v[i][c], up, L.swiglu_limit);
+                else sh[c][col + i] = expert_act(GATE ? v[i][c] * sc : 0.0f, up * sc, L);
+            }
+}
+
+// G lanes take C columns of h, a block of 32 G / C threads one q8_1 block of it, up to P entries a pass, at MINB blocks
+// an SM (0: no bound).  A compiled width (NS) is a gated expert's.
+template <int TG, int G, int NS, int C, int P, int MINB, bool LATE, bool IL>
+__global__ void __launch_bounds__(32 * G / C, MINB)
+native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                  const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+                  const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
+    using S = GroupedSplit<TG, IL>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     __shared__ float sh[GUS_BATCH][32];
-    __shared__ __align__(16) uint32_t s_grid[S::grid_bytes > 0 ? S::grid_bytes / 4 : 1];
-    const void* lut = nullptr;
-    if constexpr (S::grid_bytes > 0) {
-        for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
-        lut = s_grid;
-        __syncthreads();
-    }
+    __shared__ __align__(16) uint32_t s_grid[kGridWords<S>];
+    const void* lut = stage_grid<S>(s_grid);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = blockIdx.x;
-    const int col = GUS_ROWS * warp + (lane >> 4), t = lane & 15;
+    const int col = C * ((32 / G) * warp + lane / G), t = lane & (G - 1);
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) (32 * c + col) * L.gu_row;
     // global loads save registers and 2-9% on the tiers' GPUs, but IQ3_S's two-block kernel then spills 368 bytes on
     // sm_120 and runs 4-19% slower, and its one-block kernel, with no spill, 3% (an RTX 5070 Ti's launch 13.5 us
     // against 13.1)
     if constexpr (TG != GgmlType::IQ3_S) __builtin_assume(__isGlobal(wg));
-    const uint8_t* wu = wg + L.up_off;
     const int hb = (int) (L.n_ff / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const float sc = kPlainWidth<TG, NS> ? 1.0f : blob_scale(grp_ptr[g], L, 0);
+    const bool gate = NS > 0 || L.act != ExpertAct::relu2;   // (an ungated blob: its up rows alone, up_off 0)
     for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
         const int b1 = min(e1, b0 + GUS_BATCH);
-        for (int e = b0; e < b1; e += 2) {
-            if (b1 - e == 1)
-                gus_sub_pass<TG, NS, 1>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
-            else gus_sub_pass<TG, NS, 2>(wg, wu, xq, ent_tok + e, t, lut, sh + (e - b0), col, L.swiglu_limit);
-        }
+        for (int e = b0; e < b1; e += P)
+            for_entries<P>(b1 - e, [&](auto n) {
+                constexpr int NE = decltype(n)::value;
+                if (gate)
+                    gus_pass<S, TG, G, NS, C, LATE, true, NE>(wg, L, xq, ent_tok + e, t, lut, sh + (e - b0), col, sc);
+                else if constexpr (NS == 0)
+                    gus_pass<S, TG, G, NS, C, LATE, false, NE>(wg, L, xq, ent_tok + e, t, lut, sh + (e - b0), col, sc);
+            });
         __syncthreads();
-        for (int e = b0 + warp; e < b1; e += GUS_WARPS)   // as native_gus_kernel
-            q8_1_warp_block(sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, lane, lane == 0);
+        for (int e = b0 + warp; e < b1; e += G / C)   // an entry's block of h, a warp each
+            q8_1_warp_block(
+                sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, IL ? q8_1_il16(lane) : lane, lane == 0);
         __syncthreads();
     }
 }
 
-// The down row r for the NE entries from `e` on
-template <int TD, int G, int NS, int NE>
-__device__ __forceinline__ void down_pass(const uint8_t* wr, const block_q8_1* __restrict__ hq, int hb, int e, int t,
-                                          const int32_t* __restrict__ ent_dst, int64_t n_embd, int r, const void* lut,
-                                          float* __restrict__ out) {
-    const uint8_t* const w[1] = {wr};
-    const block_q8_1* x[NE];
-#pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = hq + (size_t) (e + c) * hb;
-    float v[1][NE];
-    rows_sub<TD, G, NS, 1, NE>(w, x, t, lut, v);
-    if (t == 0)
-#pragma unroll
-        for (int c = 0; c < NE; ++c) out[(size_t) ent_dst[e + c] * n_embd + r] = v[0][c];
-}
-
-// native_down_kernel for down rows of NS calls (n_ff 640, 512): G lanes a row, DOWN_WARPS * 32 / G rows a block, up to
-// four entries a pass (two or one: 1-11% slower)
-template <int TD, int G, int NS>
+// The down rows, G lanes for R of them, DOWN_WARPS * 32 / G * R a block, up to P entries a pass
+template <int TD, int G, int NS, int R, int P, bool IL>
 __global__ void __launch_bounds__(DOWN_WARPS * 32)
-native_down_sub_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                       const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                       const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-    using S = Split<TD>;
+native_down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                   const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                   const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    using S = GroupedSplit<TD, IL>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    __shared__ __align__(16) uint32_t s_grid[S::grid_bytes > 0 ? S::grid_bytes / 4 : 1];
-    const void* lut = nullptr;
-    if constexpr (S::grid_bytes > 0) {   // the codebook in shared memory, as native_gus_sub_kernel
-        for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
-        lut = s_grid;
-        __syncthreads();
-    }
+    __shared__ __align__(16) uint32_t s_grid[kGridWords<S>];
+    const void* lut = stage_grid<S>(s_grid);
     const int lane = threadIdx.x & 31, t = lane & (G - 1);
-    const int r = (blockIdx.x * DOWN_WARPS + (threadIdx.x >> 5)) * (32 / G) + lane / G;
-    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
+    const int row = R * ((blockIdx.x * DOWN_WARPS + (threadIdx.x >> 5)) * (32 / G) + lane / G);
+    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) row * L.d_row;
     __builtin_assume(__isGlobal(wr));
-    const int hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    for (int e = e0; e < e1; e += 4) {
-        switch (min(4, e1 - e)) {
-            case 1: down_pass<TD, G, NS, 1>(wr, hq, hb, e, t, ent_dst, L.n_embd, r, lut, out); break;
-            case 2: down_pass<TD, G, NS, 2>(wr, hq, hb, e, t, ent_dst, L.n_embd, r, lut, out); break;
-            case 3: down_pass<TD, G, NS, 3>(wr, hq, hb, e, t, ent_dst, L.n_embd, r, lut, out); break;
-            default: down_pass<TD, G, NS, 4>(wr, hq, hb, e, t, ent_dst, L.n_embd, r, lut, out); break;
-        }
-    }
+    const int hb = (int) (L.n_ff / 32), e0 = grp_start[g], e1 = grp_start[g + 1];
+    const float sc = kPlainWidth<TD, NS> ? 1.0f : blob_scale(grp_ptr[g], L, 1);
+    for (int e = e0; e < e1; e += P)
+        for_entries<P>(e1 - e, [&](auto n) {
+            constexpr int NE = decltype(n)::value;
+            const uint8_t* w[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i) w[i] = wr + (size_t) i * L.d_row;
+            const block_q8_1* x[NE];
+#pragma unroll
+            for (int c = 0; c < NE; ++c) x[c] = hq + (size_t) (e + c) * hb;
+            float v[R][NE];
+            rows_sub<S, Fmt<TD>, G, NS, false>(w, x, t, lut, v, row_calls<TD, NS>(L.n_ff));
+            if (t == 0)
+#pragma unroll
+                for (int c = 0; c < NE; ++c) {
+                    float* o = out + (size_t) ent_dst[e + c] * L.n_embd + row;
+#pragma unroll
+                    for (int i = 0; i < R; ++i) o[i] = kPlainWidth<TD, NS> ? v[i][c] : v[i][c] * sc;
+                }
+        });
 }
 
-// ---------------------------------------------------------------- NVFP4 experts, interleaved activations
-// native_gus_kernel<40> and native_down_kernel<40> with the weights decoded once (Split<40>) against activations whose
-// q8_1 blocks are interleaved (NativeExpertLayout::x_il), the values bitwise theirs: G lanes take a column of h (its
-// gate and up rows of NS calls), a block of G warps one q8_1 block of it, which it writes interleaved for the down
-// rows; P entries a pass.  At Inkling 2 Mini's shape (72 and 36 calls) 8 lanes a column and 4 a down row: a token's
-// 8 experts in 54 us where the kernels above take 63, a window's 49 experts in 350 against 430 (RTX 3090; with the
-// loads alone the layout takes 53; 16 lanes a column or 8 a row within 2% of it).  P is 4 on the cards before the
-// RTX 50s - an expert routed by three or four of a window's rows is read once: the window's 49 experts in 338 us, a
-// token's 8 as before - and 2 on an RTX 50, where four entries a pass left the window's time as it was (272 us) and
-// took a token's 8 experts 2% longer (49.0 us against 48.0): il_pass().
-template <int G, int NS, int NE>
-__device__ __forceinline__ void gus_il_pass(const uint8_t* wg, const uint8_t* wu, const block_q8_1* __restrict__ xq,
-                                            const int32_t* __restrict__ tok, int t, float (*sh)[32], int col, float sc,
-                                            const NativeExpertLayout& L) {
-    const uint8_t* const w[2] = {wg, wu};
-    const block_q8_1* x[NE];
-#pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * NS;
-    float v[2][NE];
-    rows_sub<GgmlType::NVFP4, G, NS, 2, NE>(w, x, t, nullptr, v);
-    if (t == 0)
-#pragma unroll
-        for (int c = 0; c < NE; ++c) sh[c][col] = expert_act(v[0][c] * sc, v[1][c] * sc, L);
-}
-
-template <int G, int NS, int P>
-__global__ void __launch_bounds__(G * 32)
-native_gus_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
-                     const block_q8_1* __restrict__ xq, NativeExpertLayout L, block_q8_1* __restrict__ hq) {
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    __shared__ float sh[GUS_BATCH][32];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = blockIdx.x;
-    const int col = (32 / G) * warp + lane / G, t = lane & (G - 1);
-    const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) (32 * c + col) * L.gu_row;
-    __builtin_assume(__isGlobal(wg));
-    const uint8_t* wu = wg + L.up_off;
-    const int hb = (int) (L.n_ff / 32);
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const float sc = blob_scale(grp_ptr[g], L, 0);
-    for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
-        const int b1 = min(e1, b0 + GUS_BATCH);
-        if constexpr (P == 4) {
-            for (int e = b0; e < b1;) {
-                const int n = b1 - e;
-                if (n >= 4) gus_il_pass<G, NS, 4>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-                else if (n == 3) gus_il_pass<G, NS, 3>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-                else if (n == 2) gus_il_pass<G, NS, 2>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-                else gus_il_pass<G, NS, 1>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-                e += n >= 4 ? 4 : n;
-            }
-        } else {
-            for (int e = b0; e < b1; e += 2) {
-                if (b1 - e == 1) gus_il_pass<G, NS, 1>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-                else gus_il_pass<G, NS, 2>(wg, wu, xq, ent_tok + e, t, sh + (e - b0), col, sc, L);
-            }
-        }
-        __syncthreads();
-        for (int e = b0 + warp; e < b1; e += G)   // an entry's block of h, as native_gus_kernel, interleaved
-            q8_1_warp_block(sh[e - b0][lane], [&] { return hq + (size_t) e * hb + c; }, q8_1_il16(lane), lane == 0);
-        __syncthreads();
-    }
-}
-
-template <int G, int NS, int NE>
-__device__ __forceinline__ void down_il_pass(const uint8_t* wr, const block_q8_1* __restrict__ hq, int e, int t,
-                                             const int32_t* __restrict__ ent_dst, int64_t n_embd, int r, float sc,
-                                             float* __restrict__ out) {
-    const uint8_t* const w[1] = {wr};
-    const block_q8_1* x[NE];
-#pragma unroll
-    for (int c = 0; c < NE; ++c) x[c] = hq + (size_t) (e + c) * NS;
-    float v[1][NE];
-    rows_sub<GgmlType::NVFP4, G, NS, 1, NE>(w, x, t, nullptr, v);
-    if (t == 0)
-#pragma unroll
-        for (int c = 0; c < NE; ++c) out[(size_t) ent_dst[e + c] * n_embd + r] = v[0][c] * sc;
-}
-
-template <int G, int NS, int P>
-__global__ void __launch_bounds__(DOWN_WARPS * 32)
-native_down_il_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
-                      const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
-                      const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
-    const int lane = threadIdx.x & 31, t = lane & (G - 1);
-    const int r = (blockIdx.x * DOWN_WARPS + (threadIdx.x >> 5)) * (32 / G) + lane / G;
-    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
-    __builtin_assume(__isGlobal(wr));
-    const int e0 = grp_start[g], e1 = grp_start[g + 1];
-    const float sc = blob_scale(grp_ptr[g], L, 1);
-    if constexpr (P == 4) {
-        for (int e = e0; e < e1;) {
-            const int n = e1 - e;
-            if (n >= 4) down_il_pass<G, NS, 4>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-            else if (n == 3) down_il_pass<G, NS, 3>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-            else if (n == 2) down_il_pass<G, NS, 2>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-            else down_il_pass<G, NS, 1>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-            e += n >= 4 ? 4 : n;
-        }
-    } else {
-        for (int e = e0; e < e1; e += 2) {
-            if (e1 - e == 1) down_il_pass<G, NS, 1>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-            else down_il_pass<G, NS, 2>(wr, hq, e, t, ent_dst, L.n_embd, r, sc, out);
-        }
-    }
-}
-constexpr int IL_GU_G = 8, IL_GU_NS = 72, IL_DOWN_G = 4, IL_DOWN_NS = 36;
-/// an RTX 50 or later (its own instances above)
+/// an RTX 50 or later
 bool rtx50() { return device_cc("native_expert_grouped") >= kCcRtx50; }
-/// The entries a pass of the interleaved kernels on the current card: 4, and 2 on an RTX 50 (see above)
-int il_pass() { return rtx50() ? 2 : 4; }
 
-// The decoded-once kernels' widths: Flash-Next's (n_embd 2560, n_ff 640) for every layout, Qwen4-35B-A3B's (2048, 512)
-// where the layout asks for them (NativeExpertLayout::shape_rows)
-constexpr lamina::core::ModelGeometry kSubWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
-constexpr lamina::core::ModelGeometry kSubNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
-static_assert(kSubWide.n_embd == 80 * 32 && kSubWide.n_ff == 640 && kSubNarrow.n_embd == 64 * 32 &&
-                  kSubNarrow.n_ff == 512,
-              "the decoded-once kernels' instances");
+// The widths with instances of their own: Flash-Next's (n_embd 2560, n_ff 640), Qwen4-35B-A3B's (2048, 512), which the
+// qwen35moe models share, and Inkling 2 Mini's (2304, 1152)
+constexpr lamina::core::ModelGeometry kWide = lamina::core::kCompiledShapes[lamina::core::kShapeFlashNext];
+constexpr lamina::core::ModelGeometry kNarrow = lamina::core::kCompiledShapes[lamina::core::kShapeQwen4A3B];
+constexpr int kInkEmbd = 2304, kInkFf = 1152;
 
 // ---------------------------------------------------------------- Hadamard-folded experts (hadamard.hpp)
 // h is rotated over 128 of its n_ff values at a time, more than a block of the kernels above holds, so a layer takes
 // three kernels: the gate and up rows of 160 calls (n_embd 2560), h's floats by column; h rotated and quantized, an
-// entry's 128 values a warp; the down rows (native_down_sub_kernel).  At Flash-Next's widths alone, in its trellis
+// entry's 128 values a warp; the down rows (native_down_kernel).  At Flash-Next's widths alone, in its trellis
 // formats' calls of 16 weights; a token's q8_1 row is n_embd / 32 blocks, a down row G lanes.
 constexpr int kHadCallValues = Fmt<GgmlType::TQP5>::qk / Fmt<GgmlType::TQP5>::ipb;
-constexpr int kHadXBlocks = (int) kSubWide.n_embd / 32, kHadGuCalls = (int) kSubWide.n_embd / kHadCallValues,
-              kHadDownCalls = (int) kSubWide.n_ff / kHadCallValues, kHadDownG = 8;
+constexpr int kHadXBlocks = (int) kWide.n_embd / 32, kHadGuCalls = (int) kWide.n_embd / kHadCallValues,
+              kHadDownCalls = (int) kWide.n_ff / kHadCallValues, kHadDownG = 8,
+              kHadGuThreads = 32 * 16;   // half a warp a column of h
 
 // The gate and up rows of h's column `col` for the NE entries from `e` on, SwiGLU into their rows of h
 template <int TG, int NE>
@@ -533,29 +358,28 @@ __device__ __forceinline__ void gu_h_pass(const uint8_t* wg, const uint8_t* wu, 
 #pragma unroll
     for (int c = 0; c < NE; ++c) x[c] = xq + (size_t) tok[c] * kHadXBlocks;
     float v[2][NE];
-    rows_sub<TG, 16, kHadGuCalls, 2, NE>(w, x, t, lut, v);
+    rows_sub<Split<TG>, Fmt<TG>, 16, kHadGuCalls, false>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
         for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_clamped(v[0][c], v[1][c], lim);
 }
 
 template <int TG>
-__global__ void __launch_bounds__(GUS_WARPS * 32, 2)
+__global__ void __launch_bounds__(kHadGuThreads, 2)
 native_gu_h_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
                    const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ hf) {
     using S = Split<TG>;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
-    __shared__ __align__(16) uint32_t s_grid[S::grid_bytes / 4];
-    for (int i = threadIdx.x; i < S::grid_bytes / 4; i += blockDim.x) s_grid[i] = ((const uint32_t*) S::grid())[i];
-    __syncthreads();
+    __shared__ __align__(16) uint32_t s_grid[kGridWords<S>];
+    stage_grid<S>(s_grid);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = blockIdx.x;
-    const int col = 32 * c + GUS_ROWS * warp + (lane >> 4), t = lane & 15;
+    const int col = 32 * c + 2 * warp + (lane >> 4), t = lane & 15;
     const uint8_t* wg = (const uint8_t*) grp_ptr[g] + (size_t) col * L.gu_row;
     __builtin_assume(__isGlobal(wg));
     const uint8_t* wu = wg + L.up_off;
-    constexpr int n_ff = (int) kSubWide.n_ff;   // native_expert_grouped takes no other
+    constexpr int n_ff = (int) kWide.n_ff;   // native_expert_grouped takes no other
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     for (int e = e0; e < e1; e += 2) {
         float* h = hf + (size_t) e * n_ff + col;
@@ -611,40 +435,9 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
     for (int j = 0; j < 4; ++j) had_st<T>(y + r0 + j * 32 + lane, v[j]);
 }
 
-// The decoded-once kernels' formats: gate/up rows of 80 calls at n_embd 2560 (64 at 2048); down rows (n_ff 640) of
-// IQ4_NL (40 calls, 8 lanes a row; 4 or 16: 3-6% slower) and Q2_0 (20 calls, 4 lanes; 8 or 16: up to 14% slower at 8
-// tokens), at n_ff 512 32 and 16 calls on as many lanes
-// clang-format off
-#define LAMINA_GU_SUB_FMTS(X)                                                                                          \
-    X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S)                \
-    X(GgmlType::IQ4_XS) X(GgmlType::Q2_0)
-// clang-format on
-/// a layout's gate/up rows' calls for native_gus_sub_kernel (80 or 64), or 0: the generic kernel
-int gu_sub_ns(const NativeExpertLayout& L) {
-    if (L.act != ExpertAct::swiglu || L.scale_off != 0) return 0;
-    switch (L.gu_type) {
-        // clang-format off
-#define LAMINA_GU_SUB(T) case T:
-        LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
-#undef LAMINA_GU_SUB
-            return L.n_embd == kSubWide.n_embd || (L.shape_rows && L.n_embd == kSubNarrow.n_embd) ? (int) (L.n_embd / 32)
-                                                                                                   : 0;
-        default: return 0;
-    }
-    // clang-format on
-}
 bool il_fits(const NativeExpertLayout& L) {
     return L.gu_type == GgmlType::NVFP4 && L.d_type == GgmlType::NVFP4 && L.gu_act == GgmlType::Q8_1 &&
-           L.d_act == GgmlType::Q8_1 && L.had_block == 0 && L.n_embd == IL_GU_NS * 32 && L.n_ff == IL_DOWN_NS * 32;
-}
-constexpr int DOWN_G_IQ4_NL = 8, DOWN_G_Q2_0 = 4;
-int down_sub_g(const NativeExpertLayout& L) {
-    const bool ff = L.n_ff == kSubWide.n_ff || (L.shape_rows && L.n_ff == kSubNarrow.n_ff);
-    const int G = !ff || L.scale_off != 0        ? 0
-                  : L.d_type == GgmlType::IQ4_NL ? DOWN_G_IQ4_NL
-                  : L.d_type == GgmlType::Q2_0   ? DOWN_G_Q2_0
-                                                 : 0;
-    return G > 0 && L.n_embd % (DOWN_WARPS * 32 / G) == 0 ? G : 0;
+           L.d_act == GgmlType::Q8_1 && L.had_block == 0 && L.n_embd == kInkEmbd && L.n_ff == kInkFf;
 }
 
 __global__ void rows_out_kernel(const float4* __restrict__ src, const int32_t* __restrict__ n_groups,
@@ -681,6 +474,8 @@ __device__ __forceinline__ int native_q8_0_contract_code(float xi, float amax) {
     return max(-127, min(127, q));
 }
 
+constexpr int GUS_ROWS = 2, GUS_WARPS = 16;   // gate and up rows a warp: 16 warps x 2 rows = one q8_1 block
+constexpr int DOWN_ROWS = 4;
 template <int TG>
 __global__ void __launch_bounds__(GUS_WARPS * 32)
 native_gus_contract_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
@@ -1330,15 +1125,16 @@ struct Grouped {
     block_q8_1* hq = (block_q8_1*) scratch;                             // the hidden rows' q8_1
     dim3 ggu = dim3((unsigned) (L.n_ff / 32), (unsigned) cap_groups);   // the gate/up kernels' grid
 
+    /// SwiGLU without per-expert scales, which the instances of kPlainWidth hold
+    bool plain() const { return L.act == ExpertAct::swiglu && L.scale_off == 0; }
     void validate() const {
         // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
         const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
-        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) ||
-                      L.act != ExpertAct::swiglu || L.scale_off != 0)) {
+        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || !plain())) {
             refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
                    L.d_act, L.gu_type, L.d_type, (int) L.act);
         }
-        if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
+        if (L.n_ff % 32 != 0 || L.n_embd % kDownRows != 0) {
             refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
                    (long long) L.n_ff, (long long) L.n_embd);
         }
@@ -1348,44 +1144,46 @@ struct Grouped {
                    (long long) (L.n_embd / 32) * kQ8_1Bytes);
         }
     }
+    template <int TG, int G, int NS, int C, int P, int MINB, bool LATE = (NS > 0), bool IL = false> void gus() const {
+        native_gus_kernel<TG, G, NS, C, P, MINB, LATE, IL>
+            <<<ggu, 32 * G / C, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+    }
+    template <int TD, int G, int NS, int R, int P, bool IL = false> void downs() const {
+        const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G * R)), (unsigned) cap_groups);
+        native_down_kernel<TD, G, NS, R, P, IL>
+            <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    }
+    // At Inkling 2 Mini's shape 8 lanes a column and 4 a down row: a token's 8 experts in 54 us where plain activations
+    // take 63 (RTX 3090; with the loads alone the layout takes 53; 16 lanes a column or 8 a row within 2% of it).  Four
+    // entries a pass on the cards before the RTX 50s, two on those, where four left a window's time as it was and took
+    // a token's experts 2% longer.
     void interleaved() const {
         if (!il_fits(L)) {
             refuse("native_expert_grouped: interleaved activations for a layout without their kernels");
         }
-        const bool four = il_pass() == 4;
-        if (four)
-            native_gus_il_kernel<IL_GU_G, IL_GU_NS, 4>
-                <<<ggu, IL_GU_G * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
-        else
-            native_gus_il_kernel<IL_GU_G, IL_GU_NS, 2>
-                <<<ggu, IL_GU_G * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        constexpr int T = GgmlType::NVFP4, NG = kInkEmbd / 32, ND = kInkFf / 32;
+        const bool two = rtx50();
+        two ? gus<T, 8, NG, 1, 2, 0, false, true>() : gus<T, 8, NG, 1, 4, 0, false, true>();
         check("native_expert_grouped/gu");
-        const dim3 gdi((unsigned) (L.n_embd / (DOWN_WARPS * 32 / IL_DOWN_G)), (unsigned) cap_groups);
-        if (four)
-            native_down_il_kernel<IL_DOWN_G, IL_DOWN_NS, 4>
-                <<<gdi, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else
-            native_down_il_kernel<IL_DOWN_G, IL_DOWN_NS, 2>
-                <<<gdi, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        two ? downs<T, 4, ND, 1, 2, true>() : downs<T, 4, ND, 1, 4, true>();
         check("native_expert_grouped/down");
     }
     // the trellis formats, at the geometry their kernels take
     void folded() const {
-        if (L.had_block != cpu::kHadamardBlock || L.n_embd != kSubWide.n_embd || L.n_ff != kSubWide.n_ff) {
+        if (L.had_block != cpu::kHadamardBlock || L.n_embd != kWide.n_embd || L.n_ff != kWide.n_ff) {
             refuse("native_expert_grouped: a rotation of %d over %lld x %lld (the folded kernels take Flash-Next's "
                    "%d over %lld x %lld alone)",
-                   L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock,
-                   (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
+                   L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock, (long long) kWide.n_embd,
+                   (long long) kWide.n_ff);
         }
-        if (L.act != ExpertAct::swiglu || L.scale_off != 0)
+        if (!plain())
             refuse("native_expert_grouped: the folded kernels take SwiGLU without per-expert scales (act %d, scales "
                    "at %zu)",
                    (int) L.act, L.scale_off);
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
-        const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);
         // clang-format off
-#define LAMINA_GU_H(T) case T: native_gu_h_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hf); break;
+#define LAMINA_GU_H(T) case T: native_gu_h_kernel<T><<<ggu, kHadGuThreads, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hf); break;
         switch (L.gu_type) { LAMINA_TQP_FMTS(LAMINA_GU_H) default: refuse("native_expert_grouped: folded gate/up type %d", L.gu_type); }
 #undef LAMINA_GU_H
         // clang-format on
@@ -1395,11 +1193,36 @@ struct Grouped {
                                        n_groups, (int) L.n_ff);
         check("native_expert_grouped/rotate");
         // clang-format off
-#define LAMINA_DOWN_H(T) case T: native_down_sub_kernel<T, kHadDownG, kHadDownCalls><<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define LAMINA_DOWN_H(T) case T: downs<T, kHadDownG, kHadDownCalls, 1, 4>(); break;
         switch (L.d_type) { LAMINA_TQP_FMTS(LAMINA_DOWN_H) default: refuse("native_expert_grouped: folded down type %d", L.d_type); }
 #undef LAMINA_DOWN_H
         check("native_expert_grouped/down");
         // clang-format on
+    }
+    // The compiled widths' instances, each the fastest measured on an RTX 3090 and an RTX 5070 Ti: the i-quants, Q2_0
+    // and IQ4_NL a half-warp a column of h at two blocks an SM (four entries a pass or one block an SM: 2-17% slower
+    // at 1-2 tokens), but IQ3_S at 2560 values on an RTX 50 at one, where its two-block code keeps a 104-byte frame in
+    // the entry loop; Q4_K and Q5_K a warp for two columns at one (two: their code spills).  At every other width the
+    // formats of kNarrowRows take as many lanes a column as a row has calls over 256 values (which divide every width),
+    // the others a warp for two columns; a format without a Split takes an entry a pass.
+    template <int TG> void gate_up_of() const {
+        if constexpr (TG == GgmlType::Q4_K || TG == GgmlType::Q5_K) {
+            if (plain() && L.n_embd == kWide.n_embd) return gus<TG, 32, kWide.n_embd / 16, 2, 2, 1>();
+        } else if constexpr (TG == GgmlType::IQ4_NL) {
+            if (L.act != ExpertAct::relu2 && L.n_embd == kInkEmbd) return gus<TG, 16, kInkEmbd / 16, 1, 2, 2>();
+        } else if constexpr (TG == GgmlType::IQ2_XXS || TG == GgmlType::IQ2_XS || TG == GgmlType::IQ2_S ||
+                             TG == GgmlType::IQ3_XXS || TG == GgmlType::IQ3_S || TG == GgmlType::IQ4_XS ||
+                             TG == GgmlType::Q2_0) {
+            if (plain() && L.n_embd == kWide.n_embd) {
+                if constexpr (TG == GgmlType::IQ3_S)
+                    if (rtx50()) return gus<TG, 16, kWide.n_embd / 32, 1, 2, 1, false>();
+                return gus<TG, 16, kWide.n_embd / 32, 1, 2, 2>();
+            }
+            if (plain() && L.n_embd == kNarrow.n_embd) return gus<TG, 16, kNarrow.n_embd / 32, 1, 2, 2>();
+        }
+        if constexpr (!kDecodesOnce<TG>) gus<TG, 32, 0, 2, 1, 0>();
+        else if constexpr (kNarrowRows<TG>) gus<TG, kCalls256<TG>, 0, 1, 2, 16 / kCalls256<TG>>();
+        else gus<TG, 32, 0, 2, 2, Fmt<TG>::qk == 256 ? 1 : 0>();
     }
     void gate_up() const {
         if (L.gu_act == GgmlType::Q8_K) {
@@ -1414,26 +1237,33 @@ struct Grouped {
                     break;
                 default: refuse("native_expert_grouped: Q8_K gate/up type %d", L.gu_type);
             }
-        } else if (const int ns = gu_sub_ns(L); ns > 0) {
-            if (L.gu_type == GgmlType::IQ3_S && ns == 80 && rtx50())
-                native_gus_sub_kernel<GgmlType::IQ3_S, 80, 1>
-                    <<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
-            else switch (L.gu_type) {
-                // clang-format off
-#define LAMINA_GU_SUB(T) case T: if (ns == 80) native_gus_sub_kernel<T, 80><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); \
-                                     else native_gus_sub_kernel<T, 64><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                LAMINA_GU_SUB_FMTS(LAMINA_GU_SUB)
-#undef LAMINA_GU_SUB
-            }
-            // clang-format on
-        } else switch (L.gu_type) {
-            // clang-format off
-#define LAMINA_GU(T) case T: native_gus_kernel<T><<<ggu, GUS_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            return;
+        }
+        // clang-format off
+        switch (L.gu_type) {
+#define LAMINA_GU(T) case T: gate_up_of<T>(); break;
             LAMINA_FMTS(LAMINA_GU)
 #undef LAMINA_GU
             default: refuse("native_expert_grouped: gate/up type %d", L.gu_type);
         }
         // clang-format on
+    }
+    // The down rows of kNarrowRows and of the compiled widths: half those lanes a row, four entries a pass (IQ4_NL at
+    // 640 values: 4 or 16 lanes 3-6% slower; Q2_0: 8 or 16 up to 14% slower at 8 tokens; two entries or one: 1-11%
+    // slower).  The others': a warp for four rows, which share the activations' loads.
+    template <int TD> void down_of() const {
+        constexpr int G = kCalls256<TD> / 2;
+        constexpr auto at = [](int64_t n_ff) { return (int) (n_ff * kCalls256<TD> / 256); };
+        if constexpr (TD == GgmlType::IQ4_NL || TD == GgmlType::Q2_0) {
+            if (plain() && L.n_ff == kWide.n_ff) return downs<TD, G, at(kWide.n_ff), 1, 4>();
+            if (plain() && L.n_ff == kNarrow.n_ff) return downs<TD, G, at(kNarrow.n_ff), 1, 4>();
+            if (L.n_ff == kInkFf) return downs<TD, G, at(kInkFf), 1, 4>();
+        } else if constexpr (TD == GgmlType::Q5_1 || TD == GgmlType::Q8_0) {
+            if (plain() && L.n_ff == kWide.n_ff) return downs<TD, G, at(kWide.n_ff), 1, 4>();
+        }
+        if constexpr (!kDecodesOnce<TD>) downs<TD, 32, 0, 4, 1>();
+        else if constexpr (kNarrowRows<TD>) downs<TD, G, 0, 1, 4>();
+        else downs<TD, 32, 0, 4, 2>();
     }
     void down() const {
         const dim3 gd((unsigned) (L.n_embd / (DOWN_WARPS * DOWN_ROWS)), (unsigned) cap_groups);
@@ -1443,30 +1273,15 @@ struct Grouped {
         } else if (L.gu_act == GgmlType::Q8_K && L.d_act == GgmlType::Q8_1 && L.d_type == GgmlType::Q5_1) {
             native_down_contract_kernel<GgmlType::Q5_1>
                 <<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, scratch, L, out);
-        } else if (const int G = down_sub_g(L); G > 0) {
-            const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / G)), (unsigned) cap_groups);
-            const bool wide = L.n_ff == kSubWide.n_ff;
-            if (L.d_type == GgmlType::IQ4_NL && wide)
-                native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 40>
-                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else if (L.d_type == GgmlType::IQ4_NL)
-                native_down_sub_kernel<GgmlType::IQ4_NL, DOWN_G_IQ4_NL, 32>
-                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else if (wide)
-                native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 20>
-                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-            else
-                native_down_sub_kernel<GgmlType::Q2_0, DOWN_G_Q2_0, 16>
-                    <<<gs, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         } else {
+            // clang-format off
             switch (L.d_type) {
-                // clang-format off
-#define LAMINA_DOWN(T) case T: native_down_kernel<T><<<gd, DOWN_WARPS * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define LAMINA_DOWN(T) case T: down_of<T>(); break;
                 LAMINA_FMTS(LAMINA_DOWN)
 #undef LAMINA_DOWN
                 default: refuse("native_expert_grouped: down type %d", L.d_type);
-                    // clang-format on
             }
+            // clang-format on
         }
     }
 };

@@ -14,7 +14,18 @@
 namespace lamina::nemochonk {
 
 inline constexpr int64_t kCellGrain = 256;   ///< the context's granularity
-inline constexpr int kScoreRowsMax = 64;     ///< the indexer's score rows held at once in a prompt chunk
+/// A prompt chunk's rows (--prefill auto), and where experts stay in RAM
+inline constexpr int kPrefillRows = 1024, kPrefillRamRows = 4096;
+/// ... in an expert split, whose first card takes a chunk of kHalvesFrom rows or more as two halves in turn
+inline constexpr int kPrefillExpertRows = 2048, kHalvesFrom = 64;
+/// The most rows a pass through the layers has where a chunk has `rows`
+inline int pass_rows(int rows, bool expert_split) {
+    return expert_split && rows >= 2 * kHalvesFrom ? (rows + 1) / 2 : rows;
+}
+
+/// The indexer's score rows held at once: a part of a prompt chunk's, at least so many (a launch a part: a card's queue
+/// takes about a thousand, and a full one holds the host off the other cards' work)
+inline constexpr int kScoreParts = 32, kScoreRowsMin = 64;
 
 /// An attention layer's K or V of a cell (one head): FP16, or a q8_0 row with `q8` (--kv q8_0)
 inline uint64_t kv_row_bytes(const Geometry& g, bool q8) {
@@ -66,20 +77,11 @@ inline uint64_t mtp_buffer_bytes(int64_t n_embd, int rows) {
     return ((uint64_t) rows * 3 + (uint64_t) sizes::kMaxT + 2) * (uint64_t) n_embd * sizeof(float);
 }
 
-/// The plan's context (cells) below which the last MoE layers' experts go to RAM, where --max-context sets none
+/// The plan's context (cells) below which MoE layers' experts go to RAM, where --max-context sets none
 inline constexpr int64_t kRamPlanCells = 32768;
 
-/// The routed blobs a decode or verify window reads at most (its rows' picks)
-inline int64_t window_blobs(const Geometry& g) {
-    return std::min<int64_t>((int64_t) sizes::kMaxT * g.top_k, g.n_expert);
-}
-
-/// The window's stage of a card whose layers keep their experts in RAM: a window's routed blobs at most, of a layer
-/// whose blobs take `blob` bytes each
-inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) { return (uint64_t) window_blobs(g) * blob; }
-
 /// The indexer's score rows held at once in forwards of `rows` rows
-inline int held_score_rows(int rows) { return std::min(rows, kScoreRowsMax); }
+inline int held_score_rows(int rows) { return std::min(rows, std::max(kScoreRowsMin, rows / kScoreParts)); }
 
 /// A card's bytes a cell beside its layers' cells: its rows of the indexer's scores
 inline uint64_t card_cell_bytes(int rows) { return (uint64_t) held_score_rows(rows) * sizeof(float); }

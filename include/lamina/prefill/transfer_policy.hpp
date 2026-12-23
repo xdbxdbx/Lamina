@@ -58,6 +58,21 @@ private:
     std::vector<double> samples_;
 };
 
+/// The experts a layer of a prompt copies in the two homes of those the main GPU lacks: streamed to it, all of them
+/// over its link, or computed on the first tier, those the tier lacks too over the tier's.  (The rows' way to the tier
+/// and back is left out: it runs beside the main GPU's dense work.)
+struct ExpertCopies {
+    TransferPolicy main, tier;
+    uint64_t main_lacks = 0, both_lack = 0;   // bytes a layer
+    double stream_ms() const { return (double) main_lacks / main.bytes_per_us() / 1e3; }
+    double tier_ms() const { return (double) both_lack / tier.bytes_per_us() / 1e3; }
+    /// The tier also shares the experts' work, which streaming leaves to the main GPU: the copies must take half the
+    /// time
+    bool streaming_pays() const {
+        return main.measured() && tier.measured() && main_lacks > 0 && tier_ms() >= 2.0 * stream_ms();
+    }
+};
+
 /// A prefetch estimate may shrink to fit the cache, but cannot displace fixed buffers or grow the allocation.
 inline bool fit_prefetch(uint64_t fixed, uint64_t requested, uint64_t room, uint64_t& bytes) {
     bytes = 0;

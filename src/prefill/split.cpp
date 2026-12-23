@@ -11,6 +11,7 @@
 #include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/prefill/experts.hpp"
 
 #include <algorithm>
@@ -252,7 +253,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
             const int wdev = in ? im->main : dev, rdev = in ? dev : im->main;
             cudaStream_t ws = in ? back : cp2, rs = in ? cp2 : back;
             cudaEvent_t wev = in ? ev_m : ev_a, rev = in ? ev_a : ev_m;
-            if (last_read != nullptr && cudaEventSynchronize(last_read) != cudaSuccess) {
+            if (last_read != nullptr && core::wait_event(last_read) != cudaSuccess) {
                 e = std::string("prompt split: copies: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -263,7 +264,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 o += up(r.bytes);
             }
             cudaEventRecord(wev, ws);
-            if (cudaEventSynchronize(wev) != cudaSuccess) {
+            if (core::wait_event(wev) != cudaSuccess) {
                 e = std::string("prompt split: copies: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -401,7 +402,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
         cudaEventRecord(w_done, cp2);
         cudaStreamWaitEvent(s2, w_done, 0);
-        if (cudaStreamSynchronize(cp2) != cudaSuccess) {
+        if (core::wait_stream(cp2) != cudaSuccess) {
             e = std::string("prompt split: copy in: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -424,8 +425,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
         if (!p.out_gone(gone, e)) return false;
         for (int64_t k = 0; k < n; ++k) {
             const int64_t P = std::min(SUB, j.T - k * SUB);
-            if (cudaEventSynchronize(j.landed[(size_t) k]) != cudaSuccess ||
-                (gone != nullptr && cudaEventSynchronize(gone[(size_t) k]) != cudaSuccess)) {
+            if (core::wait_event(j.landed[(size_t) k]) != cudaSuccess ||
+                (gone != nullptr && core::wait_event(gone[(size_t) k]) != cudaSuccess)) {
                 e = std::string("prompt split: the residual: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -565,7 +566,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
         // the last chunk's copies out of it are done (waited for here: the copies into it would hold up this GPU's
         // copies queued after them)
-        if (any && cudaEventSynchronize(ev_free) != cudaSuccess) {
+        if (any && core::wait_event(ev_free) != cudaSuccess) {
             e = std::string("prompt split: ") + cudaGetErrorString(cudaGetLastError());
             return nullptr;
         }
@@ -1000,12 +1001,12 @@ bool PromptSplit::finish(std::string& err) {
             ok = t.stage_copy(runs, false, err);
         }
         cudaSetDevice(m.main);
-        if (cudaStreamSynchronize(t.back) != cudaSuccess && ok) {
+        if (core::wait_stream(t.back) != cudaSuccess && ok) {
             err = std::string("prompt split: ") + cudaGetErrorString(cudaGetLastError());
             ok = false;
         }
         cudaSetDevice(t.dev);
-        if (cudaStreamSynchronize(t.cp2) != cudaSuccess && ok) {
+        if (core::wait_stream(t.cp2) != cudaSuccess && ok) {
             err = std::string("prompt split: ") + cudaGetErrorString(cudaGetLastError());
             ok = false;
         }

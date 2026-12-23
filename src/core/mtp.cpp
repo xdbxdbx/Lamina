@@ -529,7 +529,6 @@ bool MtpDrafter::set_experts(int gu, int dn, const ModelGeometry& g, std::string
     }
     // the fast kernels under either --expert-math: drafts are verified, and both runs of a comparison compute them here
     nat_ = lamina::kernels::native_expert_layout(gu, dn, g.n_embd, g.n_ff);
-    nat_.shape_rows = true;   // the kernels of every compiled shape's widths (Flash-Next's are the same)
     blob_ = nat_.bytes;
     return true;
 }

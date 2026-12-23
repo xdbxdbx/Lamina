@@ -20,15 +20,15 @@
 // only after the host finished it (it was asleep, or descheduled) finds it closed and waits for the next.
 //
 // HOW A PARKED WORKER WAITS.  It spins on the word (`cpu_relax`: PAUSE, arm64's YIELD) for `kParkSpinTicks`, which
-// covers a layer's phases, opened microseconds apart.  Past that, where the CPU has MONITORX / MWAITX (AMD:
-// `cpu_mwaitx_ok`) or UMONITOR / UMWAIT (Intel's WAITPKG, `cpu_waitpkg_ok`: the same wait, in C0.1, its deadline
-// `kWaitTicks` on), it waits in them for the next store to the word: through a round a worker is parked most of the
-// time (a layer's phases are a fraction of the main GPU's part of it), and the wait costs a Ryzen 7 9700X's package
-// 4-7 W less than the spin at the same speed: a wake takes 0.23 us instead of 0.04-0.10, and the host, which opens
-// the phase, starts on its tasks at once.  MWAITX's timer (`kWaitTicks`) ends a wait whose store was missed (about
-// one in 40,000 under a hypervisor): that worker joins late or not at all, which the protocol above allows.  Other
-// CPUs keep the spin.  (UMWAIT was built without an Intel CPU of WAITPKG to time it on: the same protocol, a wait that
-// ends at its deadline or the OS's limit at the latest.)
+// covers a layer's phases, opened microseconds apart.  Past that, where the CPU has MONITORX / MWAITX (AMD) or
+// UMONITOR / UMWAIT (Intel's WAITPKG: the same wait, in C0.1, its deadline `kWaitTicks` on; platform/cpu_wait.hpp),
+// it waits in them for the next store to the word: through a round a worker is parked most of the time (a layer's
+// phases are a fraction of the main GPU's part of it), and the wait costs a Ryzen 7 9700X's package 4-7 W less than
+// the spin at the same speed: a wake takes 0.23 us instead of 0.04-0.10, and the host, which opens the phase, starts
+// on its tasks at once.  MWAITX's timer (`kWaitTicks`) ends a wait whose store was missed (about one in 40,000 under
+// a hypervisor): that worker joins late or not at all, which the protocol above allows.  Other CPUs keep the spin.
+// (UMWAIT was built without an Intel CPU of WAITPKG to time it on: the same protocol, a wait that ends at its deadline
+// or the OS's limit at the latest.)
 //
 // IDLE WORKERS SLEEP.  After `kIdleSpin` parked, a worker blocks on the word (`std::atomic::wait`: WaitOnAddress,
 // a futex) until the host opens a phase; the host wakes them only when one sleeps.  Generation opens phases every
@@ -39,6 +39,7 @@
 #include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/platform/cpu_arch.hpp"
+#include "lamina/platform/cpu_wait.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -213,10 +214,10 @@ public:
     /// phases, the second to end a wait whose store was missed.
     static constexpr uint64_t kParkSpinTicks = 1ull << 16;
     static constexpr uint32_t kWaitTicks = 1u << 21;
-    /// What parked workers wait in past the spin: MWAITX (`cpu_mwaitx_ok`), else UMWAIT (`cpu_waitpkg_ok`), else
-    /// nothing (they spin).  Reported at startup ("MWAITX", "UMWAIT", or empty).
+    /// What parked workers wait in past the spin (platform::cpu_wait; nothing: they spin).  Reported at startup
+    /// ("MWAITX", "UMWAIT", or empty).
     const char* park_wait() const {
-        return wait_ == ParkWait::Mwaitx ? "MWAITX" : wait_ == ParkWait::Umwait ? "UMWAIT" : "";
+        return wait_ == platform::CpuWait::Mwaitx ? "MWAITX" : wait_ == platform::CpuWait::Umwait ? "UMWAIT" : "";
     }
     /// How many times a worker has gone to sleep (each worker counts once per idle stretch).
     uint32_t sleeps() const { return sleeps_.load(std::memory_order_relaxed); }
@@ -237,8 +238,7 @@ private:
     void close_phase();
 
     int n_ = 0;
-    enum class ParkWait { Spin, Mwaitx, Umwait };
-    ParkWait wait_ = ParkWait::Spin;
+    platform::CpuWait wait_ = platform::CpuWait::None;
     int njobs_ = 0;
     double ms_drain_ = 0.0;
     // ---- EACH ATOMIC GETS ITS OWN CACHE LINE, AND THE PARK LOOP WRITES NOTHING SHARED.

@@ -5,9 +5,9 @@
 
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/expert_store.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/run_owned.hpp"
-#include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
@@ -45,43 +45,49 @@ struct CardLoader : GgufLoader {
         bytes += find(name)->elements() * sizeof(float);
         return f32(name);
     }
-    /// A layer's `n` routed experts as blobs `stride` bytes apart, blob e tensor a's e-th `a_bytes` then b's e-th
-    /// `b_bytes`, zeros to the stride and kWeightPad zeros after the last (MMQ's k loop reads past its rows): uploaded
-    /// to the current device as they are filled, their bytes counted, or with `ram` into that pinned RAM, mapped for
-    /// every card (the kernels read them across the bus; Mapped zeroes it).  Their device address; null with why in
-    /// `err`.
-    uint8_t* expert_blobs(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t n,
-                          size_t stride, Mapped<uint8_t>* ram, const char* what, std::string& err) {
-        const uint8_t* pa = host(a);
-        const uint8_t* pb = host(b);
-        const auto fill = [&](size_t e, uint8_t* blob) {
+
+private:
+    /// Writes expert e's blob: tensor a's part, tensor b's, zeros to the stride (before its callers: they need its
+    /// deduced type)
+    auto expert_filler(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride) {
+        return [pa = host(a), pb = host(b), a_bytes, b_bytes, stride](size_t e, uint8_t* blob) {
             std::memcpy(blob, pa + e * a_bytes, a_bytes);
             std::memcpy(blob + a_bytes, pb + e * b_bytes, b_bytes);
             std::memset(blob + a_bytes + b_bytes, 0, stride - a_bytes - b_bytes);
         };
-        const size_t all = n * stride + lamina::kWeightPad;
-        if (ram != nullptr) {
-            if (!ram->alloc(all, cudaHostAllocMapped | cudaHostAllocPortable)) {
+    }
+
+public:
+    /// A layer's routed experts as blobs `x.stride` bytes apart, blob e tensor a's e-th `a_bytes` then b's e-th
+    /// `b_bytes`, zeros to the stride and kWeightPad zeros after the last (MMQ's k loop reads past its rows): the first
+    /// x.on_card uploaded to the current device as they are filled, their bytes counted, the others into `ram`, pinned
+    /// and mapped for every card.  x's addresses set; false with why in `err`.
+    bool expert_blobs(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, ExpertStore& x,
+                      Mapped<uint8_t>& ram, const char* what, std::string& err) {
+        const auto fill = expert_filler(a, a_bytes, b, b_bytes, x.stride);
+        const size_t held = (size_t) x.on_card, rest = (size_t) x.n - held;
+        if (rest > 0) {
+            const size_t all = rest * x.stride + lamina::kWeightPad;
+            if (!ram.alloc(all, cudaHostAllocMapped | cudaHostAllocPortable)) {
                 char text[96];
                 std::snprintf(text, sizeof text, "the pinned RAM for a layer's experts (%.2f GiB) was refused",
                               (double) all / (double) lamina::kGiB);
                 err = text;
-                return nullptr;
+                return false;
             }
-            for (size_t e = 0; e < n; ++e) fill(e, ram->h + e * stride);
-            return ram->d;
+            for (size_t e = 0; e < rest; ++e) fill(held + e, ram.h + e * x.stride);
+            x.ram = ram.d;
+            x.ram_h = ram.h;
         }
-        uint8_t* d = arena.take((uint64_t) all);
-        LAMINA_CK(cudaMemset(d + n * stride, 0, lamina::kWeightPad));
-        bytes += (uint64_t) (n * stride);
-        const bool ok = upload_filled(
-            d, n, stride,
-            [&](size_t e, uint8_t* stage, std::string&) {
-                fill(e, stage);
-                return true;
-            },
-            what, err);
-        return ok ? d : nullptr;
+        return held == 0 || (x.card = blobs_on_card(held, x.stride, fill, what, err)) != nullptr;
+    }
+    /// The experts `which` alone, in their order, as expert_blobs lays them out, on the current device: their address,
+    /// null with why in `err`
+    uint8_t* expert_share(const std::string& a, size_t a_bytes, const std::string& b, size_t b_bytes, size_t stride,
+                          const std::vector<int32_t>& which, const char* what, std::string& err) {
+        const auto fill = expert_filler(a, a_bytes, b, b_bytes, stride);
+        return blobs_on_card(
+            which.size(), stride, [&](size_t i, uint8_t* blob) { fill((size_t) which[i], blob); }, what, err);
     }
     /// The queued uploads sent, each device's from it (the current one current again after); false with why in `err`
     bool send(const char* what, std::string& err) {
@@ -95,20 +101,23 @@ struct CardLoader : GgufLoader {
         LAMINA_CK(cudaSetDevice(here));
         return ok;
     }
-};
 
-/// The load's line naming the layers whose experts stay in RAM (Layer::in_ram) and their bytes; none where none do
-template <class Layer> void say_ram_experts(const std::vector<Layer>& layers, int64_t n_expert) {
-    double ram = 0;
-    std::vector<int64_t> held;
-    for (size_t l = 0; l < layers.size(); ++l)
-        if (layers[l].in_ram) {
-            held.push_back((int64_t) l);
-            ram += (double) n_expert * (double) layers[l].stride;
-        }
-    if (held.empty()) return;
-    std::fprintf(stderr, "lamina: the experts of layers %s in pinned RAM, %.2f GiB, read across their cards' links\n",
-                 lamina::platform::ranges_text(held).c_str(), ram / lamina::kGiB);
-}
+private:
+    /// `n` blobs, blob i written by fill(i, blob), on the current device: their address, null with why in `err`
+    template <class Fill>
+    uint8_t* blobs_on_card(size_t n, size_t stride, const Fill& fill, const char* what, std::string& err) {
+        uint8_t* const d = arena.take((uint64_t) (n * stride + lamina::kWeightPad));
+        LAMINA_CK(cudaMemset(d + n * stride, 0, lamina::kWeightPad));
+        bytes += (uint64_t) (n * stride);
+        const bool ok = upload_filled(
+            d, n, stride,
+            [&](size_t i, uint8_t* stage, std::string&) {
+                fill(i, stage);
+                return true;
+            },
+            what, err);
+        return ok ? d : nullptr;
+    }
+};
 
 }   // namespace lamina::core

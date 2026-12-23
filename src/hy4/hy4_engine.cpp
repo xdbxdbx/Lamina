@@ -3,6 +3,7 @@
 // part and the CPU's experts, the drafters' host part; the prompt path's plans and buffers; Engram's hash.
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/core/state_copy.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
@@ -1719,7 +1720,7 @@ void Prompt::route_out(Layer& l, int T, int r0, int hf) {
 
 void Prompt::start_moe(Layer& l, int T, int r0, int hf) {
     const int K = (int) m->g.top_k;
-    CK(cudaEventSynchronize(hf ? routed2 : routed));
+    CK(lamina::core::wait_event(hf ? routed2 : routed));
     mark(1);
     plan_layer(l, T, hf, h_ids + (size_t) r0 * K, h_wts + (size_t) r0 * K);
     mark(2);

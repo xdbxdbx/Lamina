@@ -138,7 +138,7 @@ public:
     /// here, as begin() would.
     Start plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy);
     /// Parks an arbitrary idle session `s` without calling `ensure_kv`/`ensure_session_kv` (safe from `give_way()`).
-    /// When `defer_disk` is true, performs no synchronous disk I/O: any RAM entries displaced for `park_slots` are
+    /// When `defer_disk` is true, performs no synchronous disk I/O: any RAM entries displaced for `park_slots` or budget are
     /// marked `spill_pending` for `flush_pending_spills()` / `write_ahead()`.  Returns true if parked (and clears
     /// session `s`); false leaves session `s` untouched so the caller can fall back to `drop(s)`.
     bool park_session(int s, bool defer_disk = false);

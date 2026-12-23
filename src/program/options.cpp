@@ -80,6 +80,19 @@ const std::vector<OptionHelp>& engine_options() {
         {"--pool-workers", "N", S,
          "CPU expert workers (default 0: one per physical core, minus Flash-Next's GPU-driving core; --cpu-threads "
          "on the other paths)"},
+        {"--expert-split", "0|1", S,
+         "Mistral 5 Nano on several cards: the first runs every layer, all of them each layer's routed experts (1), "
+         "in place of some of the layers a card (0, the default)"},
+        {"--ram-experts", "auto|cpu|gpu", S,
+         "Gemma 4 and Mistral 5 Nano: what computes the experts the cards do not hold while generating: the CPU, or "
+         "their card, copying them over its link (auto, the default: the CPU unless the link is much faster)"},
+        {"--ram-moves", "0|1", S,
+         "Gemma 4 and Mistral 5 Nano: the cards' experts follow the text, its most used ones trading places with the "
+         "least used (1, the default); 0: those the load placed stay"},
+        {"--ram-stream", "0|1", S,
+         "Gemma 4 and Mistral 5 Nano on several cards: a long prompt reads all of a layer's experts in RAM over the "
+         "card's link, so the cards work on it at once (1, the default, where at most a quarter of the experts are "
+         "in RAM); 0: only those it uses, which takes less VRAM"},
 
         {"", "", 0, "The context"},
         {"--max-context", "N|auto", C | S,
@@ -335,7 +348,7 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: every routed expert computed by the CPU, the cache allocated (exact's reference)"},
         {"--no-prompt-offload", "", 0,
          "Flash-Next with a tier: the prompt path streams the experts the main GPU lacks to it instead of computing "
-         "them on the first tier"},
+         "them on the first tier (--prompt-offload: always on the tier; default: by the GPUs' links)"},
         {"--dump-routing", "PATH", 0, "Flash-Next: the routed experts' ids and weights per layer and position"},
         {"--window-hashes", "PATH", 0,
          "Flash-Next: per verify window a hash of its final rows and its argmaxes: builds that do the same arithmetic "

@@ -49,9 +49,7 @@ struct Layer {
                 *post_ffw2 = nullptr;
     const float* down_scale = nullptr;   // [n_expert] each expert's output scale (null: 1)
     K::NativeExpertLayout gl;
-    uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
-    size_t stride = 0;
-    bool in_ram = false;   // the experts in pinned RAM (Model::ram_experts), `experts` the cards' mapped address
+    lamina::core::ExpertStore ex;   // their blobs, those in RAM in Model::ram_experts
     // the per-layer input (E2B, E4B): x += rms(ple_proj(gelu(ple_gate x) * the layer's input)) * ple_norm
     Mat ple_gate, ple_proj;
     const float* ple_norm = nullptr;
@@ -87,7 +85,7 @@ struct Model {
     // per_layer_model_proj [n_embd -> n_ple n_layers] and its norm [n_ple]
     Mat ple, ple_model;
     lamina::core::Mapped<uint8_t> ple_host;
-    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the layers' experts in RAM (Layer::ex)
     size_t ple_row = 0;
     const float* ple_model_norm = nullptr;
     Drafter drafter;
@@ -100,6 +98,7 @@ struct Model {
     // the embedding (the head's too), the final norm and the drafter
     std::vector<int> stage_dev;
     std::vector<int> stage_end;
+    int chunk = 0;   // the prompt chunk's rows the plan kept room for
     int stage_of(int64_t l) const {
         int s = 0;
         while (l >= stage_end[(size_t) s]) ++s;

@@ -3,6 +3,7 @@
 
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/gemm.hpp"
@@ -629,8 +630,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     }
     const int ub = m.up_cur;
     m.up_cur ^= 1;
-    if (m.up_live[ub]) cudaEventSynchronize(m.up_done[ub]);   // the host block is free again
-    const size_t E = (size_t) m.n_expert;                     // array stride
+    if (m.up_live[ub]) core::wait_event(m.up_done[ub]);   // the host block is free again
+    const size_t E = (size_t) m.n_expert;                 // array stride
     void** P = m.h_up[ub].as<void*>();
     int32_t* h_adds = (int32_t*) (P + NPTR * E);
     int32_t* h_rows = h_adds + adds_cap(m.max_chunk, m.n_expert);
@@ -650,7 +651,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             if (slot < 0 && pre(e) < 0 && a_stride > 0 && m.keep[(size_t) e] && m.pre_at + a_stride <= m.pre_cap) {
                 // No copy ahead may have opened the gate (even one expert can exceed its time budget).
                 if (m.pre_gate) {
-                    const cudaError_t q = cudaEventSynchronize(m.pre_used);
+                    const cudaError_t q = core::wait_event(m.pre_used);
                     if (q != cudaSuccess) {
                         err = std::string("prompt reuse: ") + cudaGetErrorString(q);
                         return false;

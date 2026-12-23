@@ -509,6 +509,10 @@ void Engine::mmq(const Mat& w, const void* xq81, float* out, int T) {
         K::native_mmvq_il(w.type, w.d, xq81, il_buf(xq81), out, w.n_in, w.n_out, T, st, il_mode == 2);
         return;
     }
+    if (T == 1 && il_mode && !m->moe && !split) {   // (a dense model whole on this card)
+        K::native_mmvq_steady(w.type, w.d, xq81, out, w.n_in, w.n_out, st);
+        return;
+    }
     const size_t qb = K::native_q8_1_bytes(w.n_in, 1);
     for (int c0 = 0; c0 < T; c0 += 8) {
         const int nc = std::min(8, T - c0);

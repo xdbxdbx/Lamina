@@ -5,6 +5,7 @@
 #include "lamina/kernels/activation.cuh"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/launch.hpp"
+#include "lamina/kernels/warp.cuh"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -263,6 +264,54 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
     store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, 1, signs, scale);
 }
 
+// relu^2 of up rows as the values of quantize_mmq_q8_1
+template <mmq_q8_1_ds_layout ds_layout>
+__global__ void relu2_quantize_mmq_q8_1(const float* __restrict__ u, void* __restrict__ vy, const int64_t n_ff,
+                                        const int64_t ne0, const int ne1, const float clamp,
+                                        const int32_t* __restrict__ used) {
+    const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
+    if (i0 >= ne0 || (used != nullptr && (int32_t) blockIdx.x >= *used)) return;
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < n_ff) {
+        const float4 v = *(const float4*) (u + (int64_t) blockIdx.x * n_ff + i0);
+        using lamina::kernels::relu2_soft;
+        xi =
+            make_float4(relu2_soft(v.x, clamp), relu2_soft(v.y, clamp), relu2_soft(v.z, clamp), relu2_soft(v.w, clamp));
+    }
+    store_mmq_q8_1<ds_layout, false>(xi, i0, n_ff, vy, ne1, 1, nullptr, 1.0f);
+}
+
+#if CUDART_VERSION >= 12080
+constexpr int kFp4Scale = 32, kFp4Warps = 8;   // MXFP4: the values of a scale; a block's warps, two scales each
+
+// ... and as those of quantize_mmq_mxfp4 (quantize.cu, MIT): a lane a value of each of its warp's two scales
+__global__ void relu2_quantize_mmq_mxfp4(const float* __restrict__ u, void* __restrict__ vy, const int64_t n_ff,
+                                         const int64_t ne0, const int ne1, const float clamp,
+                                         const int32_t* __restrict__ used) {
+    const int lane = threadIdx.x, group = lane / 4, base = group * 2;
+    const int64_t first = ((int64_t) blockIdx.y * blockDim.y + threadIdx.y) * 2 * kFp4Scale;
+    if (first >= ne0 || (used != nullptr && (int32_t) blockIdx.x >= *used)) return;
+    block_fp4_mmq* const y = (block_fp4_mmq*) vy + first / QK_FP4_MMQ * ne1 + blockIdx.x;
+    const int quad = (int) (first % QK_FP4_MMQ) / (2 * kFp4Scale);
+    uint32_t scales = 0;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int64_t i0 = first + b * kFp4Scale + lane;
+        const float v = i0 < n_ff ? lamina::kernels::relu2_soft(u[(int64_t) blockIdx.x * n_ff + i0], clamp) : 0.0f;
+        const float amax = lamina::kernels::warp_max(v);
+        // ggml's compute_e8m0_scale: the power of two that brings the largest value to E2M1's top one
+        const int e = amax > 0.0f ? min(max(__float2int_rn(log2f(amax)) - 2 + 127, 0), 254) : 0;
+        scales |= (uint32_t) e << (8 * b);
+        const float s = amax == 0.0f ? 0.0f : v * __frcp_rn(ggml_cuda_e8m0_to_fp32((uint8_t) e));
+        const auto from = [&](int l) { return __shfl_sync(0xFFFFFFFF, s, l); };
+        const float4 q = make_float4(from(base), from(base + 16), from(base + 1), from(base + 17));
+        const __nv_fp4x4_e2m1 packed(q);
+        if (lane % 4 == 0) ((char2*) y->qs)[quad * 16 + b * 8 + group] = *(const char2*) &packed;
+    }
+    if (lane == 0) y->d4[quad] = scales;
+}
+#endif
+
 }   // namespace
 
 bool built() { return true; }
@@ -442,6 +491,23 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
                                rows, 1, 1, (cudaStream_t) stream);
     }
     ck(cudaGetLastError(), "quantize");
+}
+
+void quantize_scatter(const float* x, const int32_t* inv, void* xq, int t, int64_t cols, int64_t ld, int64_t tokens,
+                      int per, void* stream, float* scale) {
+    if (tokens <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (native_fp4(t)) {
+        if (t == GGML_TYPE_NVFP4 && scale == nullptr)
+            lamina::kernels::refuse("prefill mmq: NVFP4 rows on the FP4 tensor cores need quantize's row scales");
+        const bool aligned = (uintptr_t) x % 32 == 0 && (ld * 4) % 32 == 0;
+        quantize_scatter_mmq_fp4_cuda(x, GGML_TYPE_F32, inv, xq, scale, (ggml_type) t, aligned, cols, ld, pad512(cols),
+                                      tokens, tokens * per, per, s);
+    } else {
+        quantize_scatter_mmq_q8_1_cuda(x, GGML_TYPE_F32, inv, xq, (ggml_type) t, cols, ld, pad512(cols), tokens,
+                                       tokens * per, per, s);
+    }
+    ck(cudaGetLastError(), "quantize_scatter");
 }
 
 namespace {
@@ -655,20 +721,76 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
-void Context::run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
-                       void* stream, bool gated) {
+namespace {
+/// The down product of `up`'s experts and rows, its input quantized
+Product down_of(const Product& up, const Context::Down& d) {
+    Product p = up;
+    p.w = (const uint8_t*) up.w + d.off;
+    p.type = d.type;
+    p.w_rows = up.w_cols;
+    p.w_cols = d.gated ? up.w_rows / 2 : up.w_rows;
+    p.xq = d.hq;
+    p.dst = d.dst;
+    p.ld_dst = up.w_cols;
+    return p;
+}
+void quantize_h(const Product& up, const Context::Down& d, void* stream) {
+    if (d.quantized) return;
+    const int64_t n_ff = d.gated ? up.w_rows / 2 : up.w_rows;
+    quantize(d.h, nullptr, d.hq, d.type, n_ff, n_ff, up.total_rows, stream);
+}
+}   // namespace
+
+void Context::run_down(const Product& up, const Down& down, void* stream) {
     if (up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
-    const int64_t n_ff = gated ? up.w_rows / 2 : up.w_rows;
-    quantize(h, nullptr, hq, down_type, n_ff, n_ff, up.total_rows, stream);
-    Product down = up;
-    down.w = (const uint8_t*) up.w + down_off;
-    down.type = down_type;
-    down.w_rows = up.w_cols;
-    down.w_cols = n_ff;
-    down.xq = hq;
-    down.dst = dst;
-    down.ld_dst = up.w_cols;
-    run(down, stream);
+    quantize_h(up, down, stream);
+    run(down_of(up, down), stream);
+}
+
+namespace {
+__global__ void rel_bounds_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ rel) {
+    for (int i = threadIdx.x; i <= n; i += blockDim.x) rel[i] = bounds[i] - bounds[0];
+}
+}   // namespace
+
+void Context::run_part(const Product& up, const uint8_t* w, int first, int n, const Down& down, int32_t* rel,
+                       const std::function<void(int64_t, int64_t)>& act, void* stream) {
+    if (up.bounds_h == nullptr) lamina::kernels::refuse("prefill mmq: run_part takes the bounds on the host");
+    const int64_t row = up.bounds_h[first], rows = up.bounds_h[first + n] - row;
+    if (rows == 0) return;
+    Product p = up;
+    p.w = w;
+    p.n = n;
+    p.bounds = up.bounds + first;
+    p.bounds_h = up.bounds_h + first;
+    run(p, stream);
+    act(row, rows);
+    // the down product's activations are these rows' alone: its bounds from its first row
+    rel_bounds_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(p.bounds, n, rel);
+    ck(cudaGetLastError(), "a part's bounds");
+    std::vector<int32_t> rel_h((size_t) n + 1);
+    for (int i = 0; i <= n; ++i) rel_h[(size_t) i] = p.bounds_h[i] - (int32_t) row;
+    p.bounds = rel;
+    p.bounds_h = rel_h.data();
+    p.total_rows = rows;
+    Down d = down;
+    if (d.h != nullptr) d.h += row * (down.gated ? up.w_rows / 2 : up.w_rows);
+    d.dst += row * up.w_cols;
+    run_down(p, d, stream);
+}
+
+void Context::run_all(const Product& up, int held, const uint8_t* rest, const Down& down, const Act& act,
+                      void* stream) {
+    Product parts[2] = {up, up};
+    parts[0].n = held;
+    parts[1].n = up.n - held;
+    parts[1].w = rest;
+    parts[1].bounds += held;
+    if (up.bounds_h != nullptr) parts[1].bounds_h += held;
+    for (const Product& p : parts) run(p, stream);
+    act(0, up.total_rows);
+    quantize_h(up, down, stream);
+    for (const Product& p : parts) run(down_of(p, down), stream);
 }
 
 void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
@@ -787,6 +909,40 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
 #undef LAMINA_SWQ
 #undef LAMINA_SWQ_AS
     ck(cudaGetLastError(), "swiglu_quantize");
+}
+
+bool relu2_quantizes(int t) {
+    if (native_fp4(t)) return t == GGML_TYPE_MXFP4 && CUDART_VERSION >= 12080;
+    const mmq_q8_1_ds_layout l = mmq_get_q8_1_ds_layout((ggml_type) t);
+    return l == MMQ_Q8_1_DS_LAYOUT_D4 || l == MMQ_Q8_1_DS_LAYOUT_DS4 || l == MMQ_Q8_1_DS_LAYOUT_D2S6;
+}
+
+void relu2_quantize(const float* u, void* xq, int t, int64_t rows, int64_t n_ff, float clamp, const int32_t* used,
+                    void* stream) {
+    if (rows <= 0) return;
+    if (n_ff % 4 != 0 || !relu2_quantizes(t))
+        lamina::kernels::refuse("prefill mmq: relu2_quantize of %lld values a row for type %d", (long long) n_ff, t);
+    const int64_t ne0 = pad512(n_ff);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const auto blocks_of = [&](int values) { return dim3((unsigned) rows, (unsigned) ((ne0 + values - 1) / values)); };
+#if CUDART_VERSION >= 12080
+    if (native_fp4(t)) {
+        relu2_quantize_mmq_mxfp4<<<blocks_of(kFp4Warps * 2 * kFp4Scale), dim3(kFp4Scale, kFp4Warps), 0, s>>>(
+            u, xq, n_ff, ne0, (int) rows, clamp, used);
+        ck(cudaGetLastError(), "relu2_quantize");
+        return;
+    }
+#endif
+    constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
+#define LAMINA_R2Q(L)                                                                                                  \
+    relu2_quantize_mmq_q8_1<L><<<blocks_of(4 * B), B, 0, s>>>(u, xq, n_ff, ne0, (int) rows, clamp, used)
+    switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
+        case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_R2Q(MMQ_Q8_1_DS_LAYOUT_D4); break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_R2Q(MMQ_Q8_1_DS_LAYOUT_DS4); break;
+        default: LAMINA_R2Q(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
+    }
+#undef LAMINA_R2Q
+    ck(cudaGetLastError(), "relu2_quantize");
 }
 
 void iota(int32_t* dst, int64_t n, void* stream) {

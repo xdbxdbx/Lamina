@@ -1,8 +1,10 @@
 // include/lamina/core/layer_split.hpp - a model's layers split over GPUs, for the engine paths that hold every weight
-// in VRAM (Gemma 4, NemoChonk): the fewest cards that hold the layers, each card's share in proportion to its room,
-// --layer-split's counts, the context every card holds and a prompt chunk's rows.  Header-only and GPU-free (the
-// engines' plans and lamina check's share it).
+// but some routed experts in VRAM (Gemma 4, NemoChonk): the fewest cards that hold the layers, each card's share in
+// proportion to its room, --layer-split's counts, the experts each layer keeps on its card, the context every card
+// holds and a prompt chunk's rows.  Header-only and GPU-free (the engines' plans and lamina check's share it).
 #pragma once
+
+#include "lamina/core/expert_store.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -14,13 +16,16 @@ namespace lamina::core {
 
 /// Where a model's layers go: the GPUs a layer split may take, in order (the first the current one), the layers each
 /// takes (empty: the fewest that hold the model, each its share), the VRAM each leaves free (one a GPU), and the
-/// context's cells and a prompt chunk's rows the plan keeps room for
+/// context's cells and a prompt chunk's rows the plan keeps room for: `ram_chunk` where experts stay in RAM (they cross
+/// their cards' links once a chunk, so that its rows are worth more than the experts their buffers displace)
 struct Placement {
     std::vector<int> devs;
     std::vector<int> split;
     std::vector<uint64_t> reserve;
     int64_t ctx = 0;
-    int chunk = 0;
+    int chunk = 0, ram_chunk = 0;
+    bool ram_stream = true;      // (RamSplit::stream)
+    bool expert_split = false;   // the experts over the GPUs in place of the layers (core/expert_split.hpp)
 };
 
 /// A layer split as placed: each stage's GPU and the layer after its last, in order (one GPU: one stage)
@@ -170,73 +175,99 @@ inline std::vector<int> split_stages(const std::vector<uint64_t>& cost, const st
     return ends;
 }
 
-/// A layer split whose cards may leave MoE layers' routed experts in RAM, read across their links (Layer::in_ram on
-/// Gemma 4 and Mistral 5 Nano): each layer's weights (its routed experts' bytes, `experts`, among them) and its bytes
-/// a cell of the context, the last card's bytes besides (`last`, and a cell `last_cell`), each card's room past its
-/// reserve, the engine's buffers on each card at a context (`buffers`), and a card's window stage where its layers
-/// keep experts in RAM (`window` blobs of its widest such layer's)
+/// A layer split whose cards may leave some of their MoE layers' routed experts in RAM (ExpertStore, core/
+/// ram_experts.hpp): each layer's weights (its routed experts' bytes, `experts`, among them) and its bytes a cell of
+/// the context, the last card's bytes besides (`last`, and a cell `last_cell`), each card's room past its reserve, the
+/// engine's buffers on each card at a context (`buffers`) and the stage of a card with experts in RAM (stage_bytes of
+/// its widest such layer's blob)
 struct RamSplit {
     std::vector<uint64_t> weights, per_cell, experts, room;
     uint64_t last = 0, last_cell = 0;
-    int64_t n_expert = 1, window = 0;
+    int64_t n_expert = 1;
     int last_from = 0;
+    bool stream = true;   // several cards may stream their experts in RAM (streams_ram)
     std::function<uint64_t(int64_t cells)> buffers;
-    std::vector<char> ram;   // [layer]: its experts stay in RAM
+    std::vector<int64_t> held;   // [layer]: its experts on its card (fill_ram; empty: every one)
+    std::vector<int> placed;     // the stages fill_ram found (empty: every expert is on a card)
 
+    uint64_t blob(size_t l) const { return experts[l] / (uint64_t) n_expert; }
+    /// Layer l's experts in RAM, and their bytes
+    int64_t in_ram(size_t l) const { return held.empty() || experts[l] == 0 ? 0 : n_expert - held[l]; }
+    uint64_t ram_bytes(size_t l) const { return (uint64_t) in_ram(l) * blob(l); }
     uint64_t last_at(int64_t cells) const { return last + last_cell * (uint64_t) cells; }
     std::vector<uint64_t> cost_at(int64_t cells) const {
         std::vector<uint64_t> c = weights;
-        for (size_t l = 0; l < c.size(); ++l) c[l] += per_cell[l] * (uint64_t) cells - (ram[l] ? experts[l] : 0);
+        for (size_t l = 0; l < c.size(); ++l) c[l] += per_cell[l] * (uint64_t) cells - ram_bytes(l);
         return c;
     }
-    std::vector<uint64_t> room_at(int64_t cells) const {
-        const uint64_t b = buffers(cells);
+    std::vector<uint64_t> room_at(int64_t cells, uint64_t besides = 0) const {
+        const uint64_t b = buffers(cells) + besides;
         std::vector<uint64_t> r;
         for (const uint64_t x : room) r.push_back(x > b ? x - b : 0);
         return r;
     }
-    /// The window's stage layer l's card takes where its experts stay in RAM
-    uint64_t stage_of(size_t l) const { return ram[l] ? (uint64_t) window * (experts[l] / (uint64_t) n_expert) : 0; }
-    /// split_stages' ends at `cells` where each of their cards holds its layers, else none.  The layers in RAM are the
-    /// last MoE ones, so the last card's share counts their stage: left out, the split fills that card to its room and
-    /// the stage then overflows it.
+    /// The stage of a card with the layers [lo, hi)
+    uint64_t stage(size_t lo, size_t hi) const {
+        uint64_t widest = 0;
+        int64_t most = 0;
+        for (size_t l = lo; l < hi; ++l) {
+            if (in_ram(l) > 0) widest = std::max(widest, blob(l));
+            most = std::max(most, in_ram(l));
+        }
+        return stage_bytes(widest, stage_half(most, n_expert, stream && room.size() > 1));
+    }
+    /// split_stages' ends at `cells` where each of their cards holds its layers, else none.  Every card's room is taken
+    /// without a stage: left out, the split fills a card to its room and the stage then overflows it.
     std::vector<int> split_at(int64_t cells) const {
-        uint64_t stage = 0;
-        for (size_t l = 0; l < ram.size(); ++l) stage = std::max(stage, stage_of(l));
-        std::vector<int> ends = split_stages(cost_at(cells), room_at(cells), last_at(cells) + stage, last_from);
+        std::vector<int> ends =
+            split_stages(cost_at(cells), room_at(cells, stage(0, weights.size())), last_at(cells), last_from);
         return !ends.empty() && overflow(ends, cells) < 0 ? ends : std::vector<int>{};
     }
-    /// The first of the stages `ends` whose card does not hold its layers at `cells` (and its window's stage), -1: none
+    /// The first of the stages `ends` whose card does not hold its layers at `cells` (and its stage), -1: none
     int overflow(const std::vector<int>& ends, int64_t cells) const {
         const std::vector<uint64_t> c = cost_at(cells), r = room_at(cells);
         int lo = 0;
         for (size_t s = 0; s < ends.size(); ++s) {
-            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0, stage = 0;
-            for (int l = lo; l < ends[s]; ++l) {
-                need += c[(size_t) l];
-                stage = std::max(stage, stage_of((size_t) l));
-            }
-            if (need + stage > r[s]) return (int) s;
+            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0;
+            for (int l = lo; l < ends[s]; ++l) need += c[(size_t) l];
+            if (need + stage((size_t) lo, (size_t) ends[s]) > r[s]) return (int) s;
             lo = ends[s];
         }
         return -1;
     }
-    /// The stages at `cells`: --layer-split's (`fixed`) where their cards hold them, else split_at's
+    /// The stages at `cells`: fill_ram's or --layer-split's (`fixed`) where their cards hold them, else split_at's
     std::vector<int> ends_at(const std::vector<int>& fixed, int64_t cells) const {
-        if (fixed.empty()) return split_at(cells);
-        return overflow(fixed, cells) < 0 ? fixed : std::vector<int>{};
+        const std::vector<int>& set = placed.empty() ? fixed : placed;
+        if (set.empty()) return split_at(cells);
+        return overflow(set, cells) < 0 ? set : std::vector<int>{};
     }
-    /// Experts in RAM, a layer at a time, until the stages hold at `cells`: the last MoE layer whose experts are on its
-    /// card, of the whole model, or with `fixed` of the first card that overflows
+    /// Experts in RAM where the cards do not hold every one at `cells` (a text uses a layer's experts so unevenly that
+    /// a layer with most of them on its card reads few from RAM: every layer keeps some): the most every MoE layer can
+    /// keep on its card, then each card's layers as many as it holds.  Where not even none fit, every expert is in RAM
+    /// and ends_at finds no stages.
     void fill_ram(const std::vector<int>& fixed, int64_t cells) {
-        while (ends_at(fixed, cells).empty()) {
-            const int s = fixed.empty() ? -1 : overflow(fixed, cells);
-            const int lo = s <= 0 ? 0 : fixed[(size_t) s - 1], hi = s < 0 ? (int) ram.size() : fixed[(size_t) s];
-            int l = hi;
-            while (l-- > lo && (experts[(size_t) l] == 0 || ram[(size_t) l])) {}
-            if (l < lo) return;
-            ram[(size_t) l] = 1;
-        }
+        const int nl = (int) weights.size();
+        const bool moe = std::any_of(experts.begin(), experts.end(), [](uint64_t b) { return b > 0; });
+        if (!moe || !ends_at(fixed, cells).empty()) return;
+        held.assign((size_t) nl, 0);
+        const auto most = [&](int lo, int hi, const std::function<bool()>& fits) {
+            const auto keep = [&](int64_t n) { std::fill(held.begin() + lo, held.begin() + hi, n); };
+            keep(n_expert);   // (every one: no stage, so it may fit where a few less do not)
+            if (fits()) return;
+            const int64_t n = most_cells(1, n_expert, [&](int64_t k) {
+                keep(k);
+                return fits();
+            });
+            keep(n);
+        };
+        most(0, nl, [&] { return !ends_at(fixed, cells).empty(); });
+        const std::vector<int> ends = ends_at(fixed, cells);
+        for (size_t s = 0; s < ends.size(); ++s)
+            most(s == 0 ? 0 : ends[s - 1], ends[s], [&] {
+                const int o = overflow(ends, cells);
+                return o < 0 || o > (int) s;
+            });
+        placed = ends;
     }
 };
 

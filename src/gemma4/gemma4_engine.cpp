@@ -34,7 +34,7 @@ bool mmq_takes(const Model& m) {
     for (const Layer& L : m.layers) {
         for (const Mat* w : L.mats())
             if (!ok(*w)) return false;
-        if (L.experts != nullptr && L.gl.gu_type != lamina::GgmlType::BF16 &&   // (BF16's: experts_gemm)
+        if (L.router != nullptr && L.gl.gu_type != lamina::GgmlType::BF16 &&   // (BF16's: experts_gemm)
             !(MMQ::supported(L.gl.gu_type) && MMQ::supported(L.gl.d_type) &&
               MMQ::fits(L.gl.gu_type, 2 * m.g.n_ff_exp) && MMQ::fits(L.gl.d_type, m.g.n_embd)))
             return false;
@@ -167,14 +167,6 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_ma
 namespace {
 
 /// Each card's stream and its buffers of a fixed size; the head's on the last
-/// The widest blob of stage s's layers that keep their experts in RAM (0: none)
-uint64_t ram_blob(const Model& m, int s) {
-    uint64_t widest = 0;
-    for (int64_t l = m.stage_begin(s); l < m.stage_end[(size_t) s]; ++l)
-        if (m.layers[(size_t) l].in_ram) widest = std::max<uint64_t>(widest, m.layers[(size_t) l].stride);
-    return widest;
-}
-
 void card_buffers(Engine& e, const Widths& w) {
     const Geometry& g = e.m->g;
     const int S = e.n_cards();
@@ -183,6 +175,7 @@ void card_buffers(Engine& e, const Widths& w) {
         e.st = lamina::core::stream_new();
         if (S > 1) CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
         e.pr.window = kMaxT;
+        e.pr.steady = S == 1 && !e.ram.on();
         e.pr.use_mmq = e.use_mmq;
         CK(lamina::core::dmalloc(&e.pr.xil, K::native_q8_1_il_bytes((int) w.in, kMaxT)));
         e.pick = dzero<int32_t>(kMaxT);
@@ -194,10 +187,6 @@ void card_buffers(Engine& e, const Widths& w) {
         if (g.moe()) {
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
-            if (const uint64_t b = ram_stage_bytes(g, ram_blob(*e.m, s)); b > 0) {
-                e.ram_stage = dzero<uint8_t>((size_t) b);
-                e.staged = dzero<unsigned long long>((size_t) window_blobs(g));
-            }
         }
         if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {
@@ -206,9 +195,23 @@ void card_buffers(Engine& e, const Widths& w) {
             e.rcur = dzero<int32_t>((size_t) E);
             e.rbounds = dzero<int32_t>((size_t) E + 1);
             e.rmax = dzero<int32_t>(1);
+            e.rrel = dzero<int32_t>((size_t) E + 1);
             CK(lamina::core::hmalloc(&e.hroute, ((size_t) E + 2) * sizeof(int32_t), cudaHostAllocDefault));
         }
     });
+}
+
+/// The layers' experts in RAM: what they take on each card and in RAM
+void ram_experts(Engine& e) {
+    const Model& m = *e.m;
+    for (size_t li = 0; li < m.layers.size(); ++li)
+        if (m.layers[li].ex.split()) e.ram.add((int) li, m.stage_of((int64_t) li), m.layers[li].ex, m.layers[li].gl);
+    if (!e.ram.on()) return;
+    std::vector<cudaStream_t> streams;
+    e.each_card([&](int) { streams.push_back(e.st); });
+    lamina::core::RamOptions o = e.ram_opt;
+    o.stream = o.stream && !e.bf16_experts;   // (as the plan)
+    e.ram.start(o, m.stage_dev, streams, (int) m.g.n_embd, (int) m.g.top_k, kMaxT);
 }
 
 /// Each card's context bytes: its full layers' K and V and the decode attention's partials a chunk of kChunkCells
@@ -310,9 +313,10 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
     each_card([&](int) { use_mmq = use_mmq && mmq_takes(*m); });   // (MMQ's tiles are each card's)
     float_mats = has_float_matrix(*m);
     bf16_experts = std::any_of(m->layers.begin(), m->layers.end(),
-                               [](const Layer& L) { return L.experts && L.gl.gu_type == lamina::GgmlType::BF16; });
+                               [](const Layer& L) { return L.router && L.gl.gu_type == lamina::GgmlType::BF16; });
     const Widths w = widths(*m);
     card_buffers(*this, w);
+    ram_experts(*this);
     const ContextBytes cb = context_bytes(*this);
     // a prompt chunk's rows double up to prefill_max while each card's VRAM above its reserve still holds the whole
     // context (--max-context's, else the trained) beside their buffers: on cards the context leaves room on
@@ -416,6 +420,7 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
     int64_t done = 0;
     img_held = false;
     split_embd.ahead = false;
+    ram.begin_feed((n + tmax - 1) / tmax);
     while (done < n) {
         const int T = chunk_rows(pos, n - done);
         stage_pictures(T);
@@ -427,6 +432,7 @@ int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(in
     }
     each_card([&](int) { map_on = false; });   // (the decode's forwards are text)
     CK(cudaStreamSynchronize(st));             // (the last card's done after the others': the read's time counts them)
+    ram.end_feed();
     return done;
 }
 
@@ -481,6 +487,7 @@ std::vector<int32_t> Engine::draft(int32_t tok_x, int n) {
 void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
+    ram.kept(n);
     CK(cudaMemcpyAsync(hlast, hfin + (size_t) (n - 1) * m->g.n_embd, (size_t) m->g.n_embd * sizeof(float),
                        cudaMemcpyDeviceToDevice, st));
 }

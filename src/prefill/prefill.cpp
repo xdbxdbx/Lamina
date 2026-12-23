@@ -6,6 +6,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/layout.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/poll_wait.hpp"
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/kv_q4.hpp"
@@ -416,7 +417,7 @@ bool Prefill::set_marks(std::vector<std::pair<int64_t, void*>> marks) {
 }
 bool Prefill::checkpoint_wait() {
     Impl& m = *impl_;
-    const bool ok = !m.ck_failed && cudaStreamSynchronize(m.ck_s) == cudaSuccess;
+    const bool ok = !m.ck_failed && core::wait_stream(m.ck_s) == cudaSuccess;
     m.ck_host = nullptr;
     m.ck_pos = -1;
     m.marks.clear();
@@ -703,7 +704,7 @@ bool Prefill::ChunkRun::run() {
     }
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+    if (core::wait_stream(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -1193,7 +1194,7 @@ bool Prefill::ChunkRun::routing_wait() {
         if (streamer->prefetch_left() && streamer->prefetch_pending() < 2) {
             if (!streamer->prefetch_next(err)) return false;
         } else {
-            std::this_thread::yield();
+            core::poll_pause();
         }
     }
     // a local runner in a later pipeline stage has all of its copies ahead out before its experts are queued:
@@ -1203,7 +1204,7 @@ bool Prefill::ChunkRun::routing_wait() {
         if (streamer->prefetch_pending() < 2) {
             if (!streamer->prefetch_next(err)) return false;
         } else {
-            std::this_thread::yield();
+            core::poll_pause();
         }
     }
     return paced_ok;
@@ -1226,7 +1227,7 @@ void Prefill::ChunkRun::stage_inputs() {
 
 // ---- the layer's routing on the host: the (token, k) entries grouped by expert, this GPU's counts (routed())
 bool Prefill::ChunkRun::group(int64_t l) {
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+    if (core::wait_stream(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -1324,7 +1325,7 @@ bool Prefill::ChunkRun::run_experts(int64_t l) {
     if (!m.local.run_layer(l, T, 0, T, m.local_pass, SUB, b.mixed_h, b.bo_moe, err)) return false;
     for (stage_inputs(); k_in < n_sub && in_err == cudaSuccess; stage_inputs()) {
         if (!pass0 && k_in >= sub0 && !run_pass0()) return false;
-        std::this_thread::yield();
+        core::poll_pause();
     }
     if (in_err != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(in_err);
@@ -1535,7 +1536,7 @@ void Prefill::ChunkRun::pace() {
                 return;
             }
         } else {
-            std::this_thread::yield();
+            core::poll_pause();
         }
     }
 }

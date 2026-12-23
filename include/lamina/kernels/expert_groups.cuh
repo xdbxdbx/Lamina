@@ -5,9 +5,8 @@
 // scan one (n_ent <= 128, n_expert <= 512).  HY: only the entries whose expert holds a VRAM slot (slot_of[x] >= 0),
 // the group's blob at blobs + slot * blob; else every entry, the blob at blobs + x * blob.  With them, the two copies
 // the paths share: the CPU pool's rows into the entries' rows, and picture rows into a chunk's embeddings; and the
-// qwen35 path's and Gemma 4's sort of a prompt chunk's entries for MMQ's expert tiles (sort_entries); a window's
-// groups' blobs in RAM into a card's stage (stage_blobs: Gemma 4's and Mistral 5 Nano's experts kept in RAM).  Integer
-// work and copies alone: each file's copy of them (an unnamed namespace) is the same in either compile mode.
+// qwen35 path's, Gemma 4's and NemoChonk's sort of a prompt chunk's entries for MMQ's expert tiles (sort_entries).
+// Integer work and copies alone: each file's copy of them (an unnamed namespace) is the same in either compile mode.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -170,8 +169,8 @@ group_scan(const int32_t* ids, int n_ent, int K_, int n_expert, const int32_t* s
 
 /// MMQ's sort, a prompt chunk's routed entries by expert: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row
 /// r holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r], and inv[e] is entry e's row
-/// (where its down product lands).  The order inside an expert is the atomics' (no output depends on it: every row's
-/// products are its own).  cnt / cur: n_expert ints of scratch.
+/// (where its down product lands).  An expert's rows lie in the entries' order: a row's place decides how MMQ splits
+/// its sums over blocks, so the last bits of its product too.  cnt / cur: n_expert ints of scratch.
 __global__ void sort_count(const int32_t* ids, int n_ent, int32_t* cnt) {
     const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
     if (e < n_ent) atomicAdd(&cnt[ids[e]], 1);
@@ -188,16 +187,53 @@ __global__ void sort_scan(const int32_t* cnt, int n_expert, int32_t* bounds, int
     bounds[n_expert] = pos;
     *max_rows = mx;
 }
-__global__ void sort_scatter(const int32_t* ids, int n_ent, int K_, int32_t* cur, int32_t* dst, int32_t* src,
-                             int32_t* inv) {
+__global__ void sort_scatter(const int32_t* ids, int n_ent, int32_t* cur, int32_t* list) {
     const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (e >= n_ent) return;
-    const int r = atomicAdd(&cur[ids[e]], 1);
-    dst[r] = e;
-    src[r] = e / K_;
-    inv[e] = r;
+    if (e < n_ent) list[atomicAdd(&cur[ids[e]], 1)] = e;   // (in the order the threads come)
 }
 constexpr int kSortThreads = 256;
+constexpr int kSortWords = 1024;   // sort_order's bits, a word of 32 entries
+/// A block an expert: its entries (from sort_scatter in `src`) as bits, kSortWords of them at a time, and those written
+/// back in their order
+__global__ void sort_order(const int32_t* bounds, int n_ent, int K_, int32_t* dst, int32_t* src, int32_t* inv) {
+    __shared__ uint32_t bits[kSortWords];
+    __shared__ int before[kSortWords];   // the rows before each word's
+    const int lo = bounds[blockIdx.x], n = bounds[blockIdx.x + 1] - lo, tid = threadIdx.x;
+    if (n == 0) return;
+    int row = lo;
+    for (int first = 0; first < n_ent; first += 32 * kSortWords) {
+        const int words = min(kSortWords, (n_ent - first + 31) / 32);
+        for (int w = tid; w < words; w += blockDim.x) bits[w] = 0;
+        __syncthreads();
+        for (int i = tid; i < n; i += blockDim.x) {
+            const int e = src[lo + i] - first;
+            if (e >= 0 && e < 32 * kSortWords) atomicOr(&bits[e >> 5], 1u << (e & 31));
+        }
+        __syncthreads();
+        for (int w0 = 0; w0 < words; w0 += 32) {   // (every warp the same sums, the first one's kept)
+            const int w = w0 + (tid & 31), own = w < words ? __popc(bits[w]) : 0;
+            int s = own;
+#pragma unroll
+            for (int d = 1; d < 32; d <<= 1) {
+                const int up = __shfl_up_sync(0xffffffffu, s, d);
+                if ((tid & 31) >= d) s += up;
+            }
+            if (tid < 32 && w < words) before[w] = row + s - own;
+            row += __shfl_sync(0xffffffffu, s, 31);
+        }
+        __syncthreads();
+        for (int w = tid; w < words; w += blockDim.x) {
+            int r = before[w];
+            for (uint32_t b = bits[w]; b != 0; b &= b - 1, ++r) {
+                const int e = first + 32 * w + __ffs(b) - 1;
+                dst[r] = e;
+                inv[e] = r;
+            }
+        }
+        __syncthreads();
+    }
+    for (int r = lo + tid; r < lo + n; r += blockDim.x) src[r] = dst[r] / K_;
+}
 /// The sort on `st` (the counts zeroed first), the bounds and the most rows an expert has left on the device; the
 /// memset's error
 inline cudaError_t sort_entries(const int32_t* ids, int n_ent, int K_, int n_expert, int32_t* cnt, int32_t* cur,
@@ -208,47 +244,9 @@ inline cudaError_t sort_entries(const int32_t* ids, int n_ent, int K_, int n_exp
     const unsigned blocks = (unsigned) ((n_ent + kSortThreads - 1) / kSortThreads);
     sort_count<<<blocks, kSortThreads, 0, st>>>(ids, n_ent, cnt);
     sort_scan<<<1, 32, 0, st>>>(cnt, n_expert, bounds, cur, max_rows);
-    sort_scatter<<<blocks, kSortThreads, 0, st>>>(ids, n_ent, K_, cur, dst, src, inv);
+    sort_scatter<<<blocks, kSortThreads, 0, st>>>(ids, n_ent, cur, src);
+    sort_order<<<n_expert, kSortThreads, 0, st>>>(bounds, n_ent, K_, dst, src, inv);
     return cudaSuccess;
-}
-
-// stage_blobs: a copy by a few blocks, each thread's next loads issued before its stores (an RTX 5070 Ti's x16 link
-// read 41-42 GB/s from 2-4 blocks, 30 from the whole card's; a window's scattered blobs ~31 at any grid)
-constexpr int kStageBlobBlocks = 2;
-constexpr int kStageBlobThreads = 1024;
-constexpr int kStageBlobLoads = 4;   // a thread's 16-byte loads in flight
-
-/// A window's expert blobs in RAM (grp_ptr's, mapped) into the card's stage, back to back: group g's `per` 16-byte
-/// pieces at stage + g per, its address there in staged[g]; each block a contiguous share of them
-__global__ void __launch_bounds__(kStageBlobThreads) stage_blobs(const unsigned long long* grp_ptr,
-                                                                 const int32_t* n_groups, uint32_t per, int4* stage,
-                                                                 unsigned long long* staged) {
-    const uint32_t ng = (uint32_t) *n_groups, total = ng * per;
-    if (blockIdx.x == 0)
-        for (uint32_t g = threadIdx.x; g < ng; g += blockDim.x)
-            staged[g] = (unsigned long long) (stage + (size_t) g * per);
-    const uint32_t lo = (uint32_t) ((uint64_t) total * blockIdx.x / gridDim.x),
-                   hi = (uint32_t) ((uint64_t) total * (blockIdx.x + 1) / gridDim.x);
-    const uint32_t span = blockDim.x * kStageBlobLoads;
-    const auto piece = [&](uint32_t j) {
-        const uint32_t g = j / per;
-        return reinterpret_cast<const int4*>(grp_ptr[g])[j - g * per];
-    };
-    int4 v[kStageBlobLoads];
-#pragma unroll
-    for (int k = 0; k < kStageBlobLoads; ++k)
-        if (const uint32_t j = lo + k * blockDim.x + threadIdx.x; j < hi) v[k] = piece(j);
-    for (uint32_t i = lo; i < hi; i += span) {
-        int4 w[kStageBlobLoads];
-#pragma unroll
-        for (int k = 0; k < kStageBlobLoads; ++k)
-            if (const uint32_t j = i + span + k * blockDim.x + threadIdx.x; j < hi) w[k] = piece(j);
-#pragma unroll
-        for (int k = 0; k < kStageBlobLoads; ++k) {
-            if (const uint32_t j = i + k * blockDim.x + threadIdx.x; j < hi) stage[j] = v[k];
-            v[k] = w[k];
-        }
-    }
 }
 
 /// The CPU pool's rows into the entries' rows: parts[e] = cpu[e] where miss[e].  A block per entry.

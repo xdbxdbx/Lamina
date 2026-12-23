@@ -140,11 +140,14 @@ uint64_t SequenceCache::drop_ahead(const std::function<bool(uint64_t freed)>& ov
     uint64_t freed = 0;
     auto& e = parked_.entries();
     // (the park's order: the least recently used first)
-    for (auto it = e.rbegin(); it != e.rend() && over(freed); ++it)
-        if (it->kv && it->file) {
+    for (auto it = e.rbegin(); it != e.rend() && over(freed); ++it) {
+        const bool disk_ckpt = std::any_of(it->ckpts.begin(), it->ckpts.end(),
+                                           [](const Ckpt& c) { return c.host == nullptr; });
+        if (it->kv && it->file && !disk_ckpt) {
             freed += disk_->bytes(*it->file);
             it->file.reset();
         }
+    }
     return freed;
 }
 

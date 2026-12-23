@@ -139,7 +139,6 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                                {"arena-place", &o.arena_place, false},
                                {"file-cache", &o.no_file_cache, true},
                                {"prefill-borrow", &o.no_prefill_borrow, true},
-                               {"prompt-offload", &o.no_prompt_offload, true},
                                {"warmup", &o.no_warmup, true},
                                {"tier-adapt", &o.no_second_gpu_adapt, true},
                                {"second-gpu-adapt", &o.no_second_gpu_adapt, true},
@@ -171,6 +170,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                         hit = true;
                     }
                 if (hit) continue;
+                if (a == "--prompt-offload" || a == "--no-prompt-offload") {   // (neither: by the links)
+                    o.prompt_offload = no ? Options::PromptOffload::Main : Options::PromptOffload::Tier;
+                    continue;
+                }
             }
             if (a == "--gpu") {   // a card: the first runs the model, the others are the tiers
                 lamina::program::GpuCard card;

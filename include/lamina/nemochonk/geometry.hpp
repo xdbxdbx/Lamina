@@ -32,6 +32,7 @@ inline constexpr float kReluClamp = 16.0f;
 inline constexpr float kL2Eps = 1e-6f;
 /// The MTP block's drafts a step by default (--drafts-per-step: 2 was the fastest, thinking and editing alike)
 inline constexpr int kDraftsPerStep = 2;
+inline constexpr int kRamDraftsPerStep = 1;   // with experts in RAM: a draft's rows use others of them
 
 struct Geometry {
     int64_t n_layers = 0;   ///< the trunk (block_count - nextn_predict_layers)
