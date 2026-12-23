@@ -53,6 +53,8 @@ public:
     DecodeRound(const DecodeRound&) = delete;
     DecodeRound& operator=(const DecodeRound&) = delete;
 
+    /// The drafter of the session the next decode runs in (the constructor's until then)
+    void set_drafter(lamina::core::Drafter& drafter);
     /// The decode from position `p0`, its first window's token `x0`, up to `max_out` tokens
     void begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r);
     /// One window: Go, or why the decode ends (Failed: `fail`, `err` said)
@@ -83,7 +85,7 @@ private:
     bool is_eos(int64_t id) const;
 
     lamina::core::Verifier& ver_;
-    lamina::core::Drafter* const drafter_;
+    lamina::core::Drafter* drafter_;   // the decode's session's (set_drafter)
     Drive& drive_;
     lamina::spec::SuffixDrafter& lookup_;
     int64_t& rounds_;

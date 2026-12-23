@@ -77,6 +77,7 @@ bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 struct ElasticPool {
     VmmRange range;
+    int owner = -1;   // the session it was made for: -1 the engine's own, else a lane
     // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' two
     // rows past the last block's: the score kernels' width, max_blocks)
     std::vector<uint64_t> off, per_page, extra;
@@ -207,19 +208,21 @@ void carve_prompt_state(Bump& b, const QsaShapes& s, int64_t max_cells, int64_t 
 
 /// The elastic K/V of a state: its arrays, then the indexer's pooled keys (a row per idx_block cells, and two past the
 /// last), each at a chunk boundary of the state's own range, the first cells mapped
-bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st) {
+bool elastic_kv(const QsaShapes& s, int64_t pages, QsaState& st, KvOwner owner) {
     if (s.page_size % s.idx_block != 0) {
         std::fprintf(stderr, "lamina: the elastic K/V needs whole indexer blocks in a page\n");
         return false;
     }
     auto pool = std::make_unique<ElasticPool>();
+    pool->owner = owner.session;
     pool->n_pages = pages;
     pool->page_size = s.page_size;
     for (const uint64_t row : kv_row_bytes(st.kv, (uint64_t) s.head_dim))
         pool->add((uint64_t) s.n_head_kv * s.page_size * row);
     const uint64_t key = (uint64_t) s.idx_dim * 4;
     pool->add((uint64_t) (s.page_size / s.idx_block) * key, 2 * key);
-    if (!pool->range.reserve(pool->bytes()) || !pool_grow(*pool, g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
+    if (!pool->range.reserve(pool->bytes()) ||
+        !pool_grow(*pool, owner.init_cells > 0 ? owner.init_cells : g_kv_elastic_init, [] { return (VmmChunk) 0; })) {
         std::fprintf(stderr, "lamina: the elastic K/V could not reserve or map its pools\n");
         return false;
     }
@@ -252,14 +255,20 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells) {
     if (init_cells > 0) g_kv_elastic_init = init_cells;
 }
 bool qsa_kv_elastic() { return g_kv_elastic; }
-int64_t qsa_kv_elastic_cells() {
+int64_t qsa_kv_elastic_init() { return g_kv_elastic_init; }
+namespace {
+bool owned_by(const ElasticPool& p, int owner) { return owner == kKvEveryOwner || p.owner == owner; }
+}   // namespace
+int64_t qsa_kv_elastic_cells(int owner) {
     int64_t cells = std::numeric_limits<int64_t>::max();
-    for (const auto& p : g_pools) cells = std::min<int64_t>(cells, pool_pages_mapped(*p) * p->page_size);
+    for (const auto& p : g_pools)
+        if (owned_by(*p, owner)) cells = std::min<int64_t>(cells, pool_pages_mapped(*p) * p->page_size);
     return cells;
 }
-int64_t qsa_kv_elastic_need(int64_t cells) {
+int64_t qsa_kv_elastic_need(int64_t cells, int owner) {
     int64_t n = 0;
     for (const auto& p : g_pools) {
+        if (!owned_by(*p, owner)) continue;
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const ElasticPool::Span span = p->span(a, pages);
@@ -268,14 +277,38 @@ int64_t qsa_kv_elastic_need(int64_t cells) {
     }
     return n;
 }
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take) {
+int64_t qsa_kv_elastic_chunks(int64_t cells, int owner) {
+    int64_t n = 0;
+    for (const auto& p : g_pools) {
+        if (!owned_by(*p, owner)) continue;
+        const int64_t pages = pool_pages(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const ElasticPool::Span span = p->span(a, pages);
+            n += span.need - span.first;
+        }
+    }
+    return n;
+}
+int64_t qsa_kv_elastic_chunks_for(int64_t cells, int owner) {
+    int64_t n = 0;
+    for (const auto& p : g_pools) {
+        if (!owned_by(*p, owner)) continue;
+        const int64_t pages = std::max<int64_t>((cells + p->page_size - 1) / p->page_size, 1);   // (no context's cap)
+        const uint64_t G = vmm_granularity();
+        for (size_t a = 0; a < p->off.size(); ++a)
+            n += (int64_t) (((uint64_t) pages * p->per_page[a] + p->extra[a] + G - 1) / G);
+    }
+    return n;
+}
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner) {
     for (auto& p : g_pools)
-        if (!pool_grow(*p, cells, take)) return false;
+        if (owned_by(*p, owner) && !pool_grow(*p, cells, take)) return false;
     return cudaDeviceSynchronize() == cudaSuccess;
 }
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give) {
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int owner) {
     int64_t n = 0;
     for (auto& p : g_pools) {
+        if (!owned_by(*p, owner)) continue;
         const int64_t pages = pool_pages(*p, cells);
         for (size_t a = 0; a < p->off.size(); ++a) {
             const ElasticPool::Span span = p->span(a, pages);
@@ -288,9 +321,10 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
     }
     return n;
 }
-uint64_t qsa_kv_elastic_mapped_bytes() {
+uint64_t qsa_kv_elastic_mapped_bytes(int owner) {
     uint64_t n = 0;
-    for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * vmm_granularity();
+    for (const auto& p : g_pools)
+        if (owned_by(*p, owner)) n += (uint64_t) p->range.mapped_count() * vmm_granularity();
     return n;
 }
 uint64_t qsa_kv_elastic_full_bytes() {
@@ -307,7 +341,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv)
     carve_state(count, qsa_shapes(g), max_cells, st);
     return count.used;
 }
-uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvFormat kv) {
+uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st, KvFormat kv,
+                        KvOwner owner) {
     const QsaShapes s = qsa_shapes(g);
     const int64_t pages = kv_pages(max_cells, s);
     st = QsaState{};
@@ -317,7 +352,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     Bump b;
     b.base = (uint8_t*) base;
     carve_state(b, s, max_cells, st);
-    if (g_kv_elastic && !elastic_kv(s, pages, st)) return 0;
+    if (g_kv_elastic && !elastic_kv(s, pages, st, owner)) return 0;
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
     // not page at all wants.  A real allocator re-points it; only the appends and the readers resolve rows through it.
     return write_page_table(st.page_table, pages, 0, nullptr) ? b.used : 0;
@@ -375,6 +410,36 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     if (st.idx_tail == nullptr) return;   // (a prompt state without the indexer)
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
+}
+
+bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
+                          void* stream) {
+    // [page][kv_head][page_size] rows with identity page tables: the whole pages that hold the cells, one range of each
+    // array; the indexer's tail and spare key whole, its pooled rows of those pages and the two past them
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (dst.kv != src.kv || dst.max_cells != src.max_cells || cells < 0 || cells > src.max_cells) return false;
+    const int64_t pages = std::min<int64_t>(kv_pages(std::max<int64_t>(cells, 1), s), src.n_pages);
+    const std::vector<KvArray> a = qsa_kv_arrays(src, g), b = qsa_kv_arrays(dst, g);
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (cudaMemcpyAsync(b[i].data, a[i].data,
+                            (size_t) ((uint64_t) pages * s.n_head_kv * s.page_size * a[i].row_bytes),
+                            cudaMemcpyDeviceToDevice, cs) != cudaSuccess)
+            return false;
+    const uint64_t key = (uint64_t) s.idx_dim * sizeof(float);
+    if (src.idx_tail != nullptr && dst.idx_tail != nullptr &&
+        (cudaMemcpyAsync(dst.idx_tail, src.idx_tail, (size_t) ((s.idx_block - 1) * key), cudaMemcpyDeviceToDevice,
+                         cs) != cudaSuccess ||
+         cudaMemcpyAsync(dst.idx_dead, src.idx_dead, (size_t) key, cudaMemcpyDeviceToDevice, cs) != cudaSuccess))
+        return false;
+    if (src.idx_pooled != nullptr && dst.idx_pooled != nullptr) {
+        const int64_t rows = std::min<int64_t>(pages * s.page_size / s.idx_block + 2, src.max_cells / s.idx_block + 2);
+        if (cudaMemcpyAsync(dst.idx_pooled, src.idx_pooled, (size_t) ((uint64_t) rows * key), cudaMemcpyDeviceToDevice,
+                            cs) != cudaSuccess)
+            return false;
+    }
+    return true;
 }
 
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream) {

@@ -13,10 +13,11 @@ namespace lamina::kernels {
 // native_gr_rms_norm_weighted_repeat (native_gr_norm.hpp) at one gamma row, then native_rope_apply_tokens (64 rotated
 // columns) on its output, in one launch and bitwise both: n_rows rows of n_cols (128 or 256) read at input + r *
 // in_stride, written contiguously to output; row r's position is positions[(r / heads) * pos_stride + r % heads].
-// output == input needs in_stride == n_cols.
+// output == input needs in_stride == n_cols.  `mrope`: the positions table (mrope.hpp) a session's cells rotate by,
+// where it is not the process's (null: mrope_table()).
 void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float* gamma, float* output, int n_cols,
                                  int n_rows, float epsilon, int n_rot, const RopeScaling& scaling, const int* positions,
-                                 int heads, int pos_stride, void* stream);
+                                 int heads, int pos_stride, void* stream, const int32_t* mrope = nullptr);
 
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).

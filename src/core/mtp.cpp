@@ -213,17 +213,17 @@ MtpDrafter::~MtpDrafter() {
 
 const float* MtpDrafter::f32(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kF32) return (const float*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kF32) return (const float*) (wsrc_->dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const uint16_t* MtpDrafter::bf16(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kBf16) return (const uint16_t*) (dense_.as<uint8_t>() + t.off);
+        if (t.name == name && t.kind == kBf16) return (const uint16_t*) (wsrc_->dense_.as<uint8_t>() + t.off);
     return nullptr;
 }
 const void* MtpDrafter::q8(const char* name) const {
     for (const auto& t : tensors_)
-        if (t.name == name && t.kind == kQ8_0) return dense_.as<uint8_t>() + t.off;
+        if (t.name == name && t.kind == kQ8_0) return wsrc_->dense_.as<uint8_t>() + t.off;
     return nullptr;
 }
 
@@ -272,7 +272,7 @@ bool MtpDrafter::load_weights(const std::string& path, uint64_t& dense_bytes, st
 }
 
 // The layer's own K/V (dense attention: no indexer state is read), FP16 or INT8 (qsa_draft_kv_format), zeroed
-bool MtpDrafter::make_state(std::string& err) {
+bool MtpDrafter::make_state(std::string& err, KvOwner owner) {
     const ModelGeometry& g = *g_;
     const int64_t max_cells = ss_->qsa_states[0].max_cells;
     const uint64_t sb = qsa_state_bytes(g, max_cells, qsa_draft_kv_format());
@@ -280,7 +280,7 @@ bool MtpDrafter::make_state(std::string& err) {
         err = "mtp: the K/V state does not fit";
         return false;
     }
-    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format()) == 0) {
+    if (qsa_state_init(g, max_cells, state_arena_.get(), st_, qsa_draft_kv_format(), owner) == 0) {
         err = "mtp: state init failed";
         return false;
     }
@@ -819,11 +819,63 @@ bool MtpDrafter::load_folder(const std::string& dir, const ModelGeometry& g, uin
     return true;
 }
 
+bool MtpDrafter::load_lane(const MtpDrafter& from, SessionState& ss, KvOwner owner, const int32_t* positions,
+                           std::string& err) {
+    if (from.g_ == nullptr || from.dense_ == nullptr || from.experts_ == nullptr || from.wsrc_ != &from) {
+        err = "mtp: a lane's drafter needs the loaded draft layer";
+        return false;
+    }
+    g_ = from.g_;
+    ss_ = &ss;
+    max_t_ = from.max_t_;
+    wsrc_ = &from;
+    tensors_ = from.tensors_;
+    blob_ = from.blob_;
+    nat_ = from.nat_;
+    positions_ = positions;
+    if (!make_state(err, owner) || !make_buffers(from.window_, err)) return false;
+    if (!cs_.create(cudaStreamNonBlocking) || !side_.create(cudaStreamNonBlocking) ||
+        !sh_fork_.create(cudaEventDisableTiming) || !sh_join_.create(cudaEventDisableTiming)) {
+        err = "mtp: streams";
+        return false;
+    }
+    return true;
+}
+
+bool MtpDrafter::bind_lane(float* rows, std::string& err) {
+    const MtpDrafter& w = *wsrc_;
+    if (&w == this || w.head_ == nullptr) {
+        err = "mtp: a lane's drafter binds after the draft layer's own bind";
+        return false;
+    }
+    embed_ = w.embed_;
+    head_ = w.head_;
+    n_vocab_ = w.n_vocab_;
+    n_dvocab_ = w.n_dvocab_;
+    own_rows(rows);
+    src_rows_ = w.src_rows_;
+    if (w.proxy_ != nullptr && proxy_scratch_ == nullptr) {   // the 2-bit copy's scratch is a round's own
+        const size_t sb = lamina::kernels::draft_proxy_scratch_bytes(n_dvocab_);
+        if (!proxy_scratch_.alloc(sb) || cudaMemset(proxy_scratch_, 0, sb) != cudaSuccess) {
+            err = "mtp: a lane's draft head scratch does not fit";
+            return false;
+        }
+        vram_ += sb;
+    }
+    if (w.proxy_ == nullptr && head_logits_ == nullptr &&
+        !head_logits_.alloc((size_t) kRestRows * (size_t) n_vocab_ * sizeof(float))) {
+        err = "mtp: a lane's draft logits do not fit";
+        return false;
+    }
+    return true;
+}
+
 bool MtpDrafter::bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
                       std::string& err) {
     embed_ = &embed;
     head_ = head;
     window_R_ = window_R;
+    src_rows_ = window_R;
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) {
         err = "mtp: output.weight is missing";
@@ -958,7 +1010,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     native_mmvq(GgmlType::Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
     // the keys' norm and rope, the T tokens' heads in one launch (token t's positions at pos + t * NH)
     native_qsa_norm_rope_tokens(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) HD, (int) (T * NKV), EPS,
-                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs);
+                                (int) qsa_shapes(g).n_rot, rope_scaling(), pos, (int) NKV, (int) NH, cs, positions_);
     qsa_kv_append_steps(st_, g, step, kStepCount, kcur_, vcur_, T, cs);
     return true;
 }
@@ -978,7 +1030,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     // the queries out of the projection's rows (a head's queries, then its gate logits), normed and rotated in one
     // launch
     native_qsa_norm_rope_tokens(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) HD, (int) (T * NH),
-                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs);
+                                EPS, (int) s.n_rot, rope_scaling(), pos, (int) NH, (int) NH, cs, positions_);
     const QsaAttnPools pools = qsa_attn_pools(st_);
     if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
     qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn32_, T, cs, qfull_);
@@ -1029,8 +1081,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     ra.n_expert = (int) g.n_expert;
     ra.k = (int) K;
     verify_router(ra, cs);
-    moe_group_resident(ids_, (int) (T * K), (int) K, experts_.as<uint8_t>(), (int64_t) blob_, grp_ptr_, grp_start_,
-                       grp_counts_, hit_dst_, hit_slot_, cs);
+    moe_group_resident(ids_, (int) (T * K), (int) K, wsrc_->experts_.as<uint8_t>(), (int64_t) blob_, grp_ptr_,
+                       grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
     if (nat_.gu_type >= 0) {
         native_expert_grouped(nat_, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K,
                               (int64_t) T * K, nat_xq_, (int64_t) (N / 32) * kQ8_1Bytes, hit_scratch_, parts_, cs);
@@ -1054,17 +1106,18 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-    const bool sub = dhead_ != nullptr;
+    const MtpDrafter& w = *wsrc_;   // the draft head's rows and their copy: the weights' owner's
+    const bool sub = w.dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-    if (proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
-        draft_proxy_top1(head_->type(), proxy_.as<uint8_t>(), dhead_.as<uint8_t>(), xq_, nv, dvocab_.as<int32_t>(),
-                         out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
+    if (w.proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
+        draft_proxy_top1(head_->type(), w.proxy_.as<uint8_t>(), w.dhead_.as<uint8_t>(), xq_, nv,
+                         w.dvocab_.as<int32_t>(), out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
     } else {
         float* logits = head_logits_.as<float>();
-        native_mmvq(head_->type(), sub ? dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
+        native_mmvq(head_->type(), sub ? w.dhead_.get() : head_->weights(), xq_, logits, (int) N, (int) nv, T, cs);
         argmax_rows(logits, T, (int) nv, arg_scratch_, out_ids_, cs);
         row_top_prob_split(logits, T, (int) nv, out_ids_, probs_, top_scratch_, cs);
-        if (sub) map_ids(out_ids_, dvocab_.as<int32_t>(), T, cs);
+        if (sub) map_ids(out_ids_, w.dvocab_.as<int32_t>(), T, cs);
     }
     return true;
 }
@@ -1200,12 +1253,30 @@ void MtpDrafter::stage_cell(int row, int64_t cell) {
     for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
 }
 
+bool MtpDrafter::take_rows(const float* rows, int T, std::string& err) {
+    if (rows == nullptr || rows == window_R_) return true;
+    if (own_rows_ == nullptr) {
+        err = "mtp: rows other than the bound ones need own_rows";
+        return false;
+    }
+    const size_t bytes = (size_t) T * (size_t) g_->hc * (size_t) g_->n_embd * sizeof(float);
+    if (cudaMemcpyAsync(own_rows_, rows, bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = std::string("mtp: a window's rows: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
 bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) {
+    return catch_up_from(tokens, p, T, src_rows_, err);
+}
+
+bool MtpDrafter::catch_up_from(const int32_t* tokens, int64_t p, int T, const float* rows, std::string& err) {
     if (T < 1 || T > max_t_) {
         err = "mtp: a catch-up's rows are out of range";
         return false;
     }
-    if (!capture_front(T, err)) return false;
+    if (!capture_front(T, err) || !take_rows(rows, T, err)) return false;
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = tokens[t];
         stage_cell(t, p + t);
@@ -1219,6 +1290,10 @@ bool MtpDrafter::catch_up(const int32_t* tokens, int64_t p, int T, std::string& 
 }
 
 int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string& err) {
+    return draft_from(r, src_rows_, drafts, probs, err);
+}
+
+int MtpDrafter::draft_from(const Round& r, const float* rows, int32_t* drafts, float* probs, std::string& err) {
     const int64_t p = r.p;
     const int a = r.a;
     if (a < 0 || a >= max_t_) {
@@ -1228,7 +1303,7 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     // the accepted rows' K/V and row a's layer: no read reaches a cell past the one being drafted, and the chain or the
     // next round writes the rejected rows' cells first
     const int T = a + 1;
-    if (!capture_round(T, err)) return -1;
+    if (!capture_round(T, err) || !take_rows(rows, T, err)) return -1;
     const Clock::time_point t0 = Clock::now();
     for (int t = 0; t < T; ++t) {
         io_.tok.h[t] = r.tokens[t];

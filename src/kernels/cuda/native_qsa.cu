@@ -103,7 +103,7 @@ void check_launch() {
 
 void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float* gamma, float* output, int n_cols,
                                  int n_rows, float epsilon, int n_rot, const RopeScaling& scaling, const int* positions,
-                                 int heads, int pos_stride, void* stream) {
+                                 int heads, int pos_stride, void* stream, const int32_t* mrope) {
     const auto count = elements(n_cols, n_rows);
     if ((n_cols != 128 && n_cols != 256) || n_rot != 64 || in_stride < n_cols || heads < 1 || pos_stride < heads ||
         !std::isfinite(epsilon) || epsilon < 0.0f || rope_scaling_invalid(scaling) != nullptr || !positions)
@@ -117,12 +117,13 @@ void native_qsa_norm_rope_tokens(const float* input, int in_stride, const float*
                                     "exact input/output alias");
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     if (rope_scaled(scaling))
-        norm_rope<true><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(
-            input, in_stride, gamma, output, n_cols, epsilon, n_rot, positions, mrope_table(), heads, pos_stride, k);
+        norm_rope<true><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(input, in_stride, gamma, output, n_cols, epsilon,
+                                                                       n_rot, positions, table, heads, pos_stride, k);
     else
         norm_rope<false><<<unsigned(n_rows), kNormRopeThreads, 0, st>>>(
-            input, in_stride, gamma, output, n_cols, epsilon, n_rot, positions, mrope_table(), heads, pos_stride, k);
+            input, in_stride, gamma, output, n_cols, epsilon, n_rot, positions, table, heads, pos_stride, k);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output, int n_head, int head_dim,

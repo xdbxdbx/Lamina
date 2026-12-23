@@ -43,6 +43,8 @@ public:
     /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before
     /// capture_all.
     void set_source(const float* rows) { src_ = rows; }
+    /// Without the tensor cores (--window-exact: head_argmax's `tensor_cores`).  Before capture_all.
+    void set_tensor_cores(bool on) { tensor_cores_ = on; }
     /// Every window size's part, with and without the logits' copy, captured and uploaded (Verifier::capture_all): the
     /// instantiates take VRAM, which a start then counts, and no request's window captures one.
     bool capture_all(std::string& err);
@@ -70,8 +72,10 @@ private:
     DeviceBuffer w_;             // the rows' GGUF blocks
     DeviceBuffer mixed_, out_;   // device floats: the input, the logits
     DeviceBuffer xq_, xil_, scratch_;
-    HostAlloc h_in_;                                        // mapped (portable), as the rest: floats
-    const float* src_ = nullptr;                            // set_source's
+    HostAlloc h_in_;               // mapped (portable), as the rest: floats
+    const float* src_ = nullptr;   // set_source's
+    bool tensor_cores_ = true;     // set_tensor_cores'
+
     HostAlloc h_hand_, h_done_;                             // uint32_t counts
     HostAlloc h_idx_;                                       // int32_t
     HostAlloc h_val_, h_logits_;                            // floats

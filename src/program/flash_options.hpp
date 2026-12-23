@@ -216,8 +216,12 @@ struct Options {
     /// drafts than --spec gives the draft layer, the next window verifies up to kVerifyMaxT - 1 of them instead;
     /// 0 = off.
     int spec_lookup = 16;
-    /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup.
-    int max_window() const { return spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec; }
+    /// The verify windows' capacity: --spec, or the kernels' maximum with prompt lookup; with lanes (--serve --batch),
+    /// at least enough rows for one per lane (up to kVerifyMaxT).
+    int max_window() const {
+        const int w = spec_lookup > 0 ? std::max(spec, lamina::kernels::kVerifyMaxT) : spec;
+        return serve && batch > 1 ? std::max(w, std::min(batch, lamina::kernels::kVerifyMaxT)) : w;
+    }
     /// Stop when the model emits an end-of-turn token: --eos-ids, else the model file's (GgufFile::end_ids:
     /// <|endoftext|> and <|im_end|>).
     bool stop_eos = false;
@@ -232,6 +236,24 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --batch N (--slots N; lamina's "parallel"): with --serve, N lanes (2..8), each a session of its own, decode
+    /// their requests together in one verify window; 0 or 1: one request at a time.  --batch-mtp: each lane drafts
+    /// with the draft layer (a drafter of its own: its K/V and buffers), else a lane verifies its token alone.
+    int batch = 0;
+    bool batch_mtp = false;
+    /// --kv-pool-tokens N: with lanes, the elastic K/V's pool (the K/V every session holds together) below its
+    /// default, the room one stream reaches, at one session's cells for N tokens beside the other lanes' least; at
+    /// least one whole --max-context (KvGrow::init).  0: the default.
+    int64_t kv_pool_tokens = 0;
+    /// --batch-read-share F (lamina's parallel_read_share): the lanes' share of the time while a prompt is read beside
+    /// them - after each run of the read the lanes' windows go on until their time is F / (1 - F) of the run's (0: the
+    /// lanes wait for the read)
+    double batch_read_share = 1.0 / 3.0;
+    /// --window-exact (tests): each verify window row's arithmetic that of a window of one, whatever the rows beside
+    /// it - the projections on the dp4a kernels, each query's attention a launch of its own (Verifier::set_exact_rows,
+    /// SplitHead::set_tensor_cores) - for the test that compares a lane's greedy text with its text alone, the
+    /// experts' places fixed too (docs/HOW_IT_WORKS.md, Exactness)
+    bool window_exact = false;
     /// --serve's prompt cache (prompt_cache.hpp's CacheOptions, every path's flags): checkpoints of the sequence state
     /// each conversation keeps in host memory (0 = every request starts from an empty sequence; a request continues
     /// from the longest prefix the session, one of the live conversation's checkpoints or a parked conversation
