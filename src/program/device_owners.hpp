@@ -54,8 +54,8 @@ public:
             if (t.dev == dev) return true;
         return false;
     }
-    /// `host` into every GPU's table (but `skip`'s), landed when it returns: a pageable copy may return before its
-    /// DMA lands, and the rope kernels read the table from non-blocking streams.
+    /// Copies `host` into every GPU's table except `skip`, waiting until the DMA completes so non-blocking rope
+    /// streams never read a partial pageable copy.
     bool upload(const std::vector<int32_t>& host, int skip = -1) const {
         const size_t bytes = host.size() * sizeof(int32_t);
         bool ok = true;

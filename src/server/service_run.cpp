@@ -1376,8 +1376,8 @@ void Service::Generation::run() {
             try {
                 pass();
             } catch (const GpuBusy& b) {
-                // a K/V pool refusal (kv_pool_full or kv_no_vram) of a later pass (a wrap-up, a marker's continuation)
-                // once text has gone out: the reply ends there, short of what was asked, never with an error after its output
+                // If a K/V pool refusal (kv_pool_full or kv_no_vram) hits a follow-up pass (wrap-up or marker
+                // continuation) after text has gone out, end the reply truncated instead of returning an error.
                 if ((b.code != program::proto::kKvPoolFull && b.code != program::proto::kKvNoVram) || n == 0) throw;
                 log_line("the K/V pool refused the reply's next pass after " + std::to_string(n) +
                          " tokens: it ends there, truncated");

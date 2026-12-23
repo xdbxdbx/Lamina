@@ -77,7 +77,7 @@ bool g_kv_elastic = false;
 int64_t g_kv_elastic_init = 16384;
 struct ElasticPool {
     VmmRange range;
-    int owner = -1;   // the session it was made for: -1 the engine's own, else a lane
+    int owner = -1;   // session that owns this state: -1 for the engine's own session, or a lane index
     // each array's offset in the range (whole chunks), bytes per page, and bytes past its pages (the pooled keys' two
     // rows past the last block's: the score kernels' width, max_blocks)
     std::vector<uint64_t> off, per_page, extra;

@@ -1860,8 +1860,8 @@ bool Verifier::WindowRun::lanes_sampled() const {
     return false;
 }
 
-// each sampled lane's rows drawn again with its own sampler: row t of a lane at p0 by Philox(seed, p0 + t), its
-// penalties from its own history rows
+// Redraw each sampled lane's rows with its own sampler: row t at position p0 uses Philox(seed, p0 + t) and reads
+// penalties from its own history rows.
 bool Verifier::WindowRun::sample_lanes() {
     const float* logits = v.shead_ != nullptr ? v.head_full_ : v.head_logits_;
     for (int k = 0; k < lanes_->G; ++k) {
@@ -2136,8 +2136,8 @@ void Verifier::set_lane_sampling(int lane, const lamina::kernels::SamplerParams&
     lane_hist_len_[(size_t) lane] = history_len;
 }
 
-// a lane layout's commit: per lane, the GDN replay of its kept rows, the indexer's tail restored and its kept keys
-// appended again, the PLE history set to its last kept row's snapshot (the lane's words: lane_commit_)
+// Commits a lane layout: for each lane, replays GDN on kept rows, restores the indexer's tail and re-appends kept
+// keys, and updates the PLE history to the last kept row's snapshot (lane_commit_).
 bool Verifier::capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err) {
     const ModelGeometry& g = *g_;
     const WindowDims& d = d_;

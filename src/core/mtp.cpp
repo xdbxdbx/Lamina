@@ -1105,10 +1105,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         fused_gr_read_tokens(a, T, grs_, cs, compiled_shape(g));
     }
     native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
-    const MtpDrafter& w = *wsrc_;   // the draft head's rows and their copy: the weights' owner's
+    const MtpDrafter& w = *wsrc_;   // read the draft head's rows and their copy from the weights owner
     const bool sub = w.dhead_ != nullptr;
     const int64_t nv = sub ? n_dvocab_ : n_vocab_;
-    if (w.proxy_ != nullptr) {   // the draft head's copy finds the row, the rows near it rescored exactly
+    if (w.proxy_ != nullptr) {   // the draft head's copy finds the candidate row, then the kernel rescores nearby rows exactly
         draft_proxy_top1(head_->type(), w.proxy_.as<uint8_t>(), w.dhead_.as<uint8_t>(), xq_, nv,
                          w.dvocab_.as<int32_t>(), out_ids_, probs_, proxy_scratch_, cs, compiled_shape(g));
     } else {

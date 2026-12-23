@@ -14,31 +14,31 @@ inline constexpr int64_t kKvPoolStepTokens = 8192;
 inline constexpr int64_t kKvPoolPromptMarginTokens = 64;
 inline constexpr int64_t kKvPoolLaneMarginTokens = 256;
 
-/// A holder of the pool's chunks: an engine session, what it maps, its least mapping (a page of each array), what its
-/// conversation needs (`least` when it holds none), whether it may give anything (not when it decodes, reads a prompt,
-/// or lends a request its start) and when it was used last (0: never)
+/// One holder of the pool's chunks (an engine session): its mapped chunks, its minimum mapping (one page per array),
+/// the chunks its conversation needs (`least` when empty), whether it is busy (decoding, reading a prompt, or lending
+/// a prefix), and its last-used stamp (0 if never used).
 struct KvHolder {
     int id = -1;
     int64_t mapped = 0, least = 0, keep = 0;
     bool busy = false;
     uint64_t used = 0;
 };
-/// A step of giving way: holder `id` keeps its conversation and gives its chunks past it, or with `whole` its
-/// conversation goes (parked when possible, else dropped) and it is left at its least; `chunks` it frees
+/// One eviction step: if `whole` is false, holder `id` keeps its conversation and releases chunks past it; if `whole`
+/// is true, the engine parks (or drops) its conversation and shrinks it to `least`. `chunks` is the count freed.
 struct KvGive {
     int id = -1;
     bool whole = false;
     int64_t chunks = 0;
 };
-/// What the engine knows of a session (the serve loop's give-way): its chunks mapped, its least, its conversation's
-/// chunks (its least when it holds none), whether it decodes as a lane, when the prompt cache last used it
+/// Session snapshot passed by the serve loop to build KvHolder entries: mapped chunks, minimum mapping, conversation
+/// chunks (`least` when empty), whether it decodes as a lane, and its last-used prompt-cache stamp.
 struct KvSession {
     int64_t mapped = 0, least = 0, conversation = 0;
     bool decodes = false;
     uint64_t used = 0;
 };
-/// The holders the give-way weighs, session s holder s: busy where it decodes or `keep` holds it (bit s: the request
-/// being read there, the session it copies its start from)
+/// Builds KvHolder entries (session s maps to holder s). Marks a holder busy if it is decoding or its bit is set in
+/// `keep` (the request's own session or its prefix lender).
 inline std::vector<KvHolder> kv_pool_holders(const std::vector<KvSession>& sessions, uint64_t keep) {
     std::vector<KvHolder> h;
     for (size_t s = 0; s < sessions.size(); ++s) {
@@ -48,10 +48,9 @@ inline std::vector<KvHolder> kv_pool_holders(const std::vector<KvSession>& sessi
     return h;
 }
 
-/// For a pool that cannot back `need` more chunks: the holders that may give (never `self`) give way, first every
-/// one's chunks past its conversation (which loses nothing), the one used longest ago first, then whole
-/// conversations, the one used longest ago first, until `need` is covered.  When all of them together would not cover
-/// it, nothing gives: false, `out` empty.
+/// Plans how idle holders (never `self`) free `need` more chunks for a full pool. Reclaims surplus chunks beyond each
+/// holder's conversation first (least recently used first), then drops whole conversations (least recently used
+/// first) until `need` is covered. Returns false with `out` empty if all idle holders together cannot cover `need`.
 inline bool kv_pool_give_way(const std::vector<KvHolder>& holders, int64_t need, int self, std::vector<KvGive>& out) {
     out.clear();
     if (need <= 0) return true;
@@ -82,8 +81,7 @@ inline bool kv_pool_give_way(const std::vector<KvHolder>& holders, int64_t need,
     return true;   // (could >= need: not reached)
 }
 
-/// The pool's default bound in chunks: what the K/V pools hold at the start and the room they can still take there -
-/// what one stream can reach.  It holds with lanes; one stream alone never reaches past it.
+/// Default pool bound in chunks: chunks already held plus remaining room, matching what a single stream can reach.
 inline int64_t kv_pool_default(int64_t held, int64_t room) { return held + room; }
 
 /// Effective token count sized for `--kv-pool-tokens N` across `n_lanes` active lanes: adds the prompt margin once
@@ -145,8 +143,8 @@ inline int64_t kv_pool_usable_tokens(int64_t requested_tokens, int64_t max_token
     return best;
 }
 
-/// The pool's bound in chunks: `room`, its default (kv_pool_default), and with --kv-pool-tokens (`cap_chunks` > 0,
-/// kv_pool_cap) the lower of the two
+/// Effective pool bound in chunks: returns `room` (from kv_pool_default) unless `cap_chunks` > 0 (from kv_pool_cap
+/// for --kv-pool-tokens), in which case returns the lower of the two.
 inline int64_t kv_pool_bound(int64_t room, int64_t cap_chunks) {
     return cap_chunks > 0 ? std::min(room, cap_chunks) : room;
 }
@@ -170,7 +168,8 @@ inline bool kv_pool_note_short(Map& short_counts, int owner, int64_t cur, int64_
     return false;
 }
 
-/// --kv-pool-tokens N against the served context: "" where it is taken (0: the default), else why not
+/// Validates --kv-pool-tokens N against the served context: returns an empty string when valid (0 means default),
+/// otherwise returns the refusal message.
 inline std::string kv_pool_tokens_refusal(int64_t tokens, int64_t max_context) {
     if (tokens < 0) return "--kv-pool-tokens must be 0 (the default) or more";
     if (tokens > 0 && tokens < max_context)

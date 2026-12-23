@@ -436,7 +436,7 @@ int main() {
         f2.ram_spare = [] { return int64_t(100); };
         check(!f2.park_session(1, /*defer_disk=*/true) && f2.cells_of(1) == kB,
               "   deferred park returns false when ram_spare cannot hold incoming copy");
-        // Verify a conversation restored from SSD can park with defer_disk=true instead of dropping (BUG-2)
+        // Verify a conversation restored from SSD parks with defer_disk=true instead of dropping
         Fake f3(2, uint64_t(1) << 20, 1);
         check(f3.open_disk(dir, uint64_t(1) << 30, msg), "   third tier opens for SSD-restored deferred park");
         f3.run(a);

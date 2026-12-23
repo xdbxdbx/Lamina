@@ -718,7 +718,7 @@ int ServeLoop::request(const std::string& line) {
         }
     }
     prefill.embd_rows = geni ? row_ptr.data() : nullptr;
-    // Windows' VRAM budget (settled: card idle when no lane is active).
+    // Check Windows' VRAM budget (the card is idle only when no lane is active).
     if (!vram_check(err, !lanes_active())) {
         serve_print("ERR %s\n", err.c_str());
         return 1;

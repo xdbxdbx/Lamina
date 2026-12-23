@@ -131,9 +131,9 @@ struct EngineNonFinite : std::invalid_argument {
 struct EngineError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
-/// An engine's ERR words, thrown: a full K/V pool's refusal (words that begin with kv_pool_full) as a GpuBusy worth
-/// retrying (its slot freed, nothing read), the driver out of VRAM for the K/V (kv_no_vram) as a GpuBusy with that
-/// code, any other as an EngineError
+/// Throws for an engine ERR line: maps a full K/V pool refusal (prefix kv_pool_full) to a retryable GpuBusy (slot
+/// freed, nothing read), maps an out-of-VRAM K/V failure (kv_no_vram) to GpuBusy with that code, and maps everything
+/// else to EngineError.
 [[noreturn]] void throw_engine_err(const std::string& words);
 
 /// what the engine held after the last text request: its prompt's length, and the prompt with every token it sent
@@ -299,10 +299,11 @@ protected:
     /// An engine restarting as the lines come keeps them, and the request its place, until it is up; EngineDied when
     /// nobody starts it, QueueWaitExpired at the request's queue deadline
     bool take_control(Cancel& cancel, size_t plen, Hold& ctl, bool re_admission, const std::function<bool()>& beat);
-    /// a free batch slot for `prompt`: when `wanted_slot` is set, waits in FIFO order for that exact slot (including
-    /// its releasing BDONE); otherwise the slot line's front claims the one pick_slot chooses (skipping slots with
-    /// explicit waiters). `ctl` is given back while it waits (the requests in slots read and admit through it);
-    /// `re_entry`: a request that had a slot before; none: the client left; QueueWaitExpired at the queue deadline
+    /// Waits for a free batch slot for `prompt`. When `wanted_slot` is set, waits in FIFO order for that exact slot
+    /// (including its releasing BDONE); otherwise the slot queue's front claims the slot pick_slot chooses (skipping
+    /// slots with explicit waiters). Releases `ctl` while waiting so active slots can read and admit through it.
+    /// `re_entry` marks a request that held a slot earlier. Returns std::nullopt if the client left; throws
+    /// QueueWaitExpired at the queue deadline.
     std::optional<SlotClaim> wait_for_slot(Cancel& cancel, Hold& ctl, const std::vector<int32_t>& prompt, bool re_entry,
                                            const std::function<bool()>& beat,
                                            std::optional<int> wanted_slot = std::nullopt);
@@ -402,9 +403,9 @@ private:
 };
 
 /// replays scripted completions as token ids, one per step, then the end-of-turn token (the tests' engine); with
-/// several scripts each request gets the next and the last repeats (or `cycle`: by position).  A script that begins
-/// "ERR " is the engine's refusal of the request (its words: throw_engine_err); one that begins "POOL|" answers its
-/// text and ends with the finish "pool" (a full K/V pool cut it).
+/// several scripts, each request takes the next and the last repeats (or `cycle` indexes by position). A script
+/// starting with "ERR " refuses the request (via throw_engine_err); a script starting with "POOL|" returns its text
+/// and ends with finish "pool" (truncated by a full K/V pool).
 class MockEngine : public Engine {
 public:
     static constexpr int64_t kDefaultContext = 32768;

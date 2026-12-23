@@ -750,7 +750,7 @@ int main() {
         g_slots = 2;
     }
 
-    // Continuation classification, tail stripping, and open tool-call priming (R6)
+    // Continuation classification, tail stripping, and open tool-call priming
     {
         const char* const kQwen4Tpl = R"({%- set effort = reasoning_effort | default('high') -%}
 {{- '<|im_start|>system\nReasoning effort is set to ' + effort + '.<|im_end|>\n' -}}

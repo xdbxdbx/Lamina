@@ -231,13 +231,13 @@ constexpr int kMaxSessions = 64;
 /// decode, then the park, then a decoding session.
 ///   * A conversation's own next request (superseded: its end, few cells before it, the same request again, its last
 ///     answer in another rendering) continues it where it is: in its session, or back from the park.
-///   * Any other request is a new conversation, which takes the session that holds nothing, else the one used longest
-///     ago, whatever its size - a session's conversation that gives way is parked (SequenceCache::begin), and where
-///     the park cannot take it, it is read again when it comes back - and starts there from what it shares with
-///     another: cells copied from that one's session or from the park.  Where the session it takes is the lender's own,
-///     it continues in place, and the lender is parked first when a kParkShare-th of it or more is dropped.
-/// The session a new conversation takes (choose_start's): of those that do not decode (bit s of `busy`), one that holds
-/// nothing, else the one used longest ago (the smallest stamp); -1: every one decodes.
+///   * Any other request starts a new conversation. It takes an empty session if one exists, otherwise the session
+///     used longest ago regardless of size; SequenceCache::begin parks the displaced conversation (or drops it to be
+///     reread later if the park cannot take it). The new request copies any shared prefix from another session or from
+///     the park. If it takes the lender's own session, it continues in place, parking the lender first whenever at
+///     least a kParkShare-th of the lender would be dropped.
+/// Picks the session for a new conversation (used by choose_start): among sessions not decoding (bit s of `busy`),
+/// prefers an empty session, otherwise the one used longest ago (smallest stamp). Returns -1 if every session decodes.
 inline int new_session(const std::vector<Seq>& lives, uint64_t busy) {
     int at = -1;
     for (int s = 0; s < (int) lives.size(); ++s) {

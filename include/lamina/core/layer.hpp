@@ -62,8 +62,8 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
-/// Whose an elastic state is (the elastic K/V, below): the session it is made for (-1: the engine's own; an engine
-/// with several sessions, its index), and the cells it maps at first (0: qsa_kv_elastic_init()).
+/// Owner of an elastic state: `session` (-1 for the engine's own session, or a lane index) and `init_cells` (cells
+/// mapped at creation; 0 uses qsa_kv_elastic_init()).
 struct KvOwner {
     int session = -1;
     int64_t init_cells = 0;
@@ -118,8 +118,8 @@ void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
 /// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`; a state's KvOwner can say fewer).
 int64_t qsa_kv_elastic_init();
-/// The calls below act on one owner's states (KvOwner::session: -1 the engine's own, a lane's index), or on every state
-/// (kKvEveryOwner, their default: one session's engine has no other).
+/// The calls below act on one owner's states (KvOwner::session: -1 for the engine's own session, or a lane index), or
+/// on every state (kKvEveryOwner, the default for single-session engines).
 inline constexpr int kKvEveryOwner = -1000;
 /// Cells every elastic state of `owner` can hold now (INT64_MAX when none is elastic).
 int64_t qsa_kv_elastic_cells(int owner = kKvEveryOwner);
@@ -133,7 +133,8 @@ int64_t qsa_kv_elastic_chunks_for(int64_t cells, int owner);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner = kKvEveryOwner);
-/// Unmaps the chunks past `cells` cells (a page each at least), each handed to `give`.  Returns how many.
+/// Unmaps chunks past `cells` cells (keeping at least one page per array), passing each chunk to `give`. Returns the
+/// number of chunks unmapped.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int owner = kKvEveryOwner);
 /// Physical bytes the elastic pools of `owner` hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes(int owner = kKvEveryOwner);
