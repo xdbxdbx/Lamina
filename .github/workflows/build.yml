@@ -18,6 +18,10 @@ on:
         description: "The archives' version (release.yml: the release's tag); without it, the commit's"
         type: string
         default: ''
+      platforms:
+        description: "The platforms to build, as the matrix's rows in JSON (lanes-release.yml: Windows x64); without it, all four"
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -34,12 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: win, cpu: x64, runner: windows-2022 }
-          - { os: win, cpu: arm64, runner: windows-11-arm }
-          # Ubuntu 22.04: the Linux programs need glibc 2.34 at most (ci.py package checks it)
-          - { os: linux, cpu: x64, runner: ubuntu-22.04 }
-          - { os: linux, cpu: arm64, runner: ubuntu-22.04-arm }
+        # (Ubuntu 22.04: the Linux programs need glibc 2.34 at most, ci.py package checks it)
+        include: ${{ fromJSON(inputs.platforms != '' && inputs.platforms || '[{"os":"win","cpu":"x64","runner":"windows-2022"},{"os":"win","cpu":"arm64","runner":"windows-11-arm"},{"os":"linux","cpu":"x64","runner":"ubuntu-22.04"},{"os":"linux","cpu":"arm64","runner":"ubuntu-22.04-arm"}]') }}
     env:
       PYTHONUNBUFFERED: 1
     steps:
