@@ -1,7 +1,8 @@
 # A test release of the integration branch: pushing a tag lanes-<the commit's first 8 hex digits> on a commit of
 # integration builds the Windows x64 CUDA build (build.yml) and publishes it as a prerelease of this repository under
-# that tag. No version or release-branch checks: it is not a version. A tag runs the workflow from its own commit, where a
-# run by hand would need the workflow on the default branch, which mirrors upstream. Never on the upstream repository.
+# that tag. This workflow skips version and release-branch checks because the tag is not a release version. A tag runs
+# the workflow from its own commit, whereas a manual run requires the workflow on the default branch, which mirrors
+# upstream. This workflow never runs on the upstream repository.
 name: Lanes release
 
 on:
@@ -17,7 +18,7 @@ concurrency:
 
 jobs:
   tag:
-    # (never the upstream repository, whose releases are its own)
+    # Skip the upstream repository, which manages its own releases.
     if: github.repository != 'eddoursul/Lamina'
     runs-on: ubuntu-latest
     outputs:
