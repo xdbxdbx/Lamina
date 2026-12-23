@@ -98,6 +98,8 @@ public:
     bool poll(std::string& line);
     /// Whether a line is queued or the input has ended
     bool ready();
+    /// Whether the input has ended with no line left queued
+    bool ended();
     /// Waits until ready() or `until`, and says which
     bool wait_until(std::chrono::steady_clock::time_point until);
     /// A QUIT line's work: the input ends there, the lines queued behind it dropped
@@ -191,6 +193,20 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
 inline std::string parse_gen_line(const std::string& line, bool geni, GenRequest& r,
                                   const std::function<void(const std::string& key, const char* value)>& own = nullptr) {
     return parse_gen(proto::fields_of(line, geni ? proto::kGenI : proto::kGen).data(), geni, r, own);
+}
+/// Parses `BSTOP <slot>` strictly without `std::atoi`: ASCII decimal digits only, no overflow, `0 <= slot < n_slots`.
+inline bool parse_bstop_slot(std::string_view line, int n_slots, int& slot) {
+    if (!proto::has_fields(line, proto::kBStop) || n_slots <= 0) return false;
+    const std::string_view f = proto::fields_of(line, proto::kBStop);
+    if (f.empty()) return false;
+    uint64_t val = 0;
+    for (const char ch : f) {
+        if (ch < '0' || ch > '9') return false;
+        val = val * 10 + (uint64_t) (ch - '0');
+        if (val >= (uint64_t) n_slots) return false;
+    }
+    slot = (int) val;
+    return true;
 }
 /// The request's ids and its logit_bias inside the vocabulary (bias_problem), and its prompt with max_new inside `room`
 /// tokens of context (the room left, not the sum, which overflows for a huge max_new): "" or the ERR text

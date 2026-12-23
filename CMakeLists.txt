@@ -462,6 +462,12 @@ if(LAMINA_ENABLE_CUDA)
   # the serve loop's input: a STOP read while its request's line waits is the request's, one before it stale (CPU only)
   add_executable(serve_input_test tests/core/serve_input_test.cpp)
   target_link_libraries(serve_input_test PRIVATE lamina_serve_io)
+  # multi-lane window row scheduling (include/lamina/program/lane_plan.hpp; CPU only)
+  add_executable(lane_plan_test tests/core/lane_plan_test.cpp)
+  target_include_directories(lane_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # elastic K/V pool policy and multi-lane rounding (include/lamina/program/kv_pool.hpp; CPU only)
+  add_executable(kv_pool_test tests/core/kv_pool_test.cpp)
+  target_include_directories(kv_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
   add_executable(control_vector_test tests/core/control_vector_test.cpp)
   target_link_libraries(control_vector_test PRIVATE lamina_engine)
@@ -509,6 +515,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME vision_records_test COMMAND vision_records_test)
     add_test(NAME tokens_file_test COMMAND tokens_file_test)
     add_test(NAME serve_input_test COMMAND serve_input_test)
+    add_test(NAME lane_plan_test COMMAND lane_plan_test)
+    add_test(NAME kv_pool_test COMMAND kv_pool_test)
     add_test(NAME model_family_test COMMAND model_family_test)
     add_test(NAME pack_embed_test COMMAND pack_embed_test)
     add_test(NAME pack_hadamard_test COMMAND pack_hadamard_test)
@@ -1390,7 +1398,7 @@ if(LAMINA_BUILD_TESTS)
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
              control_vector_test hy4_file_check_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
-             arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
+             arena_read_test tokens_file_test serve_input_test lane_plan_test kv_pool_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test projector_test http_fresh_test

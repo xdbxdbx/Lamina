@@ -1480,7 +1480,7 @@ Continuation inspect_continuation(const json& messages, const ChatForm& form) {
         if (open_at != std::string::npos)
             return {ContinuationKind::kToolCall, content.substr(open_at), prior_calls + whole};
     } else if (const BlockTags* blocks = form.blocks()) {
-        const auto [open_at, whole] = find_open_call(content, blocks->call_open, blocks->call_close);
+        const auto [open_at, whole] = find_open_call(content, blocks->call, blocks->end);
         if (open_at != std::string::npos)
             return {ContinuationKind::kToolCall, content.substr(open_at), prior_calls + whole};
     }

@@ -317,6 +317,8 @@ protected:
         (void) host;
         return true;
     }
+    /// Checks `ensure_session_kv` (if set), else `ensure_kv` (if set), else returns true.
+    bool check_kv(int session, int64_t cells, int lender = -1) const;
     /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds now: an engine that left cells on its
     /// device (kv_copy) and has not brought them in (kv_complete, or for the room) holds the rest.  The park reckons
     /// the RAM by it (its budget by `bytes`); a copy not whole in RAM is not written ahead, and its eviction to the
@@ -360,8 +362,6 @@ private:
     void stash_live(int64_t keep_upto);
     /// Shared implementation of `stash_live` and `park_session`: returns true if parked.
     bool stash_session(int64_t keep_upto, bool allow_ensure, bool defer_disk);
-    /// Checks `ensure_session_kv` (if set), else `ensure_kv` (if set), else returns true.
-    bool check_kv(int session, int64_t cells, int lender = -1) const;
     /// The RAM a park of the session conversation `c` takes (stash_live's): its K/V copy and its chain after
     /// `keep_upto` with one at its end, capped.
     uint64_t park_bytes(const Seq& c, int64_t keep_upto) const;
@@ -495,10 +495,16 @@ private:
 /// Qwen3.8-Flash-Next's: the session state and the cells of `kv`.
 class PromptCache : public SequenceCache {
 public:
-    /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer).  The rest:
-    /// SequenceCache's.
+    struct Session {
+        SessionState* ss = nullptr;
+        std::vector<QsaState*> kv;   ///< every state whose cells a parked conversation keeps (QSA layers + draft layer)
+    };
+    /// Single-session convenience constructor.
     PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
                 const CacheOptions& o);
+    /// Multi-session constructor: `sessions` holds one or as many sessions as decode together (SequenceCache's),
+    /// session 0 selected initially.
+    PromptCache(const ModelGeometry& g, std::vector<Session> sessions, void* stream, const CacheOptions& o);
 
     /// While a split prompt path runs (prefill/split.hpp): a checkpoint saves the layers below `split_from`
     /// itself and hands its buffer to `split_save`, whose stage writes the rest once that chunk is through it (the
@@ -512,6 +518,8 @@ protected:
     void state_zero() override;
     uint64_t kv_bytes(int64_t cells) const override;
     bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) override;
+    void session_select(int s) override;
+    bool kv_from(int from, int64_t cells) override;
     bool disk_ready() const override { return !kv_.empty(); }
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override;
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override;
@@ -533,7 +541,8 @@ private:
     std::vector<Part> kv_parts(int64_t lo, int64_t hi) const;
 
     const ModelGeometry& g_;
-    SessionState& ss_;
+    std::vector<Session> sessions_;
+    SessionState* ss_ = nullptr;
     std::vector<QsaState*> kv_;
     void* stream_;
 };
