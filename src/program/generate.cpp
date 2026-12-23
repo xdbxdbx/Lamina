@@ -151,6 +151,8 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                                {"prefill-profile", &o.prefill_profile, false},
                                {"serve", &o.serve, false},
                                {"vision", &o.vision, false},
+                               {"batch-mtp", &o.batch_mtp, false},
+                               {"window-exact", &o.window_exact, false},
                                {"stats", &o.stats, false}};
     try {
         for (int i = 1; i < argc; ++i) {
@@ -333,6 +335,9 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                 have_tokens = true;
             } else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
             else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+            else if (a == "--batch" || a == "--slots") o.batch = std::atoi(next(a.c_str()));
+            else if (a == "--kv-pool-tokens") o.kv_pool_tokens = std::atoll(next("--kv-pool-tokens"));
+            else if (a == "--batch-read-share") o.batch_read_share = std::atof(next("--batch-read-share"));
             else if (a == "--dump-routing") o.dump_routing = next("--dump-routing");
             else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
             else if (a == "--ple-io") o.ple_io = next("--ple-io");
@@ -460,12 +465,20 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
         std::fprintf(stderr, "lamina: --kv must be fp16, int8, k8v4 or q4_0\n");
         return 2;
     }
+    if (o.kv_pool_tokens < 0) {
+        std::fprintf(stderr, "lamina: --kv-pool-tokens must be 0 (the default) or more\n");
+        return 2;
+    }
     if (o.expert_math != "fast" && o.expert_math != "exact") {
         std::fprintf(stderr, "lamina: --expert-math must be fast or exact\n");
         return 2;
     }
     if (!o.pcie_mode.empty() && o.pcie_mode != "kernel" && o.pcie_mode != "dma" && o.pcie_mode != "direct") {
         std::fprintf(stderr, "lamina: --pcie-mode must be kernel, dma or direct\n");
+        return 2;
+    }
+    if (!(o.batch_read_share >= 0.0 && o.batch_read_share <= 0.9)) {   // (NaN too)
+        std::fprintf(stderr, "lamina: --batch-read-share must be between 0 and 0.9\n");
         return 2;
     }
     // the profile serve mode fills the VRAM tiers from when none is named: Qwen3.8-Flash-Next's, built in
@@ -538,6 +551,7 @@ const char* lamina::program::option_default(const char* flag) {
             {"--adapt-decay", num(o.adapt_decay)},
             {"--feed-max", o.feed_max < 0 ? "auto" : std::to_string(o.feed_max)},
             {"--pcie-frac", o.pcie_frac < 0 ? "auto" : num(o.pcie_frac)},
+            {"--batch-read-share", num(o.batch_read_share)},
             {"--pcie-mode", o.pcie_mode.empty() ? std::string("kernel") : o.pcie_mode},
             {"--max-context", std::to_string(kTrainedContext)},
             {"--kv", o.kv},

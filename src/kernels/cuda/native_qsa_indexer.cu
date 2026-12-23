@@ -189,7 +189,8 @@ void native_qsa_indexer_append(const float* raw, const int32_t* pos_device, cons
 }
 void native_qsa_indexer_append_multi(const float* raw, const int32_t* pos_device, int pos_stride, int n_tok,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s,
-                                     int64_t max_cells, const RopeScaling& scaling, void* stream, float* tail_snap) {
+                                     int64_t max_cells, const RopeScaling& scaling, void* stream, float* tail_snap,
+                                     const int32_t* mrope) {
     if (n_tok < 1 || pos_stride < 0 || (n_tok > 1 && pos_stride < 1))
         throw std::invalid_argument("native QSA indexer: n_tok >= 1 appends with a positive position stride");
     Span spans[kKeySpans + 1];
@@ -205,18 +206,19 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* pos_device
     }
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     if (rope_scaled(scaling))
         append<true><<<1, THREADS, 0, st>>>(raw, pos_device, pos_stride, n_tok, gamma, epsilon, b.tail, b.dead,
-                                            b.pooled, int(max_cells), mrope_table(), tail_snap, k);
+                                            b.pooled, int(max_cells), table, tail_snap, k);
     else
         append<false><<<1, THREADS, 0, st>>>(raw, pos_device, pos_stride, n_tok, gamma, epsilon, b.tail, b.dead,
-                                             b.pooled, int(max_cells), mrope_table(), tail_snap, k);
+                                             b.pooled, int(max_cells), table, tail_snap, k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_multi: %s", cudaGetErrorString(error));
 }
 void native_qsa_indexer_append_run(const float* raw, int32_t pos0, int n_tok, const float* gamma, float epsilon,
                                    const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                   const RopeScaling& scaling, void* stream) {
+                                   const RopeScaling& scaling, void* stream, const int32_t* mrope) {
     if (n_tok < 1 || pos0 < 0 || int64_t(pos0) + n_tok > max_cells)
         throw std::invalid_argument("native QSA indexer: a run of n_tok >= 1 cells within the capacity");
     Span spans[kKeySpans];
@@ -225,12 +227,13 @@ void native_qsa_indexer_append_run(const float* raw, int32_t pos0, int n_tok, co
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const unsigned blocks = (unsigned) run_blocks(pos0, n_tok);
+    const int32_t* const table = mrope != nullptr ? mrope : mrope_table();
     if (blocks > 0 && rope_scaled(scaling))
         append_run_blocks<true>
-            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, mrope_table(), k);
+            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, table, k);
     else if (blocks > 0)
         append_run_blocks<false>
-            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, mrope_table(), k);
+            <<<blocks, THREADS, 0, st>>>(raw, pos0, gamma, epsilon, b.tail, b.dead, b.pooled, table, k);
     append_run_tail<<<1, D, 0, st>>>(raw, pos0, n_tok, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_qsa_indexer_append_run: %s", cudaGetErrorString(error));

@@ -19,6 +19,11 @@ DecodeRound::~DecodeRound() {
     if (drafter_ != nullptr) drafter_->on_draft = nullptr;
 }
 
+void DecodeRound::set_drafter(lamina::core::Drafter& drafter) {
+    if (drafter_ != nullptr) drafter_->on_draft = nullptr;
+    drafter_ = &drafter;
+}
+
 void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r) {
     p = p0;
     x = x0;

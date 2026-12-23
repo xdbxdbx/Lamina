@@ -46,9 +46,10 @@ void shared_expert_gate_rows(float* out, float* g, int64_t n_embd, int n_tok, vo
 /// the scalar gate's n_tok logits, computed on `gate_stream` (may be `stream`), so that the chain ends with the down
 /// projection: `shared_expert_gate_rows` on them, or `native_moe_gather_combine` applying them, gives every token
 /// bitwise `shared_expert` on that token.  `nw.q8_1` must hold n_tok columns of n_embd; with `nw.q8_1_il` 2+ tokens'
-/// gate and up projections run through `native_mmvq_il` (IQ3_S's weights decoded once for all tokens).
+/// gate and up projections run through `native_mmvq_il` (IQ3_S's weights decoded once for all tokens; its
+/// `tensor_cores`).
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                          float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream,
-                         void* gate_stream);
+                         void* gate_stream, bool tensor_cores = true);
 
 }   // namespace lamina::kernels

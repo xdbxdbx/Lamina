@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::core {
@@ -61,13 +62,24 @@ KvFormat qsa_kv_format();
 /// The MTP draft layer's: INT8 under the 4-bit formats (its K/V is one layer's, its drafts the speed).
 KvFormat qsa_draft_kv_format();
 
+/// Whose an elastic state is (the elastic K/V, below): the session it is made for (-1: the engine's own; an engine
+/// with several sessions, its index), and the cells it maps at first (0: qsa_kv_elastic_init()).
+struct KvOwner {
+    int session = -1;
+    int64_t init_cells = 0;
+};
 /// A QSA state's bytes in its arena for `max_cells` cells, and the state carved from `base`.  `kv`: the K/V format.
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, KvFormat kv = qsa_kv_format());
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        KvFormat kv = qsa_kv_format());
+                        KvFormat kv = qsa_kv_format(), KvOwner owner = {});
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because the attention reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+/// Copies the first `cells` cells of `src` into `dst` (states of one format and size): the whole pages that hold them
+/// in every K/V array, the indexer's tail, spare key and pooled rows of those pages; queued on `stream`.  An elastic
+/// state must have those pages mapped.  false: the states differ, or a copy could not be queued.
+bool qsa_state_copy_cells(const QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cells,
+                          void* stream);
 /// Zeroes the cells [lo, hi) of the state's K/V pools (not the indexer's pooled keys; cells an elastic state has
 /// mapped), as a fresh sequence's.
 void qsa_state_zero_cells(const QsaState& st, const ModelGeometry& g, int64_t lo, int64_t hi, void* stream);
@@ -104,17 +116,27 @@ uint64_t qsa_kv_cell_bytes(const ModelGeometry& g, KvFormat kv);
 /// sizing and initializing the session and the drafter.
 void qsa_set_kv_elastic(bool enabled, int64_t init_cells);
 bool qsa_kv_elastic();
-/// Cells every elastic state can hold now (INT64_MAX when none is elastic).
-int64_t qsa_kv_elastic_cells();
-/// Chunks still to map for every elastic state to hold `cells` cells.
-int64_t qsa_kv_elastic_need(int64_t cells);
+/// The cells a new elastic state maps at first (qsa_set_kv_elastic's `init_cells`; a state's KvOwner can say fewer).
+int64_t qsa_kv_elastic_init();
+/// The calls below act on one owner's states (KvOwner::session: -1 the engine's own, a lane's index), or on every state
+/// (kKvEveryOwner, their default: one session's engine has no other).
+inline constexpr int kKvEveryOwner = -1000;
+/// Cells every elastic state of `owner` can hold now (INT64_MAX when none is elastic).
+int64_t qsa_kv_elastic_cells(int owner = kKvEveryOwner);
+/// Chunks still to map for every elastic state of `owner` to hold `cells` cells.
+int64_t qsa_kv_elastic_need(int64_t cells, int owner = kKvEveryOwner);
+/// Chunks the elastic states of `owner` hold at `cells` cells, mapped or not (0 cells: their least, a page each).
+int64_t qsa_kv_elastic_chunks(int64_t cells, int owner = kKvEveryOwner);
+/// The same for `cells` past one state's context: what that many cells' K/V of `owner`'s kind takes, wherever they are
+/// (a pool of several sessions' cells, --kv-pool-tokens).
+int64_t qsa_kv_elastic_chunks_for(int64_t cells, int owner);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
-/// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
-/// Physical bytes the elastic pools hold, and what all of them would at the full context.
-uint64_t qsa_kv_elastic_mapped_bytes();
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take, int owner = kKvEveryOwner);
+/// Unmaps the chunks past `cells` cells (a page each at least), each handed to `give`.  Returns how many.
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give, int owner = kKvEveryOwner);
+/// Physical bytes the elastic pools of `owner` hold, and what all of them would at the full context.
+uint64_t qsa_kv_elastic_mapped_bytes(int owner = kKvEveryOwner);
 uint64_t qsa_kv_elastic_full_bytes();
 /// Unmaps and frees every elastic range (the engine's end: no state may use them after; a server starts the engine
 /// again in its process).

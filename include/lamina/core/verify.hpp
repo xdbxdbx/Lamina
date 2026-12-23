@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -67,6 +68,14 @@ using PredictFn = void (*)(void* user, int64_t layer, const int32_t* ids, const 
 using TailFn = void (*)(void* user);
 /// Layer `layer`'s CPU rows are in (`Verifier::set_rows_in`).
 using RowsFn = void (*)(void* user, int64_t layer);
+
+/// A lane window's rows of one lane (Verifier::run_lanes): rows [row0, row0 + n) are lane `lane`'s, its token and its
+/// drafts at consecutive positions of its own session.
+struct LaneRows {
+    int lane = 0;
+    int row0 = 0;
+    int n = 0;
+};
 
 /// The main GPU's VRAM expert tier.
 struct VerifyHits {
@@ -187,6 +196,13 @@ public:
         profile_ = on;
     }
     void print_profile() const;
+    /// Every row of a window as alone (--window-exact, tests): each query's attention a launch of its own, so its
+    /// split of the cells does not depend on how many queries the window holds, and the projections, the shared
+    /// expert's and the head's on the dp4a kernels (native_mmvq_il's `tensor_cores` off).  Set before capture_all.
+    void set_exact_rows(bool on) {
+        before_capture("set_exact_rows");
+        exact_rows_ = on;
+    }
     /// Each layer's router also runs on an estimate of its FFN input from the previous layer's state, on a side branch
     /// of the graph: the layer's FFN read of that state, its gates their running average over the windows, and the
     /// router's logits corrected by a running average of their error.  Once the CPU's rows of a layer are in, `fn`
@@ -244,6 +260,60 @@ public:
     /// those refuse once they are captured (std::logic_error).
     bool capture_all(std::string& err);
 
+    // ================================ LANES: SEVERAL SESSIONS IN ONE WINDOW ================================
+    //
+    // The verifier runs in one of its sessions at a time (select): init's, or one init_sessions adds.  A session's
+    // single-session window and commit graphs are captured at its first window of each size (init's by capture_all).
+    // A lane window holds the rows of several sessions (--batch): each lane's rows are its token and its drafts at
+    // consecutive positions of its own session, its groups' rows one after the other.  What is per row runs once over
+    // every row (embeddings, hyper-connections, projections, router, experts, combine, head); what reads or writes a
+    // sequence's state runs per lane on that lane's session, over its rows alone, as a window of that many tokens
+    // would (GDN conv and recurrence, QSA indexer, block scores, K/V and attention, the PLE post-ops).  Lane windows run
+    // as one token group even when --spec-split is set (solo windows keep --spec-split).  A row layout's window and
+    // commit graphs are captured at their first use and kept (the
+    // most recently used kLaneGraphs).  The single-session windows above are untouched by any of it.
+
+    /// Every session, init's first, the others carved as it is (same geometry, same cells), and with the vision path
+    /// each one's positions table (mrope.hpp: its cells' t, h, w; empty or null: the process's table); after
+    /// capture_all.  A lane is a session: LaneRows::lane its index here.
+    bool init_sessions(const std::vector<SessionState*>& sessions, const std::vector<const int32_t*>& positions,
+                       std::string& err);
+    int sessions() const { return (int) sess_.size(); }
+    /// The session the single-session windows and commits run in from here (`ple_ahead`, `run`, `commit`); its
+    /// commit waited for first.
+    bool select(int session, std::string& err) {
+        if (session < 0 || session >= (int) sess_.size()) {
+            err = "verify: no such session";
+            return false;
+        }
+        if (!wait_commit(err)) return false;
+        cur_ = session;
+        ss_ = sess_[(size_t) session];
+        return true;
+    }
+    int selected() const { return cur_; }
+    /// Lane `lane`'s sampling (as set_sampling's; no logit_bias), and its penalty history's length (0: none): its rows
+    /// of a window are `n` rows of `history_len` ids at set_lane_history's `rows` + row0 * stride, written by the
+    /// caller before each window.
+    void set_lane_sampling(int lane, const lamina::kernels::SamplerParams& sp, int history_len);
+    void set_lane_history(const int32_t* rows, int32_t* device, int stride) {
+        lane_hist_rows_ = rows;
+        lane_hist_d_ = device;
+        lane_hist_stride_ = stride;
+    }
+    /// One lane window: `groups[0..G)` in row order (each lane once), `tokens` every row's, `pos0[g]` group g's first
+    /// position; `out[t]` the pick after row t (a sampled lane's draw).  The PLE rows follow each lane's ple_prev.
+    bool run_lanes(const LaneRows* groups, int G, const int32_t* tokens, const int64_t* pos0, PoolMultiFn pool,
+                   void* user, int32_t* out, std::string& err);
+    /// Keeps the first keep[g] (1..n) rows of each group of the last lane window: each lane's state advances by them
+    /// and its ple_prev by their tokens.  Waits for the commit.
+    bool commit_lanes(const int* keep, std::string& err);
+    /// The first non-finite row of group `g` of the last lane window, or -1 (nonfinite()'s rule)
+    int lane_nonfinite(int g);
+    static constexpr int kLaneGraphs = 24;
+    /// The lane windows' graphs captured since the start (each row layout at its first use, and again once given up)
+    int64_t lane_captures = 0;
+
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
     int64_t predict_late = 0;
     /// Per GPU tier: the layers whose rows came after the CPU's, and the host time from the CPU's rows to theirs.
@@ -257,6 +327,45 @@ private:
     }
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
+    /// A lane layout's window and commit graphs (run_lanes), captured at their first use: the key's (lane, rows)
+    /// pairs in row order
+    struct LaneGraphs {
+        GraphExec window, commit;
+        uint64_t used = 0;
+    };
+    LaneGraphs* lane_graphs(const LaneRows* groups, int G, std::string& err);
+    bool capture_lane_commit(const std::vector<LaneRows>& groups, GraphExec& exec, std::string& err);
+    std::vector<SessionState*> sess_;     // every session, init's first
+    std::vector<const int32_t*> mrope_;   // each session's positions table, or null (the process's)
+    int cur_ = 0;                         // the session `ss_` is (select)
+    /// a session's single-session graphs past init's (exec_, commit_exec_), captured at their first use
+    struct SoloGraphs {
+        GraphExec window[lamina::kernels::kVerifyMaxT + 1];
+        GraphExec commit;
+    };
+    std::vector<SoloGraphs> more_;
+    GraphExec& window_exec(int T) { return cur_ == 0 ? exec_[T] : more_[(size_t) cur_ - 1].window[T]; }
+    GraphExec& commit_exec() { return cur_ == 0 ? commit_exec_ : more_[(size_t) cur_ - 1].commit; }
+    std::map<std::vector<int>, LaneGraphs> lane_graphs_;
+    uint64_t lane_clock_ = 0;
+    DeviceBuffer lane_buf_;   // per (lane, QSA layer) the indexer tail snapshot; per lane the commit's words
+    float* lane_tail_ = nullptr;
+    int32_t* lane_commit_ = nullptr;
+    Mapped<int32_t> lane_commit_io_;   // per lane [n_keep, n_keep-1, pos_0 .. pos_{max_t-1}]
+    float* lane_tail(int lane, int64_t qi) const {
+        return lane_tail_ + ((size_t) lane * (size_t) g_->n_qsa_layers() + (size_t) qi) * (size_t) d_.TS;
+    }
+    std::vector<lamina::kernels::SamplerParams> lane_sp_;
+    std::vector<int> lane_hist_len_;
+    const int32_t* lane_hist_rows_ = nullptr;
+    int32_t* lane_hist_d_ = nullptr;
+    int lane_hist_stride_ = 0;
+    // the last lane window: its groups, their first positions and tokens (the commit's)
+    std::vector<LaneRows> last_lanes_;
+    std::vector<int64_t> last_lane_pos_;
+    LaneGraphs* last_lane_graphs_ = nullptr;
+    bool last_was_lanes_ = false;
+    struct LaneRun;         // a lane window's rows, for the host side (verify.cpp)
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
     class WindowRun;        // one window's host side, launched and served (verify.cpp)
     /// The window's widths, from the geometry and the largest window: what init sizes the buffers by and the
@@ -290,7 +399,7 @@ private:
         int begin[2] = {}, end[2] = {};
         int64_t staging_blobs() const { return n == 2 ? kStagingBlobs / 2 : kStagingBlobs; }
     };
-    TokenGroups token_groups(int T) const;
+    TokenGroups token_groups(int T, bool lanes = false) const;
     /// Whether layer `l` of a window of `n_groups` token groups predicts the next layer's experts (set_predict)
     bool predicts(int64_t l, int n_groups) const;
 
@@ -394,6 +503,7 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;        // opt-in (--spec-split): exact but slower, see the overlap study
+    bool exact_rows_ = false;   // (set_exact_rows)
     bool pcie_share_ = false;   // (set_pcie_share; off as the sink's, as --pcie-frac 0)
     /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
     bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }
