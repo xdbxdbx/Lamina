@@ -7,8 +7,8 @@
 //     fixed-size state at one position.  The K/V cells are indexed by position, so restoring a checkpoint at `pos`
 //     and overwriting the cells from `pos` on continues the sequence from there.  An engine that decodes several
 //     requests together has a session for each, and every session holds a live conversation: a request runs in the
-//     session that holds its conversation, a new conversation in the one whose conversation is the smallest (one
-//     that holds nothing first), and one that shares its start with a conversation another session holds copies
+//     session that holds its conversation, a new conversation in one that holds nothing, else the one used
+//     longest ago, and one that shares its start with a conversation another session holds copies
 //     that start from there;
 //   * PARKED conversations: a conversation the live one replaced, kept in host memory with its K/V cells and its own
 //     checkpoints, so a client that alternates between conversations (a chat and its title request, an agent and its
@@ -90,6 +90,9 @@ public:
     /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
     /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
     std::function<bool(int64_t cells)> ensure_kv;
+    /// Session-aware variant of `ensure_kv` (used when set, falling back to `ensure_kv(cells)`): called before any
+    /// copy of `cells` K/V cells to or from session `session`'s device state (`lender`: session copied from, or -1).
+    std::function<bool(int session, int64_t cells, int lender)> ensure_session_kv;
     /// --ram-reserve-mib: the RAM the parked conversations may still take, the system's available RAM less the
     /// reserve (negative when it is below it; ConversationCache::kNoRamLimit when it cannot be read).  Unset: only
     /// the park's budget limits them.  The pinned expert arena is not swappable, so with the park's budget beside it
@@ -108,6 +111,12 @@ public:
     int64_t free_rewind = 0;
     /// Cells the live sequence holds (a later park reads all of them): the session's the last begin() chose.
     int64_t live_cells() const { return (int64_t) live().tokens.size(); }
+    /// Cells session `s`'s conversation holds.
+    int64_t cells_of(int s) const { return (int64_t) lives_[(size_t) s].tokens.size(); }
+    /// When session `s` was last used (touch: larger is later).
+    uint64_t stamp_of(int s) const { return lives_[(size_t) s].stamp; }
+    /// The session the last begin() selected.
+    int current() const { return cur_; }
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
     /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
     bool has_checkpoint(int64_t pos) const { return live().find(pos) != nullptr; }
@@ -121,8 +130,25 @@ public:
     /// With several sessions (choose_start, conversation_cache.hpp): bit s of `busy` says session s decodes, so its
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
+    /// With `plan` (plan()'s, nothing begun since), that start.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr);
+                  int* session = nullptr, const Start* plan = nullptr);
+    /// The start begin() would take, nothing moved: its session (-1: every session decodes), its kind and its lender
+    /// (an engine makes room for the request there first).  A cache whose conversations were poisoned forgets them
+    /// here, as begin() would.
+    Start plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy);
+    /// Parks an arbitrary idle session `s` without calling `ensure_kv`/`ensure_session_kv` (safe from `give_way()`).
+    /// When `defer_disk` is true, performs no synchronous disk I/O: any RAM entries displaced for `park_slots` are
+    /// marked `spill_pending` for `flush_pending_spills()` / `write_ahead()`.  Returns true if parked (and clears
+    /// session `s`); false leaves session `s` untouched so the caller can fall back to `drop(s)`.
+    bool park_session(int s, bool defer_disk = false);
+    /// Flushes RAM entries marked `spill_pending` to the disk tier (call outside `lane_window()`).
+    /// Returns true if at least one pending entry was processed.
+    bool flush_pending_spills();
+    /// Opportunistically promotes the most recently used SSD-parked conversation into RAM when a RAM slot is free,
+    /// no spills are pending, and budget / `ram_spare` allow with zero evictions (call outside `lane_window()`).
+    /// Returns true if a conversation was promoted.
+    bool promote_from_disk();
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);
@@ -268,6 +294,20 @@ protected:
         (void) held;
         (void) out;
     }
+    /// Whether this engine implements `kv_unpack` for CPU-only SSD-to-RAM promotion (`promote_from_disk`).
+    virtual bool kv_unpack_ready() const { return false; }
+    /// Inverse of `kv_pack`: writes cells [lo, hi) from `in` (in kv_range's layout of [lo, in_held)) into `copy`
+    /// (a parked copy of `copy_held` cells).  Used by `promote_from_disk()` without touching the GPU.
+    virtual bool kv_unpack(int64_t lo, int64_t hi, const uint8_t* in, int64_t in_held, uint8_t* copy,
+                           int64_t copy_held) const {
+        (void) lo;
+        (void) hi;
+        (void) in;
+        (void) in_held;
+        (void) copy;
+        (void) copy_held;
+        return false;
+    }
     /// The cells a range starts at a multiple of.
     virtual int64_t kv_unit() const { return 1; }
     /// Every copy into the cache's buffers and every write of the cells has ended (before the disk tier reads them).
@@ -318,6 +358,10 @@ private:
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
     void stash_live(int64_t keep_upto);
+    /// Shared implementation of `stash_live` and `park_session`: returns true if parked.
+    bool stash_session(int64_t keep_upto, bool allow_ensure, bool defer_disk);
+    /// Checks `ensure_session_kv` (if set), else `ensure_kv` (if set), else returns true.
+    bool check_kv(int session, int64_t cells, int lender = -1) const;
     /// The RAM a park of the session conversation `c` takes (stash_live's): its K/V copy and its chain after
     /// `keep_upto` with one at its end, capped.
     uint64_t park_bytes(const Seq& c, int64_t keep_upto) const;
@@ -336,7 +380,7 @@ private:
 
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
-                       int* session);
+                       int* session, const Start* planned);
     /// Its starts, by kind (conversation_cache.hpp's Start): each returns the cells the session continues from, the
     /// request's pictures and tag the session's
     int64_t start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
@@ -391,7 +435,8 @@ private:
     uint64_t ahead_files() const;
     uint64_t drop_ahead(const std::function<bool(uint64_t freed)>& over);
     /// The live sequence, which the RAM does not hold, parked on the disk tier as stash_live parks it in RAM.
-    void park_on_disk(int64_t keep_upto);
+    /// Returns true if parked on disk.
+    bool park_on_disk(int64_t keep_upto);
     /// The parked copy `s`'s file written: a new one where it has none, the live sequence's cells [from, L), the
     /// checkpoints without a slot (`wrote` counting them).
     bool write_file(Seq& s, int64_t from, int64_t L, size_t* wrote);
@@ -471,6 +516,9 @@ protected:
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) override;
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override;
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override;
+    bool kv_unpack_ready() const override { return disk_ready(); }
+    bool kv_unpack(int64_t lo, int64_t hi, const uint8_t* in, int64_t in_held, uint8_t* copy,
+                   int64_t copy_held) const override;
     int64_t kv_unit() const override;
 
 private:

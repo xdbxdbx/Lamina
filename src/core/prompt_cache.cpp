@@ -203,11 +203,17 @@ bool SequenceCache::parks_on_disk(const Seq& c) const {
            !parked_.victims(park_bytes(c, 0), ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v);
 }
 
+bool SequenceCache::check_kv(int session, int64_t cells, int lender) const {
+    if (ensure_session_kv) return ensure_session_kv(session, cells, lender);
+    if (ensure_kv) return ensure_kv(cells);
+    return true;
+}
+
 bool SequenceCache::live_ahead(int at) {
     Seq& c = lives_[(size_t) at];
     const int64_t L = (int64_t) c.tokens.size(), from = file_from(c.file.get(), L);
     if (L < parked_.min_tokens() || from >= L || !ahead_fits(file_growth(c.file.get(), {}, from, L)) ||
-        (ensure_kv && !ensure_kv(L)))
+        !check_kv(at, L))
         return false;
     if (!c.file) {
         if (!(c.file = new_file())) return false;
@@ -221,8 +227,81 @@ bool SequenceCache::live_ahead(int at) {
     return ok;
 }
 
+bool SequenceCache::flush_pending_spills() {
+    if (parked_.pending_spill_size() == 0) return false;
+    if (disk_ == nullptr) {
+        for (Seq& s : parked_.entries()) s.spill_pending = false;
+        return false;
+    }
+    std::vector<Seq> pending;
+    parked_.take_pending_spills(pending);
+    if (pending.empty()) return false;
+    evict(pending, "");
+    return true;
+}
+
+bool SequenceCache::promote_from_disk() {
+    if (!enabled() || disk_ == nullptr || !kv_unpack_ready() || parked_.budget() == 0) return false;
+    if (parked_.pending_spill_size() > 0) return false;
+    if (parked_.slots() > 0 && parked_.ram_size() >= parked_.slots()) return false;
+    const int64_t spare = ram_spare ? ram_spare() : ConversationCache::kNoRamLimit;
+    // Pick the most recently used SSD-parked conversation that fits in RAM with zero evictions.
+    size_t best = parked_.entries().size();
+    uint64_t best_stamp = 0;
+    for (size_t i = 0; i < parked_.entries().size(); ++i) {
+        const Seq& s = parked_.entries()[i];
+        if (!s.on_disk() || s.file == nullptr || s.kv_cells <= 0 || !parked_.wants(s.kv_cells)) continue;
+        const uint64_t incoming = s.kv_bytes + s.ckpts.size() * ckpt_bytes_;
+        if (!parked_.fits_in_ram(incoming, spare)) continue;
+        if (best == parked_.entries().size() || s.stamp > best_stamp) {
+            best = i;
+            best_stamp = s.stamp;
+        }
+    }
+    if (best == parked_.entries().size()) return false;
+    Seq& s = parked_.entries()[best];
+    std::unique_ptr<uint8_t[], KvFree> kv((uint8_t*) lamina::platform::spill_alloc(spill_align_up(s.kv_bytes)),
+                                          KvFree{[](void* who, uint8_t* host) {
+                                                     static_cast<SequenceCache*>(who)->kv_drop(host);
+                                                     lamina::platform::spill_free(host);
+                                                 },
+                                                 this});
+    if (!kv) return false;
+    const bool ok_kv = disk_->get_cells(
+        *s.file, s.kv_cells, [this, buf = kv.get(), held_ram = s.kv_cells](int64_t lo, int64_t hi, int64_t in_held,
+                                                                            uint8_t* host, bool) {
+            return kv_unpack(lo, hi, host, in_held, buf, held_ram);
+        });
+    if (!ok_kv) return false;
+    std::vector<size_t> loaded;
+    loaded.reserve(s.ckpts.size());
+    bool ok_ck = true;
+    for (size_t i = 0; i < s.ckpts.size(); ++i) {
+        if (s.ckpts[i].host != nullptr) continue;
+        if (!load_ckpt(s, s.ckpts[i].pos)) {
+            ok_ck = false;
+            break;
+        }
+        loaded.push_back(i);
+    }
+    if (!ok_ck) {
+        for (size_t i : loaded) {
+            give_back({s.ckpts[i].host, s.ckpts[i].pinned});
+            s.ckpts[i].host = nullptr;
+            s.ckpts[i].pinned = false;
+        }
+        return false;
+    }
+    s.kv = std::move(kv);
+    s.disk_bytes = 0;   // now in RAM; s.file remains attached as a written-ahead image
+    std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation of %lld cells promoted from the disk to RAM\n",
+                 (long long) s.kv_cells);
+    return true;
+}
+
 bool SequenceCache::write_ahead() {
     if (disk_ == nullptr) return false;
+    if (flush_pending_spills()) return true;
     Seq* const s = ahead_next();
     if (s == nullptr) {   // the next park's own conversation, where it goes to the disk tier
         const int at = new_session(lives_, 0);
@@ -378,7 +457,7 @@ void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
     release(s, -1);
 }
 
-void SequenceCache::park_on_disk(int64_t keep_upto) {
+bool SequenceCache::park_on_disk(int64_t keep_upto) {
     Seq& live_ = live();
     const int64_t L = (int64_t) live_.tokens.size();
     const auto t0 = Clock::now();
@@ -412,7 +491,7 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
                          "lamina serve: prompt cache: a conversation of %lld cells (%.0f MiB more) not parked: "
                          "%s\n",
                          (long long) L, mib(need), room ? "its file could not be written" : "no room on the disk tier");
-        return;
+        return false;
     }
     take_record(s, L);
     s.kv_cells = L;
@@ -426,6 +505,7 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
                  (long long) L, mib(wrote), ms, ms > 0 ? (double) wrote / kGiB / (ms / 1000.0) : 0.0, mib(s.disk_bytes),
                  (long long) from);
     parked_.park(std::move(s));
+    return true;
 }
 
 bool SequenceCache::write_file(Seq& s, int64_t from, int64_t L, size_t* wrote) {
@@ -603,6 +683,18 @@ void PromptCache::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t h
     }
 }
 
+bool PromptCache::kv_unpack(int64_t lo, int64_t hi, const uint8_t* in, int64_t in_held, uint8_t* copy,
+                            int64_t copy_held) const {
+    const std::vector<Part> dst = kv_parts(0, copy_held), part = kv_parts(lo, hi), src = kv_parts(lo, in_held);
+    if (part.size() != dst.size() || part.size() != src.size()) return false;
+    for (size_t i = 0; i < part.size(); ++i) {
+        std::memcpy(copy + ((const uint8_t*) part[i].dev - (const uint8_t*) dst[i].dev), in, (size_t) part[i].bytes);
+        in += src[i].bytes;
+        copy += dst[i].bytes;
+    }
+    return true;
+}
+
 int64_t PromptCache::kv_unit() const {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);   // a page, an indexer block
     return std::lcm(sh.page_size, sh.idx_block);
@@ -739,28 +831,50 @@ bool PromptCache::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, 
     return cudaStreamSynchronize(cs) == cudaSuccess || session_copy_failed(stream_);
 }
 
-void SequenceCache::stash_live(int64_t keep_upto) {
+void SequenceCache::stash_live(int64_t keep_upto) { (void) stash_session(keep_upto, true, false); }
+
+bool SequenceCache::park_session(int s, bool defer_disk) {
+    if (!enabled() || s < 0 || s >= (int) lives_.size() || lives_[(size_t) s].tokens.empty()) return false;
+    const int prev = cur_;
+    cur_ = s;
+    session_select(s);
+    const bool ok = stash_session(0, false, defer_disk);
+    if (ok) {
+        release(lives_[(size_t) s], -1);
+        drop_file_of(lives_[(size_t) s]);
+        lives_[(size_t) s].tokens.clear();
+        lives_[(size_t) s].imgs.clear();
+    }
+    cur_ = prev;
+    session_select(prev);
+    return ok;
+}
+
+bool SequenceCache::stash_session(int64_t keep_upto, bool allow_ensure, bool defer_disk) {
     Seq& live_ = live();
     const int64_t L = (int64_t) live_.tokens.size();
     // an empty conversation offers no cell to reuse (choose_start never takes one): parked, it would only hold a
     // checkpoint buffer, a pinned one first
-    if (L == 0) return;
+    if (L == 0) return false;
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
-    if (!ram && !disk) return;
-    if (ensure_kv && !ensure_kv(L)) return;
+    if (!ram && !disk) return false;
+    if (allow_ensure && !check_kv(cur_, L)) return false;
     if (disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
-        park_on_disk(keep_upto);
-        return;
+        return !defer_disk && park_on_disk(keep_upto);
     }
     const uint64_t bytes = kv_bytes(L), incoming = park_bytes(live_, keep_upto);
     const bool has_end = live_.find(L) != nullptr;
     std::vector<Seq> evicted;
+    std::vector<size_t> to_spill;
+    auto rollback_spill = [&] {
+        for (size_t i : to_spill) parked_.entries()[i].spill_pending = false;
+    };
     const int64_t spare = ram_spare ? ram_spare() : ConversationCache::kNoRamLimit;
-    if (!ram || !parked_.make_room(incoming, evicted, spare)) {
-        if (disk) {   // the RAM does not hold it: the disk tier does
-            park_on_disk(keep_upto);
-            return;
-        }
+    if (!ram) return disk && !defer_disk && park_on_disk(keep_upto);
+    if (defer_disk && disk) {
+        if (!parked_.make_room_defer(incoming, to_spill, spare)) return false;
+    } else if (!parked_.make_room(incoming, evicted, spare)) {
+        if (disk && !defer_disk) return park_on_disk(keep_upto);
         // logged when the RAM's limit is the lower one: the budget, or a conversation that lends its start, also
         // turn one away (as before the reserve, silently)
         if (incoming <= parked_.budget() && parked_.ram_bound(spare))
@@ -769,7 +883,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
                          "system's available RAM is %.0f MiB %s the reserve\n",
                          (long long) L, (double) incoming / kMiB, (double) (spare < 0 ? -spare : spare) / kMiB,
                          spare < 0 ? "below" : "above");
-        return;
+        return false;
     }
     evict(evicted, "");   // to the disk tier where there is one, else gone: their K/V copies before this one's
     Seq s;                // (its copy's deleter tells the engine, except from ~SequenceCache: kv_drop's declaration)
@@ -780,15 +894,21 @@ void SequenceCache::stash_live(int64_t keep_upto) {
                                                      },
                                                      this});
     if (!s.kv) {   // (the system's commit limit: what the reserve counts as available need not all be given)
+        rollback_spill();
         std::fprintf(stderr,
                      "lamina serve: prompt cache: a conversation of %lld cells: no RAM for its copy (%.0f MiB)%s\n",
-                     (long long) L, mib(bytes), disk ? ", to the disk tier" : ", not parked");
-        if (disk) park_on_disk(keep_upto);
-        return;
+                     (long long) L, mib(bytes), disk && !defer_disk ? ", to the disk tier" : ", not parked");
+        return disk && !defer_disk && park_on_disk(keep_upto);
     }
-    if (!kv_copy(L, L, s.kv.get(), true)) return;
+    if (!kv_copy(L, L, s.kv.get(), true)) {
+        rollback_spill();
+        return false;
+    }
     take_chain(s, keep_upto, L, has_end);
-    if (s.ckpts.empty()) return;
+    if (s.ckpts.empty()) {
+        rollback_spill();
+        return false;
+    }
     if (live_.file) {   // one written ahead goes along: the cells it holds, the slots of the chain's checkpoints
         s.file = std::move(live_.file);
         s.file->retain([&](int64_t pos) { return s.find(pos) != nullptr; });
@@ -799,6 +919,7 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     s.kv_cells = L;
     s.kv_bytes = bytes;
     parked_.park(std::move(s));
+    return true;
 }
 
 uint64_t SequenceCache::park_bytes(const Seq& c, int64_t keep_upto) const {
@@ -838,7 +959,7 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
     if (parked) {   // its cells: from its copy in RAM, or from its file
         const int64_t cells = prefix ? pos : seq.kv_cells;
         const bool copy = seq.kv != nullptr, file = !copy && seq.file != nullptr;
-        if ((copy || file) && ensure_kv && !ensure_kv(cells)) return false;
+        if ((copy || file) && !check_kv(cur_, cells)) return false;
         if (copy && !kv_copy(cells, seq.kv_cells, seq.kv.get(), false)) return false;
         if (file && !disk_get_kv(*seq.file, cells)) return false;
     }
@@ -852,26 +973,39 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
 }
 
 int64_t SequenceCache::begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
-                             uint64_t busy, int* session) {
+                             uint64_t busy, int* session, const Start* planned) {
     if (poisoned_) {
         poisoned_ = false;
         clear(busy);
     }
-    begun_ = begin_from(ids, imgs, tag, busy, session);
+    begun_ = begin_from(ids, imgs, tag, busy, session, planned);
     return begun_;
 }
 
-int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
-                                  uint64_t busy, int* session) {
-    drop_prepared();
-    trim();
+Start SequenceCache::plan(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
+                          uint64_t busy) {
+    if (poisoned_) {
+        poisoned_ = false;
+        clear(busy);
+    }
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
-    else st.session = cur_;
+    else st.session = new_session(lives_, busy);
+    return st;
+}
+
+int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
+                                  uint64_t busy, int* session, const Start* planned) {
+    drop_prepared();
+    trim();
+    const Start st = planned != nullptr ? *planned : plan(ids, imgs, tag, busy);
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
-    if (!enabled()) return restart(tag);
+    if (!enabled()) {
+        use(st.session);
+        return restart(tag);
+    }
     switch (st.kind) {
         case Start::kFresh: return start_fresh(st, imgs, tag);
         case Start::kContinue: return start_continue(st, (int64_t) ids.size(), imgs, tag);

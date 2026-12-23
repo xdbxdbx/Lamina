@@ -13,7 +13,7 @@
 //   5. a park that evicts one the tier has no room for (its file larger than the tier's budget) lets it go without
 //      completing its copy (kv_complete: an engine's parked cells still on its device, GBs of them);
 //   6. two sessions (batch slots): the next park is the conversation of the session a new conversation takes, the
-//      smaller one, which evicts nothing - nothing to write, though the larger one's park would evict;
+//      one used longest ago, which evicts nothing - nothing to write, though the other's park would evict;
 //   7. no RAM for the park (every conversation parks on the disk tier): nothing written ahead before the park holds
 //      a conversation; then the live one's cells in a step, its checkpoints left to its park; continued, its cells
 //      from its last unit on; its park writes no cell, and it comes back from its file whole;
@@ -24,7 +24,14 @@
 //   9. a park that evicts two conversations to a tier that holds one: the more recently used one stays there, the
 //      other is let go without being written (its file would only have taken the other's room);
 //  10. (Windows) a park whose copy the RAM does not give (a job's commit limit) goes to the disk tier, and the
-//      conversation comes back from its file whole.
+//      conversation comes back from its file whole;
+//  11. park_slots = 1 with park_session(s, defer_disk=true): parks arbitrary idle session without calling ensure_kv,
+//      queues older RAM entry without synchronous disk I/O, flushes to SSD via write_ahead/flush_pending_spills,
+//      and restores whole;
+//  12. park_session fallback: returns false and leaves session untouched when RAM/budget cannot hold concurrent
+//      incoming + spill_pending copies (no blocking disk I/O);
+//  13. opportunistic promote_from_disk(): promotes MRU SSD-parked conversation into RAM once a RAM slot opens,
+//      respecting park_slots, park_budget, and ram_spare, and restores with zero disk read.
 #include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
@@ -78,8 +85,8 @@ uint64_t checksum(const uint8_t* p, int64_t n) {
 
 class Fake : public SequenceCache {
 public:
-    explicit Fake(int sessions = 1, uint64_t park = kPark)
-        : SequenceCache(kChain, kCkptBytes, park, 0, 100, sessions) {}
+    explicit Fake(int sessions = 1, uint64_t park = kPark, size_t park_slots = 0)
+        : SequenceCache(kChain, kCkptBytes, park, park_slots, 100, sessions) {}
     std::vector<uint8_t> dev = std::vector<uint8_t>((size_t) (kMaxCells * kRow));
     std::vector<uint8_t> other = dev;   // the other session's device (two sessions)
     int selected = 0;
@@ -127,6 +134,11 @@ protected:
         ++packs;
         packed += hi - lo;
         std::memcpy(out, copy + lo * kRow, (size_t) ((hi - lo) * kRow));
+    }
+    bool kv_unpack_ready() const override { return true; }
+    bool kv_unpack(int64_t lo, int64_t hi, const uint8_t* in, int64_t, uint8_t* copy, int64_t) const override {
+        std::memcpy(copy + lo * kRow, in, (size_t) ((hi - lo) * kRow));
+        return true;
     }
     int64_t kv_unit() const override { return kUnit; }
     void kv_settle() override {}
@@ -286,13 +298,13 @@ int main() {
         Fake f(2);
         std::string msg;
         check(f.open_disk(dir, uint64_t(1) << 30, msg), "a two-session cache's tier opens");
-        f.run(a);   // session 0
-        f.run(d);   // session 1
-        f.run(b);   // session 1 (D the smaller): D parked
-        f.run(c);   // session 1 again: B parked beside D; A's park would evict D, C's nothing
-        check(steps(f) == 0, "6. two sessions: the next park is C's (the smaller session's), evicting nothing");
-        f.run(e);   // session 1: C parked
-        check(f.state().parked == 3 && f.state().evictions == 0, "   and C's park evicts nothing");
+        const std::vector<int64_t> big = tokens(50000, kA);
+        f.run(a);     // session 0
+        f.run(d);     // session 1
+        f.run(big);   // session 0 (used longest ago): A parked; BIG's park would evict A, D's nothing
+        check(steps(f) == 0, "6. two sessions: the next park is D's (the session used longest ago), evicting nothing");
+        f.run(e);   // session 1: D parked
+        check(f.state().parked == 2 && f.state().evictions == 0, "   and D's park evicts nothing");
     }
     {
         Fake f(1, 0);   // (no RAM for the park)
@@ -372,6 +384,87 @@ int main() {
         check(f.run(d2) == kD && f.bad_loads == 0, "    and it comes back from its file whole");
     }
 #endif
+    {   // 11. park_slots = 1 with park_session(s, defer_disk=true) + flush_pending_spills + restore
+        Fake f(2, uint64_t(1) << 20, 1);
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "11. park_slots=1 two-session tier opens");
+        int ensure_calls = 0;
+        f.ensure_kv = [&](int64_t) {
+            ++ensure_calls;
+            return true;
+        };
+        f.run(a);   // session 0
+        f.run(b);   // session 1 (current is 1)
+        const int ec_before = ensure_calls;
+        check(f.park_session(0, /*defer_disk=*/true), "   park_session(0, defer_disk=true) parks idle session 0");
+        check(ensure_calls == ec_before, "   park_session does not call ensure_kv");
+        check(f.cells_of(0) == 0 && f.cells_of(1) == kB && f.current() == 1,
+              "   session 0 cleared, session 1 untouched and still selected");
+        check(f.state().parked == 1 && f.state().disk == 0, "   A parked in RAM");
+        // Park session 1 with defer_disk=true: A marked spill_pending, zero synchronous disk write
+        const int packs_before = f.packs;
+        check(f.park_session(1, /*defer_disk=*/true), "   park_session(1, defer_disk=true) stages A without disk I/O");
+        check(ensure_calls == ec_before && f.packs == packs_before, "   still zero ensure_kv and zero disk writes");
+        check(f.state().parked == 2 && f.state().disk == 0, "   both held in RAM until flushed");
+        // Flush pending spill outside lane_window()
+        check(f.write_ahead(), "   write_ahead flushes pending spill A to SSD");
+        check(f.state().parked == 2 && f.state().disk == 1 && f.packs > packs_before,
+              "   A moved to SSD, B stays in RAM");
+        // Restore A from SSD and B from RAM
+        check(f.run(a2) == kA && f.bad_loads == 0, "   A restores whole from SSD");
+        check(f.run(b2) == kB && f.bad_loads == 0, "   B restores whole from RAM");
+    }
+    {   // 12. park_session fallback when RAM/budget cannot hold concurrent copies
+        const uint64_t tight_budget = (uint64_t) kA * kRow + kCkptBytes + 1000;   // fits A alone, not A + B
+        Fake f(2, tight_budget, 1);
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "12. tight-budget park_slots=1 tier opens");
+        f.run(a);   // session 0
+        f.run(b);   // session 1
+        check(f.park_session(0, /*defer_disk=*/true), "   first park fits in budget");
+        const int packs_before = f.packs;
+        check(!f.park_session(1, /*defer_disk=*/true),
+              "   second deferred park returns false when budget cannot hold both");
+        check(f.packs == packs_before && f.cells_of(1) == kB,
+              "   zero disk I/O and session 1 untouched for caller drop+shrink fallback");
+        // Also verify ram_spare refusal
+        Fake f2(2, uint64_t(1) << 20, 1);
+        check(f2.open_disk(dir, uint64_t(1) << 30, msg), "   second tier opens for ram_spare check");
+        f2.run(a);
+        f2.run(b);
+        check(f2.park_session(0, /*defer_disk=*/true), "   first park succeeds");
+        f2.ram_spare = [] { return int64_t(100); };
+        check(!f2.park_session(1, /*defer_disk=*/true) && f2.cells_of(1) == kB,
+              "   deferred park returns false when ram_spare cannot hold incoming copy");
+    }
+    {   // 13. opportunistic SSD -> RAM promotion respecting park_slots, budget, ram_spare
+        Fake f(2, uint64_t(1) << 20, 1);
+        std::string msg;
+        check(f.open_disk(dir, uint64_t(1) << 30, msg), "13. promotion tier opens");
+        f.run(a);   // session 0
+        f.run(b);   // session 1
+        check(f.park_session(0, /*defer_disk=*/false), "   A parked in RAM");
+        check(f.park_session(1, /*defer_disk=*/false), "   B parked in RAM, A spilled to SSD");
+        check(f.state().parked == 2 && f.state().disk == 1, "   1 in RAM (B), 1 on SSD (A)");
+        check(!f.promote_from_disk(), "   no free RAM slot while B is in RAM: nothing promoted");
+        // Restore B -> frees the 1 RAM slot!
+        check(f.run(b2) == kB && f.bad_loads == 0, "   B returns to GPU, freeing RAM slot");
+        // Blocked while ram_spare is below A's bytes
+        f.ram_spare = [] { return int64_t(100); };
+        check(!f.promote_from_disk() && f.state().disk == 1,
+              "   ram_spare too low: A stays on SSD");
+        // Once ram_spare allows, A promotes cleanly to RAM (CPU-only, no ensure_kv)
+        f.ram_spare = [] { return int64_t(1 << 20); };
+        int ensure_calls = 0;
+        f.ensure_kv = [&](int64_t) {
+            ++ensure_calls;
+            return true;
+        };
+        check(f.promote_from_disk(), "   A promoted from SSD to RAM once slot freed and ram_spare allows");
+        check(ensure_calls == 0 && f.state().parked == 1 && f.state().disk == 0,
+              "   promotion did not call ensure_kv and A is now RAM-resident");
+        check(f.run(a2) == kA && f.bad_loads == 0, "   promoted A restores whole from RAM");
+    }
     std::filesystem::remove_all(root, ec);
     std::printf(g_fail == 0 ? "all ok\n" : "%d failed\n", g_fail);
     return g_fail == 0 ? 0 : 1;
